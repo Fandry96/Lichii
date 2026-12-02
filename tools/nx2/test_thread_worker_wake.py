@@ -32,6 +32,7 @@ chmod +x "$out"
 """
 
 
+@unittest.skipUnless(sys.platform.startswith("linux"), "Linux only")
 class RunnerExitCodes(unittest.TestCase):
     def setUp(self):
         self.work = tempfile.TemporaryDirectory()

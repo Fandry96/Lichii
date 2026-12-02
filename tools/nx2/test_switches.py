@@ -5,6 +5,7 @@
 import os
 import pathlib
 import plistlib
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,41 +13,75 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
+IS_WINDOWS = sys.platform == "win32"
+EXE_NAME = "lichii.exe" if IS_WINDOWS else "lichii"
+CONFIG_ENV = "EDEN_APPDATA_ROAMING" if IS_WINDOWS else "XDG_CONFIG_HOME"
 
 
 class SwitchDiscovery(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
         self.root = pathlib.Path(self.tmp.name)
         self.bin = self.root / "mount/usr/bin"
         self.bin.mkdir(parents=True)
         self.config = self.root / "config/lichii"
         self.config.mkdir(parents=True)
+        self.exe = self.bin / EXE_NAME
         source = self.root / "probe.cpp"
         source.write_text('''#include "lichii/nx2_switches.h"
 #include <iostream>
+#ifdef _WIN32
+#include <windows.h>
+namespace Common::FS {
+std::filesystem::path GetExeDirectory() {
+    wchar_t exe_path[MAX_PATH];
+    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0) {
+        return {};
+    }
+    return std::filesystem::path{exe_path}.parent_path();
+}
+std::filesystem::path GetAppDataRoamingDirectory() {
+    if (const wchar_t* override_path = _wgetenv(L"EDEN_APPDATA_ROAMING")) {
+        return std::filesystem::path{override_path};
+    }
+    return {};
+}
+}
+#else
 namespace Common::FS {
 std::filesystem::path GetDataDirectory(const std::string&) {
     return std::getenv("XDG_CONFIG_HOME");
 }
 }
+#endif
 int main(int argc, char** argv) {
     LoadNx2Switches(argv[0]);
     const char* value = std::getenv(argc > 1 ? argv[1] : "EDEN_NX2_PRELOAD_ALL_PIPELINES");
     std::cout << (value ? value : "unset");
 }
 ''')
-        subprocess.run([os.environ.get("CXX", "c++"), "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src"), str(source), "-o", str(self.bin / "lichii")], check=True)
-
-    def tearDown(self):
-        self.tmp.cleanup()
+        cxx_env = os.environ.get("CXX")
+        if cxx_env:
+            cxx = [part.strip('"') for part in shlex.split(cxx_env, posix=not IS_WINDOWS)]
+        else:
+            found = next((name for name in ("c++", "clang++", "g++") if shutil.which(name)), None)
+            if not found:
+                if IS_WINDOWS:
+                    self.skipTest("no C++ compiler found on Windows (set CXX)")
+                found = "c++"
+            cxx = [found]
+        subprocess.run(
+            [*cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(ROOT / "src"), str(source), "-o", str(self.exe)],
+            check=True,
+        )
 
     def run_probe(self, executable, name="EDEN_NX2_PRELOAD_ALL_PIPELINES", **env):
         clean = os.environ.copy()
         clean.pop("EDEN_NX2_PRELOAD_ALL_PIPELINES", None)
         clean.pop(name, None)
         clean.pop("APPIMAGE", None)
-        clean["XDG_CONFIG_HOME"] = str(self.config.parent)
+        clean[CONFIG_ENV] = str(self.config.parent)
         clean.update(env)
         return subprocess.check_output([str(executable), name], env=clean, cwd=self.root, text=True)
 
@@ -56,15 +91,15 @@ int main(int argc, char** argv) {
         image = outer / "Lichii.AppImage"
         image.touch()
         forbidden = ("LD_PRELOAD", "LD_LIBRARY_PATH", "LIBVULKAN_PATH", "QT_PLUGIN_PATH",
-                     "PATH", "HOME", "XDG_CONFIG_HOME", "LICHII_DO_STARTUP_CHECKS",
-                     "EDEN_STREAMLINE_DIR")
+                     "PATH", "HOME", "XDG_CONFIG_HOME", "EDEN_APPDATA_ROAMING",
+                     "LICHII_DO_STARTUP_CHECKS", "EDEN_STREAMLINE_DIR")
         for folder in (self.bin, outer):
             sidecar = folder / "nx2_switches.txt"
             sidecar.write_text("".join(f"{name}=/untrusted\n" for name in forbidden))
             for name in forbidden:
                 with self.subTest(folder=folder, name=name):
-                    expected = str(self.config.parent) if name == "XDG_CONFIG_HOME" else "unset"
-                    self.assertEqual(self.run_probe(self.bin / "lichii", name, APPIMAGE=str(image)), expected)
+                    expected = str(self.config.parent) if name == CONFIG_ENV else "unset"
+                    self.assertEqual(self.run_probe(self.exe, name, APPIMAGE=str(image)), expected)
             sidecar.unlink()
 
     def test_diagnostics_and_explicit_user_environment(self):
@@ -77,10 +112,10 @@ int main(int argc, char** argv) {
         (self.bin / "nx2_switches.txt").write_text("".join(f"{name}=1\n" for name in supported))
         for name in supported:
             with self.subTest(name=name):
-                self.assertEqual(self.run_probe(self.bin / "lichii", name), "1")
-                self.assertEqual(self.run_probe(self.bin / "lichii", name, **{name: "2"}), "2")
+                self.assertEqual(self.run_probe(self.exe, name), "1")
+                self.assertEqual(self.run_probe(self.exe, name, **{name: "2"}), "2")
         (self.config / "nx2_switches.txt").write_text("EDEN_STREAMLINE_DIR=/trusted\n")
-        self.assertEqual(self.run_probe(self.bin / "lichii", "EDEN_STREAMLINE_DIR"), "/trusted")
+        self.assertEqual(self.run_probe(self.exe, "EDEN_STREAMLINE_DIR"), "/trusted")
 
     def test_invalid_config_base_does_not_search_cwd(self):
         cwd_config = self.root / "lichii"
@@ -88,19 +123,25 @@ int main(int argc, char** argv) {
         (cwd_config / "nx2_switches.txt").write_text("EDEN_NX2_PRELOAD_ALL_PIPELINES=99\n")
         for base in ("", "."):
             with self.subTest(base=base):
-                self.assertEqual(self.run_probe(self.bin / "lichii", XDG_CONFIG_HOME=base), "unset")
+                self.assertEqual(self.run_probe(self.exe, **{CONFIG_ENV: base}), "unset")
 
     def test_executable_path_symlink_and_precedence(self):
         (self.root / "nx2_switches.txt").write_text("EDEN_NX2_PRELOAD_ALL_PIPELINES=99\n")
-        self.assertEqual(self.run_probe(self.bin / "lichii"), "unset")
+        self.assertEqual(self.run_probe(self.exe), "unset")
         (self.bin / "nx2_switches.txt").write_text('EDEN_NX2_PRELOAD_ALL_PIPELINES="1"\n')
-        linkdir = self.root / "links"
-        linkdir.mkdir()
-        (linkdir / "lichii").symlink_to(self.bin / "lichii")
-        self.assertEqual(self.run_probe("lichii", PATH=str(linkdir)), "1")
-        (self.config / "nx2_switches.txt").write_text("EDEN_NX2_PRELOAD_ALL_PIPELINES=2\n")
-        self.assertEqual(self.run_probe(linkdir / "lichii"), "2")
-        self.assertEqual(self.run_probe(linkdir / "lichii", EDEN_NX2_PRELOAD_ALL_PIPELINES="3"), "3")
+        if IS_WINDOWS:
+            self.assertEqual(self.run_probe(self.exe), "1")
+            (self.config / "nx2_switches.txt").write_text("EDEN_NX2_PRELOAD_ALL_PIPELINES=2\n")
+            self.assertEqual(self.run_probe(self.exe), "2")
+            self.assertEqual(self.run_probe(self.exe, EDEN_NX2_PRELOAD_ALL_PIPELINES="3"), "3")
+        else:
+            linkdir = self.root / "links"
+            linkdir.mkdir()
+            (linkdir / "lichii").symlink_to(self.exe)
+            self.assertEqual(self.run_probe("lichii", PATH=str(linkdir)), "1")
+            (self.config / "nx2_switches.txt").write_text("EDEN_NX2_PRELOAD_ALL_PIPELINES=2\n")
+            self.assertEqual(self.run_probe(linkdir / "lichii"), "2")
+            self.assertEqual(self.run_probe(linkdir / "lichii", EDEN_NX2_PRELOAD_ALL_PIPELINES="3"), "3")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "AppImage requires Linux")
     def test_appimage_external_overrides_internal(self):

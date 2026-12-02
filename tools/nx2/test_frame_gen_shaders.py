@@ -14,10 +14,17 @@ import json
 from pathlib import Path
 import shlex
 import subprocess
+import sys
+import unittest
 
-import numpy as np
-from PIL import Image, ImageDraw
-from vulkan import *
+try:
+    import numpy as np
+    from PIL import Image, ImageDraw
+    from vulkan import *
+except ModuleNotFoundError as exc:
+    if sys.platform == "win32":
+        raise unittest.SkipTest(f"missing optional Windows dependency: {exc.name}") from exc
+    raise
 
 
 class VulkanTest:
