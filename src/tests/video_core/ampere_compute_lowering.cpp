@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <vector>
 #include <catch2/catch_test_macros.hpp>
 
@@ -12,6 +13,150 @@ using Shader::Ampere::Instruction;
 using Shader::Ampere::LowerToMaxwell;
 
 constexpr Instruction Exit{{0x0000794d, 0, 0x03800000, 0}};
+
+struct U128 {
+    u64 lo{};
+    u64 hi{};
+
+    static U128 FromU64(u64 v) { return {v, 0}; }
+    static U128 FromS64(s64 v) { return {static_cast<u64>(v), v < 0 ? ~u64{0} : 0}; }
+
+    U128 Shl(u32 shift) const {
+        if (shift == 0) return *this;
+        if (shift >= 128) return {0, 0};
+        if (shift >= 64) return {0, lo << (shift - 64)};
+        return {lo << shift, (hi << shift) | (lo >> (64 - shift))};
+    }
+
+    U128 Add(const U128& rhs) const {
+        const u64 new_lo = lo + rhs.lo;
+        const u64 carry = new_lo < lo ? 1ULL : 0ULL;
+        return {new_lo, hi + rhs.hi + carry};
+    }
+};
+
+struct ReferenceResult {
+    u32 rd{};
+    bool carry{};
+};
+
+ReferenceResult ReferenceLeaHi(u32 ra, u32 rb, u32 rc, u32 shift, bool sign_extend_a, bool extended,
+                               bool carry_in, bool high_is_zero) {
+    U128 base_val = (high_is_zero && sign_extend_a)
+                        ? U128::FromS64(static_cast<s64>(static_cast<s32>(ra)))
+                        : U128::FromU64((u64{high_is_zero ? 0U : rc} << 32) | u64{ra});
+    const U128 shifted = base_val.Shl(shift);
+    const u32 hi_word = static_cast<u32>(shifted.lo >> 32);
+    const U128 sum = U128::FromU64(hi_word)
+                         .Add(U128::FromU64(rb))
+                         .Add(U128::FromU64(extended && carry_in ? 1ULL : 0ULL));
+    return {static_cast<u32>(sum.lo), (sum.lo >> 32) != 0 || sum.hi != 0};
+}
+
+struct MaxwellEvaluator {
+    std::array<u32, 256> regs{};
+    std::array<bool, 8> preds{true, false, true, false, true, false, true, true};
+    std::array<std::array<u32, 1024>, 18> cbufs{};
+    bool cc_carry{};
+
+    MaxwellEvaluator() {
+        for (u32 i = 0; i < 255; ++i) regs[i] = 0x10000000U + i;
+    }
+
+    u32 Read(u32 reg) const { return reg == 255 ? 0U : regs[reg]; }
+
+    void Write(u32 reg, u32 value) {
+        if (reg != 255) regs[reg] = value;
+    }
+
+    bool Pred(u32 guard) const { return preds[guard & 7] != ((guard & 8) != 0); }
+
+    void Run(const std::vector<u64>& code) {
+        for (const u64 word : code) {
+            const auto bits = [&](u32 bit, u32 count) -> u32 {
+                return static_cast<u32>((word >> bit) & ((u64{1} << count) - 1));
+            };
+            if (!Pred(bits(16, 4))) continue;
+            const u32 dest = bits(0, 8), a = bits(8, 8), b = bits(20, 8);
+            if ((word >> 56) == 0x01) {
+                Write(dest, bits(20, 32));
+            } else if ((word >> 48) == 0x4c98) {
+                const u32 offset = bits(20, 14);
+                const u32 bank = bits(34, 5);
+                REQUIRE(bank < cbufs.size());
+                REQUIRE(offset < cbufs[bank].size());
+                Write(dest, cbufs[bank][offset]);
+            } else if ((word >> 48) == 0x5c98) {
+                Write(dest, Read(b));
+            } else if ((word >> 48) == 0x38e8) {
+                const u32 mask = bits(20, 7);
+                u32 packed = 0;
+                for (u32 i = 0; i < 7; ++i) packed |= u32{preds[i]} << i;
+                Write(dest, (Read(a) & ~mask) | (packed & mask));
+            } else if ((word >> 48) == 0x38f0) {
+                const u32 value = Read(a), mask = bits(20, 7);
+                for (u32 i = 0; i < 7; ++i) {
+                    if (mask & (1U << i)) preds[i] = ((value >> i) & 1U) != 0;
+                }
+            } else if ((word >> 48) == 0x5ca0) {
+                Write(dest, Pred(bits(39, 4)) ? Read(a) : Read(b));
+            } else if (((word >> 48) & 0xfffe) == 0x3828) {
+                const u32 shift = bits(20, 19);
+                const bool is_signed = bits(48, 1) != 0;
+                const u32 va = Read(a);
+                u32 res = 0;
+                if (shift >= 32) {
+                    res = is_signed && static_cast<s32>(va) < 0 ? 0xffffffffU : 0U;
+                } else {
+                    res = is_signed ? static_cast<u32>(static_cast<s32>(va) >> shift) : (va >> shift);
+                }
+                Write(dest, res);
+            } else if ((word >> 48) == 0x36f8) {
+                const u32 shift = bits(20, 19);
+                const u32 c = bits(39, 8);
+                const u32 max_s = bits(37, 2) == 0 ? 32U : 63U;
+                const u32 safe = bits(50, 1) ? (shift & (max_s - 1)) : std::min(shift, max_s);
+                const u64 packed = (u64{Read(c)} << 32) | u64{Read(a)};
+                Write(dest, static_cast<u32>((packed << safe) >> 32));
+            } else if (((word >> 48) & 0xfffc) == 0x5c10) {
+                const bool x = bits(43, 1) != 0;
+                const bool cc = bits(47, 1) != 0;
+                const bool neg_b = bits(48, 1) != 0;
+                const bool neg_a = bits(49, 1) != 0;
+                REQUIRE_FALSE((x && cc));
+                const u32 va = neg_a ? (0U - Read(a)) : Read(a);
+                const u32 vb = neg_b ? (0U - Read(b)) : Read(b);
+                const u64 sum = u64{va} + u64{vb} + u64{x && cc_carry ? 1U : 0U};
+                Write(dest, static_cast<u32>(sum));
+                if (cc) cc_carry = (sum >> 32) != 0;
+            } else if ((word & 0xfff0000000000000ULL) == 0x5b60000000000000ULL) {
+                const u32 cmp_op = bits(49, 3);
+                const bool is_signed = bits(48, 1) != 0;
+                REQUIRE((cmp_op == 1 || cmp_op == 5 || cmp_op == 6));
+                REQUIRE(bits(45, 2) == 0);
+                const u32 va = Read(a), vb = Read(b);
+                const bool cmp = cmp_op == 1 ? (is_signed ? static_cast<s32>(va) < static_cast<s32>(vb) : va < vb)
+                               : cmp_op == 5 ? (va != vb)
+                                             : (is_signed ? static_cast<s32>(va) >= static_cast<s32>(vb) : va >= vb);
+                const bool bop = Pred(bits(39, 4));
+                const u32 out_a = bits(3, 3), out_b = bits(0, 3);
+                if (out_a != 7) preds[out_a] = cmp && bop;
+                if (out_b != 7) preds[out_b] = (!cmp) && bop;
+            } else if ((word >> 52) == 0xe30) {
+                return;
+            } else {
+                INFO("Unexpected Maxwell opcode in evaluator");
+                REQUIRE(false);
+            }
+        }
+        INFO("Program exited without EXIT");
+        REQUIRE(false);
+    }
+};
+
+constexpr std::array<u32, 7> BoundaryValues{
+    0x00000000U, 0x00000001U, 0x7fffffffU, 0x80000000U, 0xfffffffeU, 0xffffffffU, 0x12345678U,
+};
 
 TEST_CASE("Ampere Ocarina high effective address negates the register base",
           "[video_core][ampere]") {
@@ -71,12 +216,241 @@ TEST_CASE("Ampere LEA.HI with a constant base and no carry lowers", "[video_core
     REQUIRE(std::find(out.begin(), out.end(), 0x5c1000000fb7fa01ULL) != out.end());
 }
 
-TEST_CASE("Ampere LEA.HI with a constant base still rejects a carry out", "[video_core][ampere]") {
-    // The same LEA.HI writing a carry out to P0 has no lowering yet.
-    Instruction carry{{0x11017a11, 0x00c00000, 0x078ff0ff, 0x000fe400}};
-    carry.words[2] &= ~(7U << 17);
-    const std::array<Instruction, 2> code{{carry, Exit}};
-    REQUIRE_FALSE(static_cast<bool>(LowerToMaxwell(code)));
+TEST_CASE("Ampere LEA.HI carry-out lowers across cbuf, register, immediate, uniform, and aliased forms",
+          "[video_core][ampere]") {
+    // 1) Pokemon Pokopia 0xa11 cbuf carry-out: LEA.HI P0, R1, R17, c[3][0x0], RZ, 0x1e (and .X).
+    {
+        Instruction cbuf_carry{{0x11017a11, 0x00c00000, 0x078ff0ff, 0x000fe400}};
+        cbuf_carry.words[2] &= ~(7U << 17); // P0 carry-out
+        const auto lowered = LowerToMaxwell(std::array{cbuf_carry, Exit});
+        INFO(lowered.error);
+        REQUIRE(static_cast<bool>(lowered));
+
+        Instruction cbuf_ext = cbuf_carry;
+        cbuf_ext.words[2] = (cbuf_ext.words[2] & ~(0xfU << 23)) | (1U << 10) | (2U << 23); // .X, P2
+        const auto lowered_ext = LowerToMaxwell(std::array{cbuf_ext, Exit});
+        INFO(lowered_ext.error);
+        REQUIRE(static_cast<bool>(lowered_ext));
+
+        for (const u32 hi_bits : BoundaryValues) {
+            for (const u32 rb : BoundaryValues) {
+                for (const bool cin : {false, true}) {
+                    const u32 ra = hi_bits << 2; // with shift=0x1e and Rc=RZ: hi_word = ra >> 2
+                    const u32 expected_hi = ra >> 2;
+                    {
+                        MaxwellEvaluator eval;
+                        eval.regs[17] = ra;
+                        eval.cbufs[3][0] = rb;
+                        eval.preds[0] = cin;
+                        eval.Run(lowered.instructions);
+                        const auto ref = ReferenceLeaHi(ra, rb, 0, 0x1e, false, false, false, true);
+                        CHECK(eval.regs[1] == ref.rd);
+                        CHECK(eval.preds[0] == ref.carry);
+                        CHECK(ref.rd == expected_hi + rb);
+                    }
+                    {
+                        MaxwellEvaluator eval;
+                        eval.regs[17] = ra;
+                        eval.cbufs[3][0] = rb;
+                        eval.preds[2] = cin;
+                        eval.Run(lowered_ext.instructions);
+                        const auto ref = ReferenceLeaHi(ra, rb, 0, 0x1e, false, true, cin, true);
+                        CAPTURE(expected_hi, rb, cin);
+                        CHECK(eval.regs[1] == ref.rd);
+                        CHECK(eval.preds[0] == ref.carry);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2) 0x211 register & 0x811 immediate carry-out (with Rc != RZ, .S32, .X, and negated-Rb rejection).
+    {
+        // LEA.HI P1, R1, R2, R3, R4, 0x0 (so hi_word = R4) and .X with P2 / !P2
+        const Instruction reg_carry{{0x02017211, 0x00000003, 0x07830004, 0x000fe400}};
+        const auto lowered = LowerToMaxwell(std::array{reg_carry, Exit});
+        INFO(lowered.error);
+        REQUIRE(static_cast<bool>(lowered));
+
+        Instruction reg_ext = reg_carry;
+        reg_ext.words[2] = (reg_ext.words[2] & ~(0xfU << 23)) | (1U << 10) | (2U << 23); // .X, P2
+        const auto lowered_ext = LowerToMaxwell(std::array{reg_ext, Exit});
+        INFO(lowered_ext.error);
+        REQUIRE(static_cast<bool>(lowered_ext));
+
+        // Sign-extended Ra with Rc=RZ: LEA.HI P1, R1, R2, R3, RZ, 0x10
+        const Instruction sext_carry{{0x02017211, 0x00000003, 0x078382ff, 0x000fe400}};
+        const auto lowered_sext = LowerToMaxwell(std::array{sext_carry, Exit});
+        INFO(lowered_sext.error);
+        REQUIRE(static_cast<bool>(lowered_sext));
+
+        for (const u32 rc : BoundaryValues) {
+            for (const u32 rb : BoundaryValues) {
+                for (const bool cin : {false, true}) {
+                    MaxwellEvaluator eval;
+                    eval.regs[2] = 0x13579bdfU;
+                    eval.regs[3] = rb;
+                    eval.regs[4] = rc;
+                    eval.preds[2] = cin;
+                    eval.Run(lowered_ext.instructions);
+                    const auto ref = ReferenceLeaHi(0x13579bdfU, rb, rc, 0, false, true, cin, false);
+                    CAPTURE(rc, rb, cin);
+                    CHECK(eval.regs[1] == ref.rd);
+                    CHECK(eval.preds[1] == ref.carry);
+
+                    MaxwellEvaluator eval_plain;
+                    eval_plain.regs[2] = 0x13579bdfU;
+                    eval_plain.regs[3] = rb;
+                    eval_plain.regs[4] = rc;
+                    eval_plain.Run(lowered.instructions);
+                    const auto ref_plain = ReferenceLeaHi(0x13579bdfU, rb, rc, 0, false, false, false, false);
+                    CHECK(eval_plain.regs[1] == ref_plain.rd);
+                    CHECK(eval_plain.preds[1] == ref_plain.carry);
+
+                    MaxwellEvaluator eval_sext;
+                    eval_sext.regs[2] = rc;
+                    eval_sext.regs[3] = rb;
+                    eval_sext.Run(lowered_sext.instructions);
+                    const auto ref_sext = ReferenceLeaHi(rc, rb, 0, 0x10, true, false, false, true);
+                    CHECK(eval_sext.regs[1] == ref_sext.rd);
+                    CHECK(eval_sext.preds[1] == ref_sext.carry);
+                }
+            }
+        }
+
+        // Negated Rb (bit 63) + carry_out != 7 must remain rejected cleanly.
+        Instruction neg_b_carry = reg_carry;
+        neg_b_carry.words[1] |= 0x80000000U;
+        CHECK_FALSE(LowerToMaxwell(std::array{neg_b_carry, Exit}));
+
+        // 0x811 immediate carry-out across explicit boundary pairs: (0xFFFFFFFF + 1), (0xFFFFFFFF + 0 + cin=1), (0 + 0).
+        struct ImmCase {
+            u32 hi;
+            u32 imm;
+            bool extended;
+            bool cin;
+        };
+        const std::array<ImmCase, 5> imm_cases{{
+            {0xffffffffU, 1U, false, false},
+            {0xffffffffU, 0U, true, true},
+            {0xffffffffU, 0U, true, false},
+            {0x00000000U, 0U, false, false},
+            {0xffffffffU, 0xffffffffU, true, true},
+        }};
+        for (const auto& c : imm_cases) {
+            const u32 neg_cin = (c.extended && !c.cin) ? (1U << 26) : 0U;
+            const u32 words2 = neg_cin | (0x7U << 23) | (u32{c.extended} << 10) | (2U << 17) | (1U << 16) | 3U;
+            const Instruction imm_carry{{0x02017811, c.imm, words2, 0x000fe400}};
+            const auto lowered_imm = LowerToMaxwell(std::array{imm_carry, Exit});
+            INFO(lowered_imm.error);
+            REQUIRE(static_cast<bool>(lowered_imm));
+            MaxwellEvaluator eval;
+            eval.regs[2] = 0x11111111U;
+            eval.regs[3] = c.hi; // Rc=R3, shift=0 -> hi_word = c.hi
+            eval.Run(lowered_imm.instructions);
+            const auto ref = ReferenceLeaHi(0x11111111U, c.imm, c.hi, 0, false, c.extended, c.cin, false);
+            CHECK(eval.regs[1] == ref.rd);
+            CHECK(eval.preds[2] == ref.carry);
+        }
+
+        // 0xc11 uniform Rb carry-out with Rd=RZ (dest == 255) and .X carry-in.
+        {
+            const u32 words2 = (0x2U << 23) | (1U << 10) | (4U << 17) | (1U << 16) | 3U;
+            const Instruction ur_carry{{0x02ff7c11U, 5U, words2, 0x000fe400U}};
+            const auto lowered_ur = LowerToMaxwell(std::array{ur_carry, Exit});
+            INFO(lowered_ur.error);
+            REQUIRE(static_cast<bool>(lowered_ur));
+            for (const bool cin : {false, true}) {
+                MaxwellEvaluator eval;
+                eval.regs[3] = 0xffffffffU;
+                eval.regs[221] = 0U; // UR5
+                eval.preds[2] = cin;
+                eval.Run(lowered_ur.instructions);
+                const auto ref = ReferenceLeaHi(0, 0, 0xffffffffU, 0, false, true, cin, false);
+                CHECK(eval.preds[4] == ref.carry);
+            }
+        }
+    }
+
+    // 3) Guard-aliased predicate carry-out (@P0 / @!P0 LEA.HI P0, ...) and rewritten_uniform (0x291 / 0x891).
+    {
+        for (const u32 guard : {0U, 8U}) {
+            for (const bool extended : {false, true}) {
+                // Guard = P0 or !P0, carry_out = P0, carry_in = P0 (when extended), Rc = R4, shift = 0
+                const u32 w2 = (0U << 23) | (u32{extended} << 10) | (0U << 17) | (1U << 16) | 4U;
+                const Instruction aliased{{0x02010211U | (guard << 12), 0x00000003U, w2, 0x000fe400U}};
+                const auto lowered = LowerToMaxwell(std::array{aliased, Exit});
+                INFO(lowered.error);
+                REQUIRE(static_cast<bool>(lowered));
+
+                for (const bool init_p0 : {false, true}) {
+                    for (const u32 rc : {0U, 0xffffffffU}) {
+                        for (const u32 rb : {0U, 1U, 0xffffffffU}) {
+                            MaxwellEvaluator eval;
+                            eval.regs[1] = 0xdeadbeefU;
+                            eval.regs[3] = rb;
+                            eval.regs[4] = rc;
+                            eval.preds[0] = init_p0;
+                            eval.Run(lowered.instructions);
+                            const bool active = init_p0 != ((guard & 8U) != 0);
+                            if (active) {
+                                const auto ref = ReferenceLeaHi(0, rb, rc, 0, false, extended, init_p0, false);
+                                CHECK(eval.regs[1] == ref.rd);
+                                CHECK(eval.preds[0] == ref.carry);
+                            } else {
+                                CHECK(eval.regs[1] == 0xdeadbeefU);
+                                CHECK(eval.preds[0] == init_p0);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Uniform 0x291 (ULEA.HI) and 0x891 (ULEA.HI immediate), including .X with uniform carry-in UPn == carry_out.
+        for (const u32 up : {0U, 2U, 6U}) {
+            const u32 mask = 1U << (6 - up);
+            const u32 w2 = (up << 23) | (1U << 10) | (up << 17) | (1U << 16) | 6U; // Rc=UR6, .HI, .X, UP(up) in & out
+            const Instruction ureg{{0x05047291U, 7U, w2, 0x000fe400U}};
+            const auto lowered_ureg = LowerToMaxwell(std::array{ureg, Exit});
+            INFO(lowered_ureg.error);
+            REQUIRE(static_cast<bool>(lowered_ureg));
+
+            const Instruction uimm{{0x05047891U, 0xffffffffU, w2 & ~(1U << 10), 0x000fe400U}};
+            const auto lowered_uimm = LowerToMaxwell(std::array{uimm, Exit});
+            INFO(lowered_uimm.error);
+            REQUIRE(static_cast<bool>(lowered_uimm));
+
+            for (const u32 ur6 : {0U, 0xffffffffU}) {
+                for (const u32 ur7 : {0U, 1U, 0xffffffffU}) {
+                    for (const u32 packed : {0x12340000U, 0x1234007fU, 0x12340055U}) {
+                        MaxwellEvaluator eval;
+                        eval.regs[220] = 0xdeadbeefU; // UR4
+                        eval.regs[222] = ur6;         // UR6
+                        eval.regs[223] = ur7;         // UR7
+                        eval.regs[239] = packed;
+                        const auto before_preds = eval.preds;
+                        eval.Run(lowered_ureg.instructions);
+                        const bool cin = (packed & mask) != 0;
+                        const auto ref = ReferenceLeaHi(0, ur7, ur6, 0, false, true, cin, false);
+                        CHECK(eval.regs[220] == ref.rd);
+                        CHECK(eval.regs[239] == ((packed & ~mask) | (ref.carry ? mask : 0U)));
+                        CHECK(eval.preds == before_preds);
+
+                        MaxwellEvaluator eval_imm;
+                        eval_imm.regs[220] = 0xdeadbeefU;
+                        eval_imm.regs[222] = ur6;
+                        eval_imm.regs[239] = packed;
+                        eval_imm.Run(lowered_uimm.instructions);
+                        const auto ref_imm = ReferenceLeaHi(0, 0xffffffffU, ur6, 0, false, false, false, false);
+                        CHECK(eval_imm.regs[220] == ref_imm.rd);
+                        CHECK(eval_imm.regs[239] == ((packed & ~mask) | (ref_imm.carry ? mask : 0U)));
+                        CHECK(eval_imm.preds == before_preds);
+                    }
+                }
+            }
+        }
+    }
 }
 
 TEST_CASE("Ampere LEA with a constant base and no carry out lowers to ISCADD", "[video_core][ampere]") {
