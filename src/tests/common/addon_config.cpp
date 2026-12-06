@@ -196,3 +196,46 @@ TEST_CASE("Per-game Mod Sets survive repeated config saves and loads", "[addon_c
     config.Load(config.Serialize());
     REQUIRE(Settings::values.mod_sets.empty());
 }
+
+TEST_CASE("Mod Set names round-trip slashes, backslashes, quotes, and percents losslessly",
+          "[addon_config]") {
+    AddonSettingsScope scope;
+    AddonConfig config;
+
+    for (const std::string& sample : {std::string{"Fast\\Safe"}, std::string{"Fast/Safe"},
+                                      std::string{"\"Quoted\""}, std::string{"100% Speed"}}) {
+        const auto encoded = Common::EncodeModSetConfigName(sample);
+        CHECK(encoded.find('\\') == std::string::npos);
+        CHECK(encoded.find('/') == std::string::npos);
+        CHECK(encoded.find('"') == std::string::npos);
+        CHECK(Common::DecodeModSetConfigName(encoded) == sample);
+    }
+
+    CHECK(Common::EncodeModSetConfigName("Fast\\Safe") !=
+          Common::EncodeModSetConfigName("Fast/Safe"));
+
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Fast\\Safe", {MaxResolution});
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Fast/Safe", {DynamicFps});
+
+    config.SaveModSetValues();
+    const auto saved = config.Serialize();
+    Settings::values.mod_sets.clear();
+    config.Load(saved);
+
+    REQUIRE(Settings::values.mod_sets.contains(OcarinaTitleId));
+    const auto& loaded = Settings::values.mod_sets.at(OcarinaTitleId);
+    REQUIRE(loaded.size() == 2);
+    CHECK(loaded[0].name == "Fast\\Safe");
+    CHECK(loaded[0].disabled_addons == std::vector<std::string>{MaxResolution});
+    CHECK(loaded[1].name == "Fast/Safe");
+    CHECK(loaded[1].disabled_addons == std::vector<std::string>{DynamicFps});
+}
+
+TEST_CASE("Mod set matching tolerates removed mods no longer present in the UI", "[addon_config]") {
+    std::vector<Common::ModSet> sets;
+    REQUIRE(Common::UpsertModSet(sets, "With Removed Mod", {DynamicFps, "RemovedMod"}));
+    const std::vector<std::string> known_keys{DynamicFps, MaxResolution};
+    const std::vector<std::string> current_disabled{DynamicFps};
+    CHECK(Common::FindMatchingModSetForKeys(sets, current_disabled, known_keys) ==
+          std::optional<std::size_t>{0});
+}
