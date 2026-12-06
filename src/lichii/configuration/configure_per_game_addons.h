@@ -23,6 +23,8 @@ namespace Core {
 class System;
 }
 
+class QAbstractButton;
+class QComboBox;
 class QGraphicsScene;
 class QStandardItem;
 class QStandardItemModel;
@@ -56,6 +58,9 @@ public:
     QStandardItemModel* Model() const {
         return item_model;
     }
+    QComboBox* ModSetComboBox() const;
+    QAbstractButton* SaveModSetButton() const;
+    QAbstractButton* DeleteModSetButton() const;
     void ReloadAfterModStore(const QSet<QString>& store_toggled);
 
 signals:
@@ -84,6 +89,7 @@ private:
     void LoadConfiguration();
     void OnItemChanged(QStandardItem* item);
     std::vector<std::string> CurrentStoredDisabledAddons() const;
+    std::vector<std::string> KnownStoredAddonKeys() const;
     void RefreshModSetControls(std::string_view preferred_name = {});
     void OnModSetSelected(int index);
     void OnSaveModSet();
