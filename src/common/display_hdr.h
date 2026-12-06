@@ -4,6 +4,8 @@
 #pragma once
 
 #include <atomic>
+#include <filesystem>
+#include <functional>
 #include <mutex>
 #include <optional>
 #include <thread>
@@ -25,6 +27,60 @@ struct DisplayHdrInfo {
 /// Queries the monitor that shows window (an HWND on Windows). Returns nullopt when the platform
 /// has no such query or the window is on no known monitor.
 std::optional<DisplayHdrInfo> QueryDisplayHdr(void* window);
+
+/// Identifies one active monitor target in Windows DisplayConfig.
+struct DisplayHdrTarget {
+    u32 adapter_luid_low{};
+    s32 adapter_luid_high{};
+    u32 target_id{};
+
+    bool operator==(const DisplayHdrTarget&) const = default;
+};
+
+/// HDR capability and user state reported for a DisplayConfig target.
+struct DisplayHdrCapability {
+    bool hdr_supported{};
+    bool hdr_enabled{};
+
+    bool operator==(const DisplayHdrCapability&) const = default;
+};
+
+/// Backend hooks for WindowsHdrSwitchController (real Win32 DisplayConfig in production, fake
+/// callbacks in unit tests).
+struct DisplayHdrSwitchBackend {
+    std::function<std::optional<DisplayHdrTarget>(void* window)> resolve_target;
+    std::function<std::optional<DisplayHdrCapability>(const DisplayHdrTarget& target)> query_state;
+    std::function<bool(const DisplayHdrTarget& target, bool enable)> set_state;
+};
+
+/// Persists/reads/clears the crash-recovery marker for an auto-switched HDR target.
+bool WriteHdrRestoreMarker(const std::filesystem::path& path, const DisplayHdrTarget& target);
+std::optional<DisplayHdrTarget> ReadHdrRestoreMarker(const std::filesystem::path& path);
+void RemoveHdrRestoreMarker(const std::filesystem::path& path);
+
+/// Manages toggling a single monitor into Windows HDR for a game session and restoring SDR on
+/// exit, leaving monitors that were already in HDR untouched.
+class WindowsHdrSwitchController {
+public:
+    explicit WindowsHdrSwitchController(DisplayHdrSwitchBackend backend_);
+
+    bool Acquire(void* window, Settings::HdrMode mode, bool auto_switch_enabled,
+                 const std::filesystem::path& marker_path);
+    bool Release();
+    [[nodiscard]] std::optional<DisplayHdrTarget> ActiveTarget() const;
+
+    static bool RecoverPendingRestore(const std::filesystem::path& marker_path,
+                                      const DisplayHdrSwitchBackend& backend);
+
+private:
+    mutable std::mutex mutex;
+    DisplayHdrSwitchBackend backend;
+    std::optional<DisplayHdrTarget> active_target;
+    std::filesystem::path active_marker_path;
+};
+
+/// Returns the native Win32 DisplayConfig backend on Windows (no-op backend on other platforms).
+DisplayHdrSwitchBackend NativeDisplayHdrSwitchBackend();
 
 /// Follows the HDR state of the monitor that shows a window. Win32 has no change notification for
 /// it: Microsoft's guidance is to re-read DXGI_OUTPUT_DESC1 once IDXGIFactory1::IsCurrent turns
@@ -65,6 +121,17 @@ public:
         return presenting_hdr.load(std::memory_order_acquire);
     }
 
+    /// Switches the game monitor to Windows HDR when auto_switch is enabled, mode is Auto/On, and
+    /// the monitor supports HDR but is currently in SDR. Waits briefly for DXGI to reflect HDR.
+    bool AcquireAutoHdr(void* window, Settings::HdrMode mode, bool auto_switch,
+                        const std::filesystem::path& marker_path);
+
+    /// Restores SDR on the monitor switched by AcquireAutoHdr (no-op if Lichii did not switch it).
+    void ReleaseAutoHdr();
+
+    /// Restores SDR if a previous run left a pending restore marker after a crash or power loss.
+    static bool RecoverPendingHdrRestore(const std::filesystem::path& marker_path);
+
 private:
     void Run(std::stop_token stop);
 
@@ -73,6 +140,7 @@ private:
     std::atomic<u64> generation{};
     std::atomic<void*> window{};
     std::atomic<bool> presenting_hdr{};
+    WindowsHdrSwitchController hdr_switch;
     std::jthread thread;
 };
 
