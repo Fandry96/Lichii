@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -19,9 +20,113 @@
 
 #include <dxgi1_6.h>
 #include <wrl/client.h>
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace Common {
+
+namespace {
+
+bool CommitFileContents(const std::filesystem::path& path, std::string_view content) {
+    if (path.empty()) {
+        return false;
+    }
+    std::error_code ec;
+    if (path.has_parent_path()) {
+        std::filesystem::create_directories(path.parent_path(), ec);
+        if (ec) {
+            return false;
+        }
+    }
+    std::filesystem::path tmp = path;
+    tmp.concat(".tmp");
+
+#ifdef _WIN32
+    HANDLE handle = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                                FILE_ATTRIBUTE_NORMAL | FILE_FLAG_WRITE_THROUGH, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    std::size_t written_total = 0;
+    bool ok = true;
+    while (written_total < content.size()) {
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<std::size_t>(content.size() - written_total, 0x7fffffffU));
+        DWORD written = 0;
+        if (!WriteFile(handle, content.data() + written_total, chunk, &written, nullptr) ||
+            written == 0) {
+            ok = false;
+            break;
+        }
+        written_total += written;
+    }
+    if (ok && !FlushFileBuffers(handle)) {
+        ok = false;
+    }
+    if (!CloseHandle(handle)) {
+        ok = false;
+    }
+    if (!ok || !MoveFileExW(tmp.c_str(), path.c_str(),
+                            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        DeleteFileW(tmp.c_str());
+        return false;
+    }
+    return true;
+#else
+    const int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) {
+        return false;
+    }
+    std::size_t written_total = 0;
+    bool ok = true;
+    while (written_total < content.size()) {
+        const ssize_t n = ::write(fd, content.data() + written_total, content.size() - written_total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if (n == 0) {
+            ok = false;
+            break;
+        }
+        written_total += static_cast<std::size_t>(n);
+    }
+    if (ok && ::fsync(fd) != 0) {
+        ok = false;
+    }
+    if (::close(fd) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    std::filesystem::rename(tmp, path, ec);
+    if (ec) {
+        std::filesystem::remove(tmp, ec);
+        return false;
+    }
+    return true;
+#endif
+}
+
+std::string SanitizeSingleLine(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (const char ch : input) {
+        if (ch != '\r' && ch != '\n') {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+} // Anonymous namespace
 
 #ifdef _WIN32
 namespace {
@@ -47,6 +152,55 @@ struct DisplayConfigSetHdrState {
 };
 static_assert(sizeof(DisplayConfigSetHdrState) == 24);
 
+std::string WideToUtf8(const wchar_t* wide) {
+    if (wide == nullptr || wide[0] == L'\0') {
+        return {};
+    }
+    const int needed = WideCharToMultiByte(CP_UTF8, 0, wide, -1, nullptr, 0, nullptr, nullptr);
+    if (needed <= 1) {
+        return {};
+    }
+    std::string utf8(static_cast<std::size_t>(needed - 1), '\0');
+    if (WideCharToMultiByte(CP_UTF8, 0, wide, -1, utf8.data(), needed, nullptr, nullptr) <= 0) {
+        return {};
+    }
+    return utf8;
+}
+
+DisplayHdrTarget BuildTargetFromPath(const DISPLAYCONFIG_PATH_INFO& path) {
+    DISPLAYCONFIG_TARGET_DEVICE_NAME target_name{};
+    target_name.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+    target_name.header.size = sizeof(target_name);
+    target_name.header.adapterId = path.targetInfo.adapterId;
+    target_name.header.id = path.targetInfo.id;
+    std::string device_path;
+    if (DisplayConfigGetDeviceInfo(&target_name.header) == ERROR_SUCCESS) {
+        device_path = SanitizeSingleLine(WideToUtf8(target_name.monitorDevicePath));
+    }
+    return DisplayHdrTarget{
+        .adapter_luid_low = static_cast<u32>(path.targetInfo.adapterId.LowPart),
+        .adapter_luid_high = static_cast<s32>(path.targetInfo.adapterId.HighPart),
+        .target_id = static_cast<u32>(path.targetInfo.id),
+        .monitor_device_path = std::move(device_path),
+    };
+}
+
+bool QueryActivePaths(std::vector<DISPLAYCONFIG_PATH_INFO>& paths) {
+    UINT32 path_count{}, mode_count{};
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) !=
+        ERROR_SUCCESS) {
+        return false;
+    }
+    paths.resize(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count,
+                           modes.data(), nullptr) != ERROR_SUCCESS) {
+        return false;
+    }
+    paths.resize(path_count);
+    return true;
+}
+
 std::optional<DisplayHdrTarget> ResolveTargetForWindow(void* window) {
     if (window == nullptr) {
         return std::nullopt;
@@ -60,19 +214,12 @@ std::optional<DisplayHdrTarget> ResolveTargetForWindow(void* window) {
     if (!GetMonitorInfoW(monitor, &info)) {
         return std::nullopt;
     }
-    UINT32 path_count{}, mode_count{};
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) !=
-        ERROR_SUCCESS) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    if (!QueryActivePaths(paths)) {
         return std::nullopt;
     }
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count,
-                           modes.data(), nullptr) != ERROR_SUCCESS) {
-        return std::nullopt;
-    }
-    for (UINT32 i = 0; i < path_count; ++i) {
-        const auto& path = paths[i];
+    std::optional<DisplayHdrTarget> matched;
+    for (const auto& path : paths) {
         DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
         source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
         source.header.size = sizeof(source);
@@ -82,13 +229,63 @@ std::optional<DisplayHdrTarget> ResolveTargetForWindow(void* window) {
             std::wcscmp(source.viewGdiDeviceName, info.szDevice) != 0) {
             continue;
         }
-        return DisplayHdrTarget{
-            .adapter_luid_low = static_cast<u32>(path.targetInfo.adapterId.LowPart),
-            .adapter_luid_high = static_cast<s32>(path.targetInfo.adapterId.HighPart),
-            .target_id = static_cast<u32>(path.targetInfo.id),
-        };
+        if (matched) {
+            // Multiple active targets share this source GDI name (clone topology); skip auto-HDR
+            // rather than toggling an arbitrary cloned output.
+            return std::nullopt;
+        }
+        matched = BuildTargetFromPath(path);
     }
-    return std::nullopt;
+    return matched;
+}
+
+std::vector<DisplayHdrTarget> EnumerateActiveTargets() {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    if (!QueryActivePaths(paths)) {
+        return {};
+    }
+    std::vector<DisplayHdrTarget> result;
+    result.reserve(paths.size());
+    for (const auto& path : paths) {
+        result.push_back(BuildTargetFromPath(path));
+    }
+    return result;
+}
+
+u64 FileTimeToU64(const FILETIME& ft) {
+    return (u64{ft.dwHighDateTime} << 32) | u64{ft.dwLowDateTime};
+}
+
+std::pair<u64, u64> CurrentProcessIdentity() {
+    const u64 pid = static_cast<u64>(GetCurrentProcessId());
+    FILETIME created{}, exited{}, kernel{}, user{};
+    if (!GetProcessTimes(GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        return {pid, 0};
+    }
+    return {pid, FileTimeToU64(created)};
+}
+
+bool IsProcessAlive(u64 pid, u64 start_time) {
+    if (pid == 0) {
+        return false;
+    }
+    HANDLE process =
+        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
+    if (process == nullptr) {
+        return false;
+    }
+    DWORD exit_code = 0;
+    const bool got_exit = GetExitCodeProcess(process, &exit_code) != FALSE;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    const bool got_times = GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE;
+    CloseHandle(process);
+    if (!got_exit || exit_code != STILL_ACTIVE) {
+        return false;
+    }
+    if (start_time != 0) {
+        return got_times && FileTimeToU64(created) == start_time;
+    }
+    return true;
 }
 
 std::optional<DisplayHdrCapability> QueryTargetHdrCapability(const DisplayHdrTarget& target) {
@@ -169,7 +366,7 @@ BOOL WINAPI RestoreHdrOnConsoleCtrl(DWORD) {
 }
 
 LONG WINAPI RestoreHdrOnUnhandledException(EXCEPTION_POINTERS* info) {
-    DisplayHdrMonitor::Instance().ReleaseAutoHdr();
+    DisplayHdrMonitor::Instance().TryReleaseAutoHdr();
     if (previous_exception_filter != nullptr) {
         return previous_exception_filter(info);
     }
@@ -187,19 +384,11 @@ void InstallHdrRestoreHandlers() {
 // Nits the desktop shows SDR white at on the monitor whose GDI name is gdi_name: Windows' "SDR
 // content brightness". DISPLAYCONFIG_SDR_WHITE_LEVEL counts in 1/1000 of 80 nits.
 float QuerySdrWhiteLevel(const wchar_t* gdi_name) {
-    UINT32 path_count{}, mode_count{};
-    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) !=
-        ERROR_SUCCESS) {
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths;
+    if (!QueryActivePaths(paths)) {
         return 0.0f;
     }
-    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
-    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
-    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count,
-                           modes.data(), nullptr) != ERROR_SUCCESS) {
-        return 0.0f;
-    }
-    for (UINT32 i = 0; i < path_count; ++i) {
-        const auto& path = paths[i];
+    for (const auto& path : paths) {
         DISPLAYCONFIG_SOURCE_DEVICE_NAME source{};
         source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
         source.header.size = sizeof(source);
@@ -264,7 +453,7 @@ void DisplayHdrMonitor::Watch(void* new_window) {
     if (new_window == nullptr || window.exchange(new_window) == new_window) {
         return;
     }
-    Update(QueryDisplayHdr(new_window));
+    Update(QueryDisplayHdr(new_window), ResolveTargetForWindow(new_window));
     if (!thread.joinable()) {
         thread = std::jthread([this](std::stop_token stop) { Run(stop); });
     }
@@ -281,13 +470,17 @@ void DisplayHdrMonitor::Run(std::stop_token stop) {
         if (stop.stop_requested()) {
             break;
         }
+        const u64 gen_before = generation.load(std::memory_order_acquire);
         // A factory kept between reads outlived the module holding its vtable once emulation
         // stopped, and IsCurrent crashed.
         Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
         if (FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
             continue;
         }
-        Update(QueryDisplayHdr(factory.Get(), static_cast<HWND>(window.load())));
+        auto* const current_window = static_cast<HWND>(window.load());
+        const auto info = QueryDisplayHdr(factory.Get(), current_window);
+        const auto target = ResolveTargetForWindow(current_window);
+        UpdateIfUnchanged(gen_before, info, target);
     }
 }
 #else
@@ -304,70 +497,148 @@ DisplayHdrSwitchBackend NativeDisplayHdrSwitchBackend() {
 #ifdef _WIN32
     return DisplayHdrSwitchBackend{
         .resolve_target = ResolveTargetForWindow,
+        .enumerate_targets = EnumerateActiveTargets,
         .query_state = QueryTargetHdrCapability,
         .set_state = SetTargetHdrState,
+        .current_process_identity = CurrentProcessIdentity,
+        .is_process_alive = IsProcessAlive,
     };
 #else
     return DisplayHdrSwitchBackend{
         .resolve_target = [](void*) -> std::optional<DisplayHdrTarget> { return std::nullopt; },
+        .enumerate_targets = []() -> std::vector<DisplayHdrTarget> { return {}; },
         .query_state = [](const DisplayHdrTarget&) -> std::optional<DisplayHdrCapability> {
             return std::nullopt;
         },
         .set_state = [](const DisplayHdrTarget&, bool) { return false; },
+        .current_process_identity = []() -> std::pair<u64, u64> { return {0, 0}; },
+        .is_process_alive = [](u64, u64) { return false; },
     };
 #endif
 }
 
-bool WriteHdrRestoreMarker(const std::filesystem::path& path, const DisplayHdrTarget& target) {
-    if (path.empty()) {
-        return false;
-    }
-    std::error_code ec;
-    if (path.has_parent_path()) {
-        std::filesystem::create_directories(path.parent_path(), ec);
-    }
-    std::ofstream out(path, std::ios::out | std::ios::trunc);
-    if (!out.is_open()) {
-        return false;
-    }
-    out << target.adapter_luid_low << ' ' << target.adapter_luid_high << ' ' << target.target_id
-        << '\n';
-    out.flush();
-    return out.good();
+bool WriteHdrRestoreMarker(const std::filesystem::path& path, const HdrRestoreRecord& record) {
+    std::ostringstream oss;
+    oss << "v2\n"
+        << record.owner_pid << ' ' << record.owner_start_time << ' '
+        << record.target.adapter_luid_low << ' ' << record.target.adapter_luid_high << ' '
+        << record.target.target_id << '\n'
+        << SanitizeSingleLine(record.target.monitor_device_path) << '\n';
+    return CommitFileContents(path, oss.str());
 }
 
-std::optional<DisplayHdrTarget> ReadHdrRestoreMarker(const std::filesystem::path& path) {
+HdrRestoreMarkerRead ReadHdrRestoreMarkerState(const std::filesystem::path& path) {
     if (path.empty()) {
-        return std::nullopt;
+        return {};
+    }
+    std::error_code ec;
+    if (!std::filesystem::exists(path, ec) || ec) {
+        return {};
     }
     std::ifstream in(path);
     if (!in.is_open()) {
-        return std::nullopt;
+        return {HdrRestoreMarkerStatus::Malformed, std::nullopt};
     }
-    DisplayHdrTarget target{};
-    if (!(in >> target.adapter_luid_low >> target.adapter_luid_high >> target.target_id)) {
-        return std::nullopt;
+    std::string line1;
+    if (!std::getline(in, line1)) {
+        return {HdrRestoreMarkerStatus::Malformed, std::nullopt};
     }
-    return target;
+    if (!line1.empty() && line1.back() == '\r') {
+        line1.pop_back();
+    }
+    if (line1 == "completed") {
+        return {};
+    }
+    if (line1 == "v2") {
+        std::string line2;
+        if (!std::getline(in, line2)) {
+            return {HdrRestoreMarkerStatus::Malformed, std::nullopt};
+        }
+        std::istringstream iss(line2);
+        HdrRestoreRecord record{};
+        std::string extra;
+        if (!(iss >> record.owner_pid >> record.owner_start_time >>
+              record.target.adapter_luid_low >> record.target.adapter_luid_high >>
+              record.target.target_id) ||
+            (iss >> extra)) {
+            return {HdrRestoreMarkerStatus::Malformed, std::nullopt};
+        }
+        std::string line3;
+        if (std::getline(in, line3)) {
+            if (!line3.empty() && line3.back() == '\r') {
+                line3.pop_back();
+            }
+            record.target.monitor_device_path = SanitizeSingleLine(line3);
+        }
+        return {HdrRestoreMarkerStatus::Valid, std::move(record)};
+    }
+
+    // Legacy v1 single-line format: <luid_low> <luid_high> <target_id>
+    std::istringstream iss(line1);
+    HdrRestoreRecord legacy{};
+    std::string extra;
+    if ((iss >> legacy.target.adapter_luid_low >> legacy.target.adapter_luid_high >>
+         legacy.target.target_id) &&
+        !(iss >> extra)) {
+        return {HdrRestoreMarkerStatus::Valid, std::move(legacy)};
+    }
+    return {HdrRestoreMarkerStatus::Malformed, std::nullopt};
 }
 
-void RemoveHdrRestoreMarker(const std::filesystem::path& path) {
+std::optional<HdrRestoreRecord> ReadHdrRestoreMarker(const std::filesystem::path& path) {
+    return ReadHdrRestoreMarkerState(path).record;
+}
+
+bool InvalidateAndRemoveHdrRestoreMarker(const std::filesystem::path& path) {
     if (path.empty()) {
-        return;
+        return true;
     }
     std::error_code ec;
+    if (!std::filesystem::exists(path, ec)) {
+        return !ec;
+    }
+    if (!CommitFileContents(path, "completed\n")) {
+        return false;
+    }
     std::filesystem::remove(path, ec);
+    return true;
 }
 
 WindowsHdrSwitchController::WindowsHdrSwitchController(DisplayHdrSwitchBackend backend_)
     : backend{std::move(backend_)} {}
 
+bool WindowsHdrSwitchController::ReleaseLocked() {
+    if (!active_target) {
+        return false;
+    }
+    bool sdr_confirmed = backend.set_state && backend.set_state(*active_target, false);
+    if (!sdr_confirmed && backend.query_state) {
+        if (const auto cap = backend.query_state(*active_target); cap && !cap->hdr_enabled) {
+            sdr_confirmed = true;
+        }
+    }
+    if (!sdr_confirmed) {
+        return false;
+    }
+    if (!InvalidateAndRemoveHdrRestoreMarker(active_marker_path)) {
+        return false;
+    }
+    active_target.reset();
+    active_marker_path.clear();
+    return true;
+}
+
 bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode mode,
                                          bool auto_switch_enabled,
                                          const std::filesystem::path& marker_path) {
     std::scoped_lock lock{mutex};
-    if (!auto_switch_enabled || mode == Settings::HdrMode::Off || !backend.resolve_target ||
-        !backend.query_state || !backend.set_state) {
+    if (!auto_switch_enabled || mode == Settings::HdrMode::Off) {
+        if (active_target) {
+            ReleaseLocked();
+        }
+        return false;
+    }
+    if (!backend.resolve_target || !backend.query_state || !backend.set_state) {
         return false;
     }
     const auto target = backend.resolve_target(target_window);
@@ -378,20 +649,28 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
         if (*active_target == *target) {
             return true;
         }
-        backend.set_state(*active_target, false);
-        RemoveHdrRestoreMarker(active_marker_path);
-        active_target.reset();
-        active_marker_path.clear();
+        if (!ReleaseLocked()) {
+            return false;
+        }
     }
     const auto cap = backend.query_state(*target);
     if (!cap || !cap->hdr_supported || cap->hdr_enabled) {
         return false;
     }
-    if (!marker_path.empty()) {
-        WriteHdrRestoreMarker(marker_path, *target);
+    if (marker_path.empty()) {
+        return false;
+    }
+    HdrRestoreRecord record{.target = *target};
+    if (backend.current_process_identity) {
+        const auto [pid, start_time] = backend.current_process_identity();
+        record.owner_pid = pid;
+        record.owner_start_time = start_time;
+    }
+    if (!WriteHdrRestoreMarker(marker_path, record)) {
+        return false;
     }
     if (!backend.set_state(*target, true)) {
-        RemoveHdrRestoreMarker(marker_path);
+        InvalidateAndRemoveHdrRestoreMarker(marker_path);
         return false;
     }
     active_target = *target;
@@ -401,14 +680,15 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
 
 bool WindowsHdrSwitchController::Release() {
     std::scoped_lock lock{mutex};
-    if (!active_target) {
+    return ReleaseLocked();
+}
+
+bool WindowsHdrSwitchController::TryRelease() {
+    std::unique_lock lock{mutex, std::try_to_lock};
+    if (!lock.owns_lock()) {
         return false;
     }
-    const bool ok = backend.set_state && backend.set_state(*active_target, false);
-    RemoveHdrRestoreMarker(active_marker_path);
-    active_target.reset();
-    active_marker_path.clear();
-    return ok;
+    return ReleaseLocked();
 }
 
 std::optional<DisplayHdrTarget> WindowsHdrSwitchController::ActiveTarget() const {
@@ -418,20 +698,56 @@ std::optional<DisplayHdrTarget> WindowsHdrSwitchController::ActiveTarget() const
 
 bool WindowsHdrSwitchController::RecoverPendingRestore(const std::filesystem::path& marker_path,
                                                        const DisplayHdrSwitchBackend& backend) {
-    const auto target = ReadHdrRestoreMarker(marker_path);
-    if (!target) {
-        RemoveHdrRestoreMarker(marker_path);
+    const auto parsed = ReadHdrRestoreMarkerState(marker_path);
+    if (parsed.status == HdrRestoreMarkerStatus::MissingOrCompleted) {
         return false;
     }
-    bool restored = false;
-    if (backend.query_state && backend.set_state) {
-        const auto cap = backend.query_state(*target);
-        if (!cap || cap->hdr_enabled) {
-            restored = backend.set_state(*target, false);
-        }
+    if (parsed.status == HdrRestoreMarkerStatus::Malformed || !parsed.record) {
+        InvalidateAndRemoveHdrRestoreMarker(marker_path);
+        return false;
     }
-    RemoveHdrRestoreMarker(marker_path);
-    return restored;
+    const HdrRestoreRecord& record = *parsed.record;
+    if (record.owner_pid != 0 && backend.is_process_alive &&
+        backend.is_process_alive(record.owner_pid, record.owner_start_time)) {
+        return false;
+    }
+
+    DisplayHdrTarget resolved = record.target;
+    if (!record.target.monitor_device_path.empty()) {
+        if (!backend.enumerate_targets) {
+            return false;
+        }
+        std::optional<DisplayHdrTarget> found;
+        for (const auto& candidate : backend.enumerate_targets()) {
+            if (candidate.monitor_device_path == record.target.monitor_device_path) {
+                if (found) {
+                    return false;
+                }
+                found = candidate;
+            }
+        }
+        if (!found) {
+            return false;
+        }
+        resolved = *found;
+    }
+
+    if (!backend.query_state || !backend.set_state) {
+        return false;
+    }
+    const auto cap = backend.query_state(resolved);
+    if (!cap) {
+        return false;
+    }
+    if (!cap->hdr_enabled) {
+        InvalidateAndRemoveHdrRestoreMarker(marker_path);
+        return false;
+    }
+    if (!backend.set_state(resolved, false)) {
+        return false;
+    }
+    InvalidateAndRemoveHdrRestoreMarker(marker_path);
+    return true;
 }
 
 DisplayHdrMonitor::DisplayHdrMonitor() : hdr_switch{NativeDisplayHdrSwitchBackend()} {}
@@ -448,11 +764,12 @@ bool DisplayHdrMonitor::AcquireAutoHdr(void* target_window, Settings::HdrMode mo
     }
 #ifdef _WIN32
     InstallHdrRestoreHandlers();
+    const auto target = ResolveTargetForWindow(target_window);
     // Give Windows a short window to finish the SDR->HDR mode transition so the first swapchain
     // sees DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 immediately.
     for (int attempt = 0; attempt < 10; ++attempt) {
         const auto info = QueryDisplayHdr(target_window);
-        Update(info);
+        Update(info, target);
         if (info && info->hdr_enabled) {
             break;
         }
@@ -468,7 +785,18 @@ void DisplayHdrMonitor::ReleaseAutoHdr() {
     }
 #ifdef _WIN32
     if (void* const current_window = window.load(); current_window != nullptr) {
-        Update(QueryDisplayHdr(current_window));
+        Update(QueryDisplayHdr(current_window), ResolveTargetForWindow(current_window));
+    }
+#endif
+}
+
+void DisplayHdrMonitor::TryReleaseAutoHdr() {
+    if (!hdr_switch.TryRelease()) {
+        return;
+    }
+#ifdef _WIN32
+    if (void* const current_window = window.load(); current_window != nullptr) {
+        Update(QueryDisplayHdr(current_window), ResolveTargetForWindow(current_window));
     }
 #endif
 }
@@ -494,6 +822,34 @@ bool DisplayHdrMonitor::Update(const std::optional<DisplayHdrInfo>& info) {
         return false;
     }
     current = info;
+    generation.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+bool DisplayHdrMonitor::Update(const std::optional<DisplayHdrInfo>& info,
+                               const std::optional<DisplayHdrTarget>& target) {
+    std::scoped_lock lock{mutex};
+    if (info == current && target == current_target) {
+        return false;
+    }
+    current = info;
+    current_target = target;
+    generation.fetch_add(1, std::memory_order_acq_rel);
+    return true;
+}
+
+bool DisplayHdrMonitor::UpdateIfUnchanged(u64 expected_generation,
+                                          const std::optional<DisplayHdrInfo>& info,
+                                          const std::optional<DisplayHdrTarget>& target) {
+    std::scoped_lock lock{mutex};
+    if (generation.load(std::memory_order_acquire) != expected_generation) {
+        return false;
+    }
+    if (info == current && target == current_target) {
+        return false;
+    }
+    current = info;
+    current_target = target;
     generation.fetch_add(1, std::memory_order_acq_rel);
     return true;
 }
