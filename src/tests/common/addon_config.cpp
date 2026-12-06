@@ -18,7 +18,9 @@ public:
     }
 
     using Config::ReadDisabledAddOnValues;
+    using Config::ReadModSetValues;
     using Config::SaveDisabledAddOnValues;
+    using Config::SaveModSetValues;
 
     std::string Serialize() const {
         std::string data;
@@ -30,6 +32,7 @@ public:
         config = std::make_unique<CSimpleIniA>();
         REQUIRE(config->LoadData(data) >= 0);
         ReadDisabledAddOnValues();
+        ReadModSetValues();
     }
 
 private:
@@ -57,13 +60,17 @@ private:
 };
 
 struct AddonSettingsScope {
-    AddonSettingsScope() : disabled{std::exchange(Settings::values.disabled_addons, {})} {}
+    AddonSettingsScope()
+        : disabled{std::exchange(Settings::values.disabled_addons, {})},
+          mod_sets{std::exchange(Settings::values.mod_sets, {})} {}
 
     ~AddonSettingsScope() {
         Settings::values.disabled_addons = std::move(disabled);
+        Settings::values.mod_sets = std::move(mod_sets);
     }
 
     decltype(Settings::values.disabled_addons) disabled;
+    decltype(Settings::values.mod_sets) mod_sets;
 };
 
 } // namespace
@@ -107,4 +114,85 @@ TEST_CASE("Legacy Add-On configs retain default-on built-ins", "[addon_config]")
     config.SaveDisabledAddOnValues();
     config.Load(config.Serialize());
     REQUIRE(Settings::values.disabled_addons.empty());
+    REQUIRE(Settings::values.mod_sets.empty());
+}
+
+TEST_CASE("Mod sets normalize, match, upsert, rename, and delete cleanly", "[addon_config]") {
+    std::vector<Common::ModSet> sets;
+    REQUIRE_FALSE(Common::UpsertModSet(sets, "   ", {}));
+    REQUIRE(sets.empty());
+
+    REQUIRE(Common::UpsertModSet(sets, "  Vanilla 60 FPS  ", {MaxResolution, DynamicFps, MaxResolution}));
+    REQUIRE(sets.size() == 1);
+    CHECK(sets[0].name == "Vanilla 60 FPS");
+    const std::vector<std::string> expected_both{DynamicFps, MaxResolution};
+    CHECK(sets[0].disabled_addons == expected_both);
+
+    // Matching is order-independent.
+    const std::vector<std::string> reversed{MaxResolution, DynamicFps};
+    CHECK(Common::FindMatchingModSet(sets, reversed) == std::optional<std::size_t>{0});
+    CHECK_FALSE(Common::FindMatchingModSet(sets, std::vector<std::string>{DynamicFps}).has_value());
+
+    // Case-insensitive overwrite updates the existing entry in place.
+    REQUIRE(Common::UpsertModSet(sets, "vanilla 60 fps", {DynamicFps}));
+    REQUIRE(sets.size() == 1);
+    CHECK(sets[0].name == "vanilla 60 fps");
+    CHECK(sets[0].disabled_addons == std::vector<std::string>{DynamicFps});
+
+    // Add second set, test rename collision rejection, rename success, and delete.
+    REQUIRE(Common::UpsertModSet(sets, "HD Textures", {}));
+    REQUIRE(sets.size() == 2);
+    CHECK_FALSE(Common::RenameModSet(sets, "HD Textures", "VANILLA 60 FPS"));
+    CHECK_FALSE(Common::RenameModSet(sets, "HD Textures", "   "));
+    REQUIRE(Common::RenameModSet(sets, "HD Textures", "HD + Ultrawide"));
+    CHECK(sets[1].name == "HD + Ultrawide");
+
+    // Regular vs off-by-default add-on enablement check.
+    CHECK(Common::IsAddonEnabledInSet(sets[0].disabled_addons, "NewMod", false));
+    CHECK_FALSE(Common::IsAddonEnabledInSet(sets[0].disabled_addons, DynamicFps, false));
+    const std::vector<std::string> with_opt_in{"+OptionalPatch"};
+    CHECK(Common::IsAddonEnabledInSet(with_opt_in, "OptionalPatch", true, "+OptionalPatch"));
+    CHECK_FALSE(Common::IsAddonEnabledInSet(sets[0].disabled_addons, "OptionalPatch", true,
+                                            "+OptionalPatch"));
+
+    REQUIRE(Common::DeleteModSet(sets, "VANILLA 60 FPS"));
+    REQUIRE(sets.size() == 1);
+    CHECK(sets[0].name == "HD + Ultrawide");
+    CHECK_FALSE(Common::DeleteModSet(sets, "Missing"));
+}
+
+TEST_CASE("Per-game Mod Sets survive repeated config saves and loads", "[addon_config]") {
+    AddonSettingsScope scope;
+    AddonConfig config;
+    constexpr u64 SecondTitleId = 0x0100000000010000;
+
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Vanilla 60",
+                         {MaxResolution});
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "All On", {});
+    Common::UpsertModSet(Settings::values.mod_sets[SecondTitleId], "Randomizer",
+                         {"BaseMod", "Update@131072"});
+
+    for (int i = 0; i < 3; ++i) {
+        config.SaveModSetValues();
+        const auto saved = config.Serialize();
+        Settings::values.mod_sets.clear();
+        config.Load(saved);
+        REQUIRE(Settings::values.mod_sets.size() == 2);
+        REQUIRE(Settings::values.mod_sets.at(OcarinaTitleId).size() == 2);
+        CHECK(Settings::values.mod_sets.at(OcarinaTitleId)[0].name == "Vanilla 60");
+        CHECK(Settings::values.mod_sets.at(OcarinaTitleId)[0].disabled_addons ==
+              std::vector<std::string>{MaxResolution});
+        CHECK(Settings::values.mod_sets.at(OcarinaTitleId)[1].name == "All On");
+        CHECK(Settings::values.mod_sets.at(OcarinaTitleId)[1].disabled_addons.empty());
+        REQUIRE(Settings::values.mod_sets.at(SecondTitleId).size() == 1);
+        CHECK(Settings::values.mod_sets.at(SecondTitleId)[0].name == "Randomizer");
+        const std::vector<std::string> expected_second{"BaseMod", "Update@131072"};
+        CHECK(Settings::values.mod_sets.at(SecondTitleId)[0].disabled_addons == expected_second);
+    }
+
+    // Deleting all mod sets clears [ModSets] cleanly on reload.
+    Settings::values.mod_sets.clear();
+    config.SaveModSetValues();
+    config.Load(config.Serialize());
+    REQUIRE(Settings::values.mod_sets.empty());
 }
