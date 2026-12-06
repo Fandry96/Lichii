@@ -132,6 +132,13 @@ struct Values {
     Setting<bool> hide_mouse{
         linkage, true, "hideInactiveMouse", Category::UiGeneral, Settings::Specialization::Default,
         true,    true};
+    Setting<bool> show_shader_toast{linkage,
+                                    true,
+                                    "show_shader_toast",
+                                    Category::UiGeneral,
+                                    Settings::Specialization::Default,
+                                    true,
+                                    true};
     // Set when Vulkan is known to crash the application
     bool has_broken_vulkan = false;
 

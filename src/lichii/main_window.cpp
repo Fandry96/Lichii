@@ -7589,7 +7589,8 @@ void MainWindow::UpdateStatusBar() {
     dlss_evaluations = dlss.evaluations;
     const int left = std::max(shader_notify.ShadersLeft(), 0);
     ingame_bar->Shaders()->SetProgress(shaders_building, left);
-    if (fullscreen_shader_toast && ingame_fullscreen && left > 0) {
+    const bool show_shader_toast = UISettings::values.show_shader_toast.GetValue();
+    if (fullscreen_shader_toast && ingame_fullscreen && left > 0 && show_shader_toast) {
         if (!fullscreen_shader_active) {
             fullscreen_shader_active = true;
             fullscreen_shader_toast->ShowShaders(ui->action_Single_Window_Mode->isChecked()
@@ -7600,6 +7601,9 @@ void MainWindow::UpdateStatusBar() {
             fullscreen_shader_toast->SetShaderCount(shaders_building > 0 ? shaders_building : left);
         }
     } else {
+        if (fullscreen_shader_toast && !show_shader_toast && fullscreen_shader_toast->isVisible()) {
+            fullscreen_shader_toast->hide();
+        }
         fullscreen_shader_active = false;
     }
 
