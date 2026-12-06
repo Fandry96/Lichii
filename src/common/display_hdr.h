@@ -8,7 +8,10 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 
 #include "common/common_types.h"
 #include "common/settings_enums.h"
@@ -28,13 +31,35 @@ struct DisplayHdrInfo {
 /// has no such query or the window is on no known monitor.
 std::optional<DisplayHdrInfo> QueryDisplayHdr(void* window);
 
-/// Identifies one active monitor target in Windows DisplayConfig.
+/// Identifies one active monitor target in Windows DisplayConfig, plus a persistent monitor
+/// device path that survives LUID changes across reboots.
 struct DisplayHdrTarget {
     u32 adapter_luid_low{};
     s32 adapter_luid_high{};
     u32 target_id{};
+    std::string monitor_device_path;
 
     bool operator==(const DisplayHdrTarget&) const = default;
+};
+
+/// Crash-recovery record written before switching a monitor into Windows HDR.
+struct HdrRestoreRecord {
+    DisplayHdrTarget target;
+    u64 owner_pid{};
+    u64 owner_start_time{};
+
+    bool operator==(const HdrRestoreRecord&) const = default;
+};
+
+enum class HdrRestoreMarkerStatus {
+    MissingOrCompleted,
+    Malformed,
+    Valid,
+};
+
+struct HdrRestoreMarkerRead {
+    HdrRestoreMarkerStatus status{HdrRestoreMarkerStatus::MissingOrCompleted};
+    std::optional<HdrRestoreRecord> record;
 };
 
 /// HDR capability and user state reported for a DisplayConfig target.
@@ -49,14 +74,18 @@ struct DisplayHdrCapability {
 /// callbacks in unit tests).
 struct DisplayHdrSwitchBackend {
     std::function<std::optional<DisplayHdrTarget>(void* window)> resolve_target;
+    std::function<std::vector<DisplayHdrTarget>()> enumerate_targets;
     std::function<std::optional<DisplayHdrCapability>(const DisplayHdrTarget& target)> query_state;
     std::function<bool(const DisplayHdrTarget& target, bool enable)> set_state;
+    std::function<std::pair<u64, u64>()> current_process_identity;
+    std::function<bool(u64 pid, u64 start_time)> is_process_alive;
 };
 
-/// Persists/reads/clears the crash-recovery marker for an auto-switched HDR target.
-bool WriteHdrRestoreMarker(const std::filesystem::path& path, const DisplayHdrTarget& target);
-std::optional<DisplayHdrTarget> ReadHdrRestoreMarker(const std::filesystem::path& path);
-void RemoveHdrRestoreMarker(const std::filesystem::path& path);
+/// Crash-safely persists, inspects, or invalidates and removes the SDR restore marker.
+bool WriteHdrRestoreMarker(const std::filesystem::path& path, const HdrRestoreRecord& record);
+HdrRestoreMarkerRead ReadHdrRestoreMarkerState(const std::filesystem::path& path);
+std::optional<HdrRestoreRecord> ReadHdrRestoreMarker(const std::filesystem::path& path);
+bool InvalidateAndRemoveHdrRestoreMarker(const std::filesystem::path& path);
 
 /// Manages toggling a single monitor into Windows HDR for a game session and restoring SDR on
 /// exit, leaving monitors that were already in HDR untouched.
@@ -67,12 +96,16 @@ public:
     bool Acquire(void* window, Settings::HdrMode mode, bool auto_switch_enabled,
                  const std::filesystem::path& marker_path);
     bool Release();
+    /// Non-blocking variant safe inside an unhandled-exception filter.
+    bool TryRelease();
     [[nodiscard]] std::optional<DisplayHdrTarget> ActiveTarget() const;
 
     static bool RecoverPendingRestore(const std::filesystem::path& marker_path,
                                       const DisplayHdrSwitchBackend& backend);
 
 private:
+    bool ReleaseLocked();
+
     mutable std::mutex mutex;
     DisplayHdrSwitchBackend backend;
     std::optional<DisplayHdrTarget> active_target;
@@ -106,13 +139,21 @@ public:
     /// The last reading; nullopt before Watch, on hosts without a query, or off any monitor.
     [[nodiscard]] std::optional<DisplayHdrInfo> Current() const;
 
-    /// Counts the changes of Current(), so callers can compare it each frame for free.
+    /// Counts the changes of Current() or the window's active display target.
     [[nodiscard]] u64 Generation() const {
         return generation.load(std::memory_order_acquire);
     }
 
     /// Stores a reading; returns true, and bumps the generation, when it differs from the last.
     bool Update(const std::optional<DisplayHdrInfo>& info);
+
+    /// Stores both display info and active target; bumps generation when either changes.
+    bool Update(const std::optional<DisplayHdrInfo>& info,
+                const std::optional<DisplayHdrTarget>& target);
+
+    /// Stores info/target only if generation still equals expected_generation under the lock.
+    bool UpdateIfUnchanged(u64 expected_generation, const std::optional<DisplayHdrInfo>& info,
+                           const std::optional<DisplayHdrTarget>& target);
 
     /// Whether the host swapchain currently presents HDR (HDR10 or scRGB). Set by the presenter
     /// whenever it creates a swapchain; a change bumps the generation.
@@ -129,6 +170,9 @@ public:
     /// Restores SDR on the monitor switched by AcquireAutoHdr (no-op if Lichii did not switch it).
     void ReleaseAutoHdr();
 
+    /// Non-blocking variant for unhandled-exception handlers.
+    void TryReleaseAutoHdr();
+
     /// Restores SDR if a previous run left a pending restore marker after a crash or power loss.
     static bool RecoverPendingHdrRestore(const std::filesystem::path& marker_path);
 
@@ -137,6 +181,7 @@ private:
 
     mutable std::mutex mutex;
     std::optional<DisplayHdrInfo> current;
+    std::optional<DisplayHdrTarget> current_target;
     std::atomic<u64> generation{};
     std::atomic<void*> window{};
     std::atomic<bool> presenting_hdr{};
