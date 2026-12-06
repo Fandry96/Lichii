@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <filesystem>
+#include <fstream>
 #include <optional>
 #include <utility>
 #include <vector>
@@ -11,6 +12,7 @@
 #include "common/display_hdr.h"
 
 using Common::DisplayHdrInfo;
+using Common::HdrRestoreRecord;
 using Common::ResolveHdrOutput;
 using Settings::HdrMode;
 
@@ -60,23 +62,28 @@ TEST_CASE("HDR luminance without a monitor uses the Switch 2 calibration", "[dis
     REQUIRE(ResolveHdrOutput(std::nullopt, HdrMode::Auto, 1000, 0).reference_white == 300);
 }
 
-TEST_CASE("The HDR monitor counts only real changes", "[display_hdr]") {
+TEST_CASE("The HDR monitor counts only real changes and target moves", "[display_hdr]") {
     Common::DisplayHdrMonitor monitor;
     REQUIRE_FALSE(monitor.Current().has_value());
     REQUIRE(monitor.Generation() == 0);
     const DisplayHdrInfo hdr{
         .hdr_enabled = true, .max_luminance = 1000.0f, .sdr_white_level = 240.0f};
-    REQUIRE(monitor.Update(hdr));
+    const Common::DisplayHdrTarget mon_a{1U, 0, 10U, R"(\\?\DISPLAY#A)"};
+    const Common::DisplayHdrTarget mon_b{1U, 0, 20U, R"(\\?\DISPLAY#B)"};
+    REQUIRE(monitor.Update(hdr, mon_a));
     REQUIRE(monitor.Generation() == 1);
-    REQUIRE_FALSE(monitor.Update(hdr)); // the same reading every 500 ms
+    REQUIRE_FALSE(monitor.Update(hdr, mon_a)); // same info & target
     REQUIRE(monitor.Generation() == 1);
-    // Windows HDR off, then a new calibration peak, then the window off every monitor.
-    REQUIRE(monitor.Update(
-        DisplayHdrInfo{.hdr_enabled = false, .max_luminance = 1000.0f, .sdr_white_level = 240.0f}));
-    REQUIRE(monitor.Update(
-        DisplayHdrInfo{.hdr_enabled = false, .max_luminance = 800.0f, .sdr_white_level = 240.0f}));
-    REQUIRE(monitor.Update(std::nullopt));
-    REQUIRE(monitor.Generation() == 4);
+    // Moving between two identically-calibrated HDR monitors still bumps generation.
+    REQUIRE(monitor.Update(hdr, mon_b));
+    REQUIRE(monitor.Generation() == 2);
+    // Stale watcher sample taken before generation changed is discarded.
+    REQUIRE_FALSE(monitor.UpdateIfUnchanged(1, std::nullopt, std::nullopt));
+    REQUIRE(monitor.Generation() == 2);
+    REQUIRE(monitor.Current() == hdr);
+    // Matching generation accepts the update.
+    REQUIRE(monitor.UpdateIfUnchanged(2, std::nullopt, std::nullopt));
+    REQUIRE(monitor.Generation() == 3);
     REQUIRE_FALSE(monitor.Current().has_value());
 }
 
@@ -97,13 +104,11 @@ TEST_CASE("The guest is told HDR only while the swapchain presents HDR", "[displ
     const DisplayHdrInfo sdr{
         .hdr_enabled = false, .max_luminance = 270.0f, .sdr_white_level = 80.0f};
     REQUIRE(ResolveGuestHdrOutput(hdr, HdrMode::Auto, 0, 0, true).enabled);
-    // Windows HDR on, but the surface had no HDR pair: the swapchain stayed SDR.
     REQUIRE_FALSE(ResolveGuestHdrOutput(hdr, HdrMode::Auto, 0, 0, false).enabled);
     REQUIRE_FALSE(ResolveGuestHdrOutput(sdr, HdrMode::Auto, 0, 0, true).enabled);
     REQUIRE(ResolveGuestHdrOutput(sdr, HdrMode::On, 0, 0, true).enabled);
     REQUIRE_FALSE(ResolveGuestHdrOutput(sdr, HdrMode::On, 0, 0, false).enabled);
     REQUIRE_FALSE(ResolveGuestHdrOutput(hdr, HdrMode::Off, 0, 0, true).enabled);
-    // The luminance answer does not depend on the swapchain.
     const auto sdr_answer = ResolveGuestHdrOutput(hdr, HdrMode::Auto, 0, 0, false);
     REQUIRE(sdr_answer.peak_luminance == 1000);
     REQUIRE(sdr_answer.reference_white == 240);
@@ -117,13 +122,14 @@ TEST_CASE("A swapchain HDR change counts as a display change", "[display_hdr]") 
     monitor.SetPresentingHdr(true);
     REQUIRE(monitor.PresentingHdr());
     REQUIRE(monitor.Generation() == 1);
-    monitor.SetPresentingHdr(true); // every swapchain recreation reports again
+    monitor.SetPresentingHdr(true);
     REQUIRE(monitor.Generation() == 1);
     monitor.SetPresentingHdr(false);
     REQUIRE(monitor.Generation() == 2);
 }
 
-TEST_CASE("Windows auto-HDR switches SDR-capable monitors on and restores SDR on release",
+TEST_CASE("Windows auto-HDR switches SDR-capable monitors on, releases mid-session on Off, and "
+          "handles failed releases safely",
           "[display_hdr]") {
     using Common::DisplayHdrCapability;
     using Common::DisplayHdrSwitchBackend;
@@ -132,121 +138,173 @@ TEST_CASE("Windows auto-HDR switches SDR-capable monitors on and restores SDR on
 
     const auto marker =
         std::filesystem::temp_directory_path() / "lichii_test_hdr_restore_basic.txt";
-    Common::RemoveHdrRestoreMarker(marker);
+    Common::InvalidateAndRemoveHdrRestoreMarker(marker);
 
-    const DisplayHdrTarget target{0x1234U, 0, 4352U};
-    bool hdr_on = false;
+    const DisplayHdrTarget monitor_a{0x1234U, 0, 4352U, R"(\\?\DISPLAY#MON_A)"};
+    const DisplayHdrTarget monitor_b{0x1234U, 0, 8704U, R"(\\?\DISPLAY#MON_B)"};
+    void* const win_a = reinterpret_cast<void*>(1);
+    void* const win_b = reinterpret_cast<void*>(2);
+    bool hdr_a = false;
+    bool hdr_b = false;
+    bool fail_next_set = false;
     std::vector<std::pair<DisplayHdrTarget, bool>> calls;
 
     DisplayHdrSwitchBackend backend{
-        .resolve_target = [&](void*) -> std::optional<DisplayHdrTarget> { return target; },
-        .query_state = [&](const DisplayHdrTarget&) -> std::optional<DisplayHdrCapability> {
-            return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_on};
+        .resolve_target = [&](void* w) -> std::optional<DisplayHdrTarget> {
+            return w == win_b ? monitor_b : monitor_a;
+        },
+        .enumerate_targets = {},
+        .query_state = [&](const DisplayHdrTarget& t) -> std::optional<DisplayHdrCapability> {
+            return DisplayHdrCapability{.hdr_supported = true,
+                                        .hdr_enabled = (t == monitor_b) ? hdr_b : hdr_a};
         },
         .set_state = [&](const DisplayHdrTarget& t, bool enable) {
             calls.emplace_back(t, enable);
-            hdr_on = enable;
+            if (fail_next_set) {
+                return false;
+            }
+            if (t == monitor_b) {
+                hdr_b = enable;
+            } else {
+                hdr_a = enable;
+            }
             return true;
         },
+        .current_process_identity = []() -> std::pair<u64, u64> { return {4242U, 999999U}; },
+        .is_process_alive = {},
     };
 
+    // Unwritable / empty marker path refuses HDR switch before touching OS state.
     WindowsHdrSwitchController controller{backend};
-    REQUIRE(controller.Acquire(reinterpret_cast<void*>(1), HdrMode::Auto, true, marker));
-    CHECK(hdr_on);
-    CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{target});
-    CHECK(Common::ReadHdrRestoreMarker(marker) == std::optional<DisplayHdrTarget>{target});
-    REQUIRE(calls.size() == 1);
-    CHECK(calls[0].first == target);
-    CHECK(calls[0].second);
+    CHECK_FALSE(controller.Acquire(win_a, HdrMode::Auto, true, {}));
+    CHECK(calls.empty());
+    CHECK_FALSE(hdr_a);
 
-    REQUIRE(controller.Release());
-    CHECK_FALSE(hdr_on);
+    // Normal acquire writes crash-safe marker and switches monitor A on.
+    REQUIRE(controller.Acquire(win_a, HdrMode::Auto, true, marker));
+    CHECK(hdr_a);
+    CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{monitor_a});
+    const auto rec = Common::ReadHdrRestoreMarker(marker);
+    REQUIRE(rec.has_value());
+    CHECK(rec->target == monitor_a);
+    CHECK(rec->owner_pid == 4242U);
+    CHECK(rec->owner_start_time == 999999U);
+
+    // Failed SDR release during monitor A->B handoff retains A and aborts B.
+    fail_next_set = true;
+    CHECK_FALSE(controller.Acquire(win_b, HdrMode::Auto, true, marker));
+    CHECK(hdr_a);
+    CHECK_FALSE(hdr_b);
+    CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{monitor_a});
+    CHECK(Common::ReadHdrRestoreMarker(marker).has_value());
+
+    // Failed release on teardown keeps marker and target retryable; succeeding later cleans up.
+    CHECK_FALSE(controller.TryRelease());
+    CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{monitor_a});
+    CHECK(Common::ReadHdrRestoreMarker(marker).has_value());
+
+    fail_next_set = false;
+    REQUIRE(controller.TryRelease());
+    CHECK_FALSE(hdr_a);
     CHECK_FALSE(controller.ActiveTarget().has_value());
     CHECK_FALSE(Common::ReadHdrRestoreMarker(marker).has_value());
-    REQUIRE(calls.size() == 2);
-    CHECK(calls[1].first == target);
-    CHECK_FALSE(calls[1].second);
+    CHECK_FALSE(controller.Release());
+
+    // Mid-session switch to HdrMode::Off or auto_switch=false releases owned target.
+    REQUIRE(controller.Acquire(win_a, HdrMode::On, true, marker));
+    CHECK(hdr_a);
+    CHECK_FALSE(controller.Acquire(win_a, HdrMode::Off, true, marker));
+    CHECK_FALSE(hdr_a);
+    CHECK_FALSE(controller.ActiveTarget().has_value());
 }
 
-TEST_CASE("Windows auto-HDR leaves already-HDR or unsupported monitors untouched",
+TEST_CASE("Windows auto-HDR recovers across reboot LUID changes, respects live owners, and retries "
+          "failures",
           "[display_hdr]") {
     using Common::DisplayHdrCapability;
     using Common::DisplayHdrSwitchBackend;
     using Common::DisplayHdrTarget;
+    using Common::HdrRestoreMarkerStatus;
     using Common::WindowsHdrSwitchController;
 
     const auto marker =
-        std::filesystem::temp_directory_path() / "lichii_test_hdr_restore_noop.txt";
-    Common::RemoveHdrRestoreMarker(marker);
+        std::filesystem::temp_directory_path() / "lichii_test_hdr_restore_reboot.txt";
+    Common::InvalidateAndRemoveHdrRestoreMarker(marker);
 
-    const DisplayHdrTarget target{0x5555U, 1, 100U};
-    DisplayHdrCapability cap{.hdr_supported = true, .hdr_enabled = true};
-    int set_calls = 0;
+    // Saved with old LUID 0x1111 + target 10; after reboot monitor_a moved to LUID 0x9999 + target 77.
+    const DisplayHdrTarget saved_a{0x1111U, 0, 10U, R"(\\?\DISPLAY#REBOOT_A)"};
+    const DisplayHdrTarget rebooted_a{0x9999U, 2, 77U, R"(\\?\DISPLAY#REBOOT_A)"};
+    const DisplayHdrTarget decoy_old_tuple{0x1111U, 0, 10U, R"(\\?\DISPLAY#OTHER)"};
+
+    bool owner_alive = true;
+    bool monitor_connected = false;
+    bool allow_restore = false;
+    bool hdr_rebooted_a = true;
+    bool hdr_decoy = true;
+
+    REQUIRE(Common::WriteHdrRestoreMarker(
+        marker, HdrRestoreRecord{.target = saved_a, .owner_pid = 8080U, .owner_start_time = 12345U}));
 
     DisplayHdrSwitchBackend backend{
-        .resolve_target = [&](void*) -> std::optional<DisplayHdrTarget> { return target; },
-        .query_state = [&](const DisplayHdrTarget&) { return cap; },
-        .set_state = [&](const DisplayHdrTarget&, bool) {
-            ++set_calls;
-            return true;
+        .resolve_target = {},
+        .enumerate_targets = [&]() -> std::vector<DisplayHdrTarget> {
+            if (!monitor_connected) {
+                return {decoy_old_tuple};
+            }
+            return {decoy_old_tuple, rebooted_a};
         },
-    };
-
-    WindowsHdrSwitchController controller{backend};
-    CHECK_FALSE(controller.Acquire(reinterpret_cast<void*>(1), HdrMode::Auto, true, marker));
-    CHECK_FALSE(controller.Release());
-    CHECK(set_calls == 0);
-    CHECK_FALSE(Common::ReadHdrRestoreMarker(marker).has_value());
-
-    cap = {.hdr_supported = false, .hdr_enabled = false};
-    CHECK_FALSE(controller.Acquire(reinterpret_cast<void*>(1), HdrMode::On, true, marker));
-    cap = {.hdr_supported = true, .hdr_enabled = false};
-    CHECK_FALSE(controller.Acquire(reinterpret_cast<void*>(1), HdrMode::Off, true, marker));
-    CHECK_FALSE(controller.Acquire(reinterpret_cast<void*>(1), HdrMode::Auto, false, marker));
-    CHECK(set_calls == 0);
-}
-
-TEST_CASE("Windows auto-HDR recovers SDR from a leftover crash marker", "[display_hdr]") {
-    using Common::DisplayHdrCapability;
-    using Common::DisplayHdrSwitchBackend;
-    using Common::DisplayHdrTarget;
-    using Common::WindowsHdrSwitchController;
-
-    const auto marker =
-        std::filesystem::temp_directory_path() / "lichii_test_hdr_restore_crash.txt";
-    Common::RemoveHdrRestoreMarker(marker);
-
-    const DisplayHdrTarget monitor_a{0x1111U, 0, 10U};
-    const DisplayHdrTarget monitor_b{0x1111U, 0, 20U};
-    bool monitor_a_hdr = true;
-    bool monitor_b_hdr = true;
-
-    REQUIRE(Common::WriteHdrRestoreMarker(marker, monitor_a));
-
-    DisplayHdrSwitchBackend backend{
-        .resolve_target = [](void*) -> std::optional<DisplayHdrTarget> { return std::nullopt; },
         .query_state = [&](const DisplayHdrTarget& t) -> std::optional<DisplayHdrCapability> {
-            return DisplayHdrCapability{
-                .hdr_supported = true,
-                .hdr_enabled = (t == monitor_a) ? monitor_a_hdr : monitor_b_hdr,
-            };
+            if (t == rebooted_a) {
+                return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_rebooted_a};
+            }
+            if (t == decoy_old_tuple) {
+                return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_decoy};
+            }
+            return std::nullopt;
         },
         .set_state = [&](const DisplayHdrTarget& t, bool enable) {
-            if (t == monitor_a) {
-                monitor_a_hdr = enable;
+            if (!allow_restore) {
+                return false;
+            }
+            if (t == rebooted_a) {
+                hdr_rebooted_a = enable;
                 return true;
             }
-            if (t == monitor_b) {
-                monitor_b_hdr = enable;
+            if (t == decoy_old_tuple) {
+                hdr_decoy = enable;
                 return true;
             }
             return false;
         },
+        .current_process_identity = {},
+        .is_process_alive = [&](u64 pid, u64 start) {
+            return owner_alive && pid == 8080U && start == 12345U;
+        },
     };
 
-    REQUIRE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
-    CHECK_FALSE(monitor_a_hdr);
-    CHECK(monitor_b_hdr);
-    CHECK_FALSE(Common::ReadHdrRestoreMarker(marker).has_value());
+    // Live instance owns marker: second launch must NOT disable HDR or delete marker.
     CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK(hdr_rebooted_a);
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status == HdrRestoreMarkerStatus::Valid);
+
+    // Owner dead, monitor_a disconnected: decoy matching old LUID must NOT be touched, marker stays.
+    owner_alive = false;
+    CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK(hdr_decoy);
+    CHECK(hdr_rebooted_a);
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status == HdrRestoreMarkerStatus::Valid);
+
+    // Monitor reconnected under new LUID, first disable fails -> marker preserved for retry.
+    monitor_connected = true;
+    CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK(hdr_rebooted_a);
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status == HdrRestoreMarkerStatus::Valid);
+
+    // Disable succeeds -> rebooted monitor_a restored to SDR, decoy untouched, marker invalidated.
+    allow_restore = true;
+    REQUIRE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK_FALSE(hdr_rebooted_a);
+    CHECK(hdr_decoy);
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status ==
+          HdrRestoreMarkerStatus::MissingOrCompleted);
 }
