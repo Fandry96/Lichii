@@ -340,6 +340,9 @@ try
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
     VideoCore::g_start_failure.vulkan_error = exception.what();
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
+} catch (...) {
+    Common::DisplayHdrMonitor::Instance().ReleaseAutoHdr();
+    throw;
 }
 
 #ifdef LICHII_ENABLE_VTX_HLE
@@ -498,6 +501,7 @@ HdrPresent RendererVulkan::UpdateHdrPresent() {
 #endif
     const auto& monitor = Common::DisplayHdrMonitor::Instance();
     const u64 key = (monitor.Generation() << 8) |
+                    (u64{Settings::values.hdr_auto_switch_windows.GetValue() ? 1U : 0U} << 6) |
                     (u64{static_cast<u8>(Settings::values.hdr_mode.GetValue())} << 4) |
                     static_cast<u8>(Settings::values.hdr_swapchain.GetValue());
     const u32 luminance_key = (u32{Settings::values.hdr_peak_luminance.GetValue()} << 16) |
