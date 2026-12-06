@@ -543,6 +543,34 @@ void Config::ReadDisabledAddOnValues() {
     EndGroup();
 }
 
+void Config::ReadModSetValues() {
+    BeginGroup(std::string("ModSets"));
+    Settings::values.mod_sets.clear();
+
+    const int size = BeginArray(std::string(""));
+    for (int i = 0; i < size; ++i) {
+        SetArrayIndex(i);
+        const auto title_id = ReadUnsignedIntegerSetting(std::string("title_id"), 0);
+        const auto name = ReadStringSetting(std::string("name"), std::string(""));
+        std::vector<std::string> disabled;
+        const int d_size = BeginArray("disabled");
+        for (int j = 0; j < d_size; ++j) {
+            SetArrayIndex(j);
+            disabled.push_back(ReadStringSetting(std::string("d"), std::string("")));
+        }
+        EndArray(); // disabled
+        if (title_id != 0) {
+            Common::UpsertModSet(Settings::values.mod_sets[title_id], name, std::move(disabled));
+            if (Settings::values.mod_sets[title_id].empty()) {
+                Settings::values.mod_sets.erase(title_id);
+            }
+        }
+    }
+    EndArray();
+
+    EndGroup();
+}
+
 void Config::ReadMiscellaneousValues() {
     BeginGroup(Settings::TranslateCategory(Settings::Category::Miscellaneous));
 
@@ -624,6 +652,7 @@ void Config::ReadValues() {
     if (global) {
         ReadDataStorageValues();
         ReadDisabledAddOnValues();
+        ReadModSetValues();
         ReadServiceValues();
         ReadWebServiceValues();
         ReadMiscellaneousValues();
@@ -720,6 +749,7 @@ void Config::SaveValues() {
         LOG_DEBUG(Config, "Saving global generic configuration values");
         SaveDataStorageValues();
         SaveDisabledAddOnValues();
+        SaveModSetValues();
         SaveWebServiceValues();
         SaveMiscellaneousValues();
     } else {
@@ -848,6 +878,34 @@ void Config::SaveDisabledAddOnValues() {
         ++i;
     }
     EndArray(); // Base disabled addons array - Has no base key
+
+    EndGroup();
+}
+
+void Config::SaveModSetValues() {
+    BeginGroup(std::string("ModSets"));
+
+    int i = 0;
+    BeginArray(std::string(""));
+    for (const auto& [title_id, sets] : Settings::values.mod_sets) {
+        for (const auto& set : sets) {
+            if (title_id == 0 || Common::TrimModSetName(set.name).empty()) {
+                continue;
+            }
+            SetArrayIndex(i);
+            WriteIntegerSetting(std::string("title_id"), title_id, std::make_optional(u64(0)));
+            WriteStringSetting(std::string("name"), set.name, std::make_optional(std::string("")));
+            BeginArray(std::string("disabled"));
+            for (std::size_t j = 0; j < set.disabled_addons.size(); ++j) {
+                SetArrayIndex(int(j));
+                WriteStringSetting(std::string("d"), set.disabled_addons[j],
+                                   std::make_optional(std::string("")));
+            }
+            EndArray(); // disabled
+            ++i;
+        }
+    }
+    EndArray();
 
     EndGroup();
 }

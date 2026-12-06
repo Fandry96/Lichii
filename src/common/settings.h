@@ -16,6 +16,7 @@
 #include <vector>
 
 #include "common/common_types.h"
+#include "common/mod_sets.h"
 #include "common/settings_common.h"
 #include "common/settings_enums.h"
 #include "common/settings_input.h"
@@ -1155,6 +1156,7 @@ struct Values {
 
     // Add-Ons
     std::map<u64, std::vector<std::string>> disabled_addons;
+    std::map<u64, std::vector<Common::ModSet>> mod_sets;
 
     // Per-game overrides
     bool use_squashed_iterated_blend;

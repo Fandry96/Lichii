@@ -7,12 +7,16 @@
 #pragma once
 
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 #include <vector>
 
 #include <QList>
 #include <QSet>
 #include <QWidget>
 
+#include "common/mod_sets.h"
 #include "core/file_sys/vfs/vfs_types.h"
 
 namespace Core {
@@ -71,6 +75,7 @@ protected:
 
 private:
     static constexpr int LOADED_CHECK_STATE = PATCH_LOCATION + 1;
+    static constexpr int OFF_BY_DEFAULT = PATCH_TYPE + 1;
 
     static QString AddonKey(const QStandardItem& item);
     void changeEvent(QEvent* event) override;
@@ -78,10 +83,18 @@ private:
 
     void LoadConfiguration();
     void OnItemChanged(QStandardItem* item);
+    std::vector<std::string> CurrentStoredDisabledAddons() const;
+    void RefreshModSetControls(std::string_view preferred_name = {});
+    void OnModSetSelected(int index);
+    void OnSaveModSet();
+    void OnDeleteModSet();
 
     std::unique_ptr<Ui::ConfigurePerGameAddons> ui;
     FileSys::VirtualFile file;
     u64 title_id{};
+    std::vector<Common::ModSet> pending_mod_sets;
+    bool mod_sets_loaded{false};
+    bool applying_mod_set{false};
 
     QVBoxLayout* layout;
     QTreeView* tree_view;
