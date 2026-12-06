@@ -551,7 +551,8 @@ void Config::ReadModSetValues() {
     for (int i = 0; i < size; ++i) {
         SetArrayIndex(i);
         const auto title_id = ReadUnsignedIntegerSetting(std::string("title_id"), 0);
-        const auto name = ReadStringSetting(std::string("name"), std::string(""));
+        const auto name = Common::DecodeModSetConfigName(
+            ReadStringSetting(std::string("name"), std::string("")));
         std::vector<std::string> disabled;
         const int d_size = BeginArray("disabled");
         for (int j = 0; j < d_size; ++j) {
@@ -894,7 +895,8 @@ void Config::SaveModSetValues() {
             }
             SetArrayIndex(i);
             WriteIntegerSetting(std::string("title_id"), title_id, std::make_optional(u64(0)));
-            WriteStringSetting(std::string("name"), set.name, std::make_optional(std::string("")));
+            WriteStringSetting(std::string("name"), Common::EncodeModSetConfigName(set.name),
+                               std::make_optional(std::string("")));
             BeginArray(std::string("disabled"));
             for (std::size_t j = 0; j < set.disabled_addons.size(); ++j) {
                 SetArrayIndex(int(j));

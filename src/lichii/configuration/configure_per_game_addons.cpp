@@ -103,6 +103,9 @@ ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* p
 ConfigurePerGameAddons::~ConfigurePerGameAddons() = default;
 
 void ConfigurePerGameAddons::OnItemChanged(QStandardItem* item) {
+    if (applying_mod_set) {
+        return;
+    }
     if (update_items.size() > 1 && item->checkState() == Qt::Checked) {
         auto it = std::find(update_items.begin(), update_items.end(), item);
         if (it != update_items.end()) {
@@ -117,9 +120,20 @@ void ConfigurePerGameAddons::OnItemChanged(QStandardItem* item) {
             }
         }
     }
-    if (!applying_mod_set) {
-        RefreshModSetControls();
-    }
+    applying_mod_set = false;
+    RefreshModSetControls();
+}
+
+QComboBox* ConfigurePerGameAddons::ModSetComboBox() const {
+    return ui->mod_set_combo;
+}
+
+QAbstractButton* ConfigurePerGameAddons::SaveModSetButton() const {
+    return ui->save_mod_set;
+}
+
+QAbstractButton* ConfigurePerGameAddons::DeleteModSetButton() const {
+    return ui->delete_mod_set;
 }
 
 QString ConfigurePerGameAddons::AddonKey(const QStandardItem& item) {
@@ -141,12 +155,25 @@ std::vector<std::string> ConfigurePerGameAddons::CurrentStoredDisabledAddons() c
         FileSys::StoredDisabledAddons(title_id, std::move(disabled_addons)));
 }
 
+std::vector<std::string> ConfigurePerGameAddons::KnownStoredAddonKeys() const {
+    std::vector<std::string> keys;
+    keys.reserve(list_items.size() * 2);
+    for (const auto& row : list_items) {
+        auto* const item = row.front();
+        const std::string key = AddonKey(*item).toStdString();
+        keys.push_back(key);
+        if (item->data(OFF_BY_DEFAULT).toBool()) {
+            keys.push_back(FileSys::EnabledAddonKey(key));
+        }
+    }
+    return keys;
+}
+
 void ConfigurePerGameAddons::RefreshModSetControls(std::string_view preferred_name) {
     const std::string active_name =
         preferred_name.empty() && ui->mod_set_combo->currentIndex() > 0
             ? ui->mod_set_combo->currentText().toStdString()
             : std::string{preferred_name};
-    const QSignalBlocker block(ui->mod_set_combo);
     ui->mod_set_combo->clear();
     ui->mod_set_combo->addItem(tr("Custom"));
     for (const auto& set : pending_mod_sets) {
@@ -154,13 +181,15 @@ void ConfigurePerGameAddons::RefreshModSetControls(std::string_view preferred_na
     }
 
     const auto current = CurrentStoredDisabledAddons();
+    const auto known_keys = KnownStoredAddonKeys();
     std::optional<std::size_t> match;
     if (const auto preferred = Common::FindModSetByName(pending_mod_sets, active_name);
-        preferred && Common::NormalizeDisabledAddons(pending_mod_sets[*preferred].disabled_addons) ==
-                         current) {
+        preferred &&
+        Common::FilterDisabledAddonsForKeys(pending_mod_sets[*preferred].disabled_addons,
+                                            known_keys) == current) {
         match = preferred;
     } else {
-        match = Common::FindMatchingModSet(pending_mod_sets, current);
+        match = Common::FindMatchingModSetForKeys(pending_mod_sets, current, known_keys);
     }
     ui->mod_set_combo->setCurrentIndex(match ? static_cast<int>(*match) + 1 : 0);
 
@@ -182,30 +211,28 @@ void ConfigurePerGameAddons::OnModSetSelected(int index) {
 
     const auto& set = pending_mod_sets[set_index];
     applying_mod_set = true;
-    {
-        const QSignalBlocker block(item_model);
-        bool has_enabled_update = false;
-        for (const auto& row : list_items) {
-            auto* const item = row.front();
-            const std::string key = AddonKey(*item).toStdString();
-            const bool off_by_default = item->data(OFF_BY_DEFAULT).toBool();
-            const std::string enabled_key =
-                off_by_default ? FileSys::EnabledAddonKey(key) : std::string{};
-            bool should_enable =
-                Common::IsAddonEnabledInSet(set.disabled_addons, key, off_by_default, enabled_key);
-            if (item->data(PATCH_TYPE).toInt() == static_cast<int>(FileSys::PatchType::Update)) {
-                if (should_enable) {
-                    if (has_enabled_update) {
-                        should_enable = false;
-                    } else {
-                        has_enabled_update = true;
-                    }
+    bool has_enabled_update = false;
+    for (const auto& row : list_items) {
+        auto* const item = row.front();
+        const std::string key = AddonKey(*item).toStdString();
+        const bool off_by_default = item->data(OFF_BY_DEFAULT).toBool();
+        const std::string enabled_key =
+            off_by_default ? FileSys::EnabledAddonKey(key) : std::string{};
+        bool should_enable =
+            Common::IsAddonEnabledInSet(set.disabled_addons, key, off_by_default, enabled_key);
+        if (item->data(PATCH_TYPE).toInt() == static_cast<int>(FileSys::PatchType::Update)) {
+            if (should_enable) {
+                if (has_enabled_update) {
+                    should_enable = false;
+                } else {
+                    has_enabled_update = true;
                 }
             }
-            item->setCheckState(should_enable ? Qt::Checked : Qt::Unchecked);
         }
+        item->setCheckState(should_enable ? Qt::Checked : Qt::Unchecked);
     }
     applying_mod_set = false;
+    tree_view->viewport()->update();
     RefreshModSetControls(set.name);
 }
 

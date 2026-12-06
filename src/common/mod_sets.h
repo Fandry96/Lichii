@@ -127,6 +127,77 @@ inline bool DeleteModSet(std::vector<ModSet>& sets, std::string_view name) {
     return true;
 }
 
+[[nodiscard]] inline std::string EncodeModSetConfigName(std::string_view name) {
+    static constexpr char Hex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(name.size());
+    for (const char ch : name) {
+        const auto byte = static_cast<unsigned char>(ch);
+        if (ch == '%' || ch == '\\' || ch == '/' || ch == '"' || ch == '\r' || ch == '\n') {
+            out.push_back('%');
+            out.push_back(Hex[(byte >> 4) & 0xFU]);
+            out.push_back(Hex[byte & 0xFU]);
+        } else {
+            out.push_back(ch);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::string DecodeModSetConfigName(std::string_view encoded) {
+    const auto hex_val = [](char ch) -> int {
+        if (ch >= '0' && ch <= '9') {
+            return ch - '0';
+        }
+        if (ch >= 'A' && ch <= 'F') {
+            return 10 + (ch - 'A');
+        }
+        if (ch >= 'a' && ch <= 'f') {
+            return 10 + (ch - 'a');
+        }
+        return -1;
+    };
+    std::string out;
+    out.reserve(encoded.size());
+    for (std::size_t i = 0; i < encoded.size(); ++i) {
+        if (encoded[i] == '%' && i + 2 < encoded.size()) {
+            const int hi = hex_val(encoded[i + 1]);
+            const int lo = hex_val(encoded[i + 2]);
+            if (hi >= 0 && lo >= 0) {
+                out.push_back(static_cast<char>((hi << 4) | lo));
+                i += 2;
+                continue;
+            }
+        }
+        out.push_back(encoded[i]);
+    }
+    return out;
+}
+
+[[nodiscard]] inline std::vector<std::string> FilterDisabledAddonsForKeys(
+    std::span<const std::string> disabled_addons, std::span<const std::string> known_keys) {
+    std::vector<std::string> filtered;
+    for (const auto& entry : disabled_addons) {
+        if (std::find(known_keys.begin(), known_keys.end(), entry) != known_keys.end()) {
+            filtered.push_back(entry);
+        }
+    }
+    return NormalizeDisabledAddons(std::move(filtered));
+}
+
+[[nodiscard]] inline std::optional<std::size_t> FindMatchingModSetForKeys(
+    std::span<const ModSet> sets, std::span<const std::string> current_disabled,
+    std::span<const std::string> known_keys) {
+    const std::vector<std::string> normalized = NormalizeDisabledAddons(
+        std::vector<std::string>{current_disabled.begin(), current_disabled.end()});
+    for (std::size_t i = 0; i < sets.size(); ++i) {
+        if (FilterDisabledAddonsForKeys(sets[i].disabled_addons, known_keys) == normalized) {
+            return i;
+        }
+    }
+    return std::nullopt;
+}
+
 [[nodiscard]] inline bool IsAddonEnabledInSet(std::span<const std::string> set_disabled,
                                               std::string_view addon_key, bool off_by_default,
                                               std::string_view enabled_addon_key = {}) {
