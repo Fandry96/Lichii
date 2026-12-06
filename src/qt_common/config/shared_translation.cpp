@@ -152,6 +152,12 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "While HDR is active, anti-aliasing, post-processing and FSR/SGSR upscaling are off "
               "and the window is scaled bilinearly. Frame generation keeps working.\n"
               "Screenshots are tone mapped to SDR."));
+    INSERT(Settings, hdr_auto_switch_windows,
+           tr("Switch Windows to HDR while a game is running"),
+           tr("Windows only. When HDR output is Auto or On and the monitor showing the game "
+              "supports HDR but is currently in SDR, Lichii turns Windows HDR on for that monitor "
+              "only and restores SDR when the game stops (or on next launch after a crash).\n"
+              "Monitors that are already in HDR are left untouched."));
     INSERT(Settings, hdr_swapchain, tr("HDR format:"),
            tr("HDR10: 10-bit PQ, what HDR displays take.\n"
               "scRGB: 16-bit float. Try it if HDR shows banding, which some NVIDIA drivers do "

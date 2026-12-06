@@ -255,6 +255,11 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
             continue;
         }
 #endif
+#if !defined(_WIN32)
+        if (setting->Id() == Settings::values.hdr_auto_switch_windows.Id()) {
+            continue;
+        }
+#endif
 #if !defined(_WIN32) && !defined(__linux__)
         // FSR 4 runs through AMD's runtime on Windows and the fsr4-vk port on Linux.
         if (setting->Id() == Settings::values.amd_fsr4.Id()) {
@@ -303,6 +308,7 @@ void ConfigureGraphics::Setup(const ConfigurationShared::Builder& builder, bool 
         }
 
         if (setting->Id() == Settings::values.hdr_mode.Id() ||
+            setting->Id() == Settings::values.hdr_auto_switch_windows.Id() ||
             setting->Id() == Settings::values.hdr_swapchain.Id() ||
             setting->Id() == Settings::values.hdr_reference_white.Id() ||
             setting->Id() == Settings::values.hdr_peak_luminance.Id()) {
