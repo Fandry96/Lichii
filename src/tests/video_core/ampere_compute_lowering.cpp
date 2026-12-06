@@ -445,6 +445,41 @@ TEST_CASE("Ampere LEA.HI carry-out lowers across cbuf, register, immediate, unif
                 }
             }
         }
+
+        // Uniform .X with carry-out PT (7) and carry-in UP2 must read UP2 (not ordinary P2) and leave R239 and P2/P4 unchanged.
+        {
+            const u32 w2 = (7U << 23) | (1U << 10) | (2U << 17) | (1U << 16) | 6U; // Rc=UR6, .HI, .X, UP2 in, PT out
+            const Instruction ureg_pt{{0x05047291U, 7U, w2, 0x000fe400U}};
+            const auto lowered_pt = LowerToMaxwell(std::array{ureg_pt, Exit});
+            INFO(lowered_pt.error);
+            REQUIRE(static_cast<bool>(lowered_pt));
+
+            MaxwellEvaluator eval_up2_set;
+            eval_up2_set.regs[220] = 0xdeadbeefU; // UR4
+            eval_up2_set.regs[222] = 0xffffffffU; // UR6
+            eval_up2_set.regs[223] = 0U;          // UR7
+            eval_up2_set.regs[239] = 0x12340010U; // UP2 (bit 4) set
+            eval_up2_set.preds[2] = false;
+            eval_up2_set.preds[4] = false;
+            const auto preds_up2_set = eval_up2_set.preds;
+            eval_up2_set.Run(lowered_pt.instructions);
+            CHECK(eval_up2_set.regs[220] == 0U);
+            CHECK(eval_up2_set.regs[239] == 0x12340010U);
+            CHECK(eval_up2_set.preds == preds_up2_set);
+
+            MaxwellEvaluator eval_p2_decoy;
+            eval_p2_decoy.regs[220] = 0xdeadbeefU; // UR4
+            eval_p2_decoy.regs[222] = 0xffffffffU; // UR6
+            eval_p2_decoy.regs[223] = 0U;          // UR7
+            eval_p2_decoy.regs[239] = 0x12340000U; // UP2 clear
+            eval_p2_decoy.preds[2] = true;         // Ordinary P2 decoy set
+            eval_p2_decoy.preds[4] = false;
+            const auto preds_p2_decoy = eval_p2_decoy.preds;
+            eval_p2_decoy.Run(lowered_pt.instructions);
+            CHECK(eval_p2_decoy.regs[220] == 0xffffffffU);
+            CHECK(eval_p2_decoy.regs[239] == 0x12340000U);
+            CHECK(eval_p2_decoy.preds == preds_p2_decoy);
+        }
     }
 }
 
