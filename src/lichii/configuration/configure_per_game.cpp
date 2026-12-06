@@ -969,7 +969,11 @@ void ConfigurePerGame::BuildSettings() {
         {tr("HDR"),
          {},
          1,
-         {row("hdr_mode", tr("HDR output")), row(">hdr_swapchain", tr("HDR format")),
+         {row("hdr_mode", tr("HDR output")),
+#ifdef _WIN32
+          row(">hdr_auto_switch_windows", tr("Switch Windows to HDR while a game is running")),
+#endif
+          row(">hdr_swapchain", tr("HDR format")),
           row(">hdr_reference_white", tr("Reference white")),
           row(">hdr_peak_luminance", tr("Peak brightness"))},
          graphics_chip},

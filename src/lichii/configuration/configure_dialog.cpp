@@ -966,6 +966,11 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                 1,
                 {QStringLiteral("hdr_mode|%1|%2")
                      .arg(tr("HDR output"), tr("Needs an HDR-capable display and Vulkan")),
+#ifdef _WIN32
+                 QStringLiteral("hdr_auto_switch_windows|%1|%2")
+                     .arg(tr("Switch Windows to HDR while a game is running"),
+                          tr("Only switches the game monitor and restores SDR on exit")),
+#endif
                  QStringLiteral("hdr_swapchain|%1").arg(tr("HDR format")),
                  QStringLiteral("hdr_reference_white|%1").arg(tr("Reference white")),
                  QStringLiteral("hdr_peak_luminance|%1").arg(tr("Peak brightness"))},

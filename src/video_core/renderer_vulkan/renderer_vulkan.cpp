@@ -14,6 +14,7 @@
 #include <fmt/ranges.h>
 
 #include "common/display_hdr.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include <ranges>
 #include "common/scope_exit.h"
@@ -123,6 +124,10 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
                                       void* window) {
     auto& monitor = Common::DisplayHdrMonitor::Instance();
     monitor.Watch(window);
+    monitor.AcquireAutoHdr(
+        window, Settings::values.hdr_mode.GetValue(),
+        Settings::values.hdr_auto_switch_windows.GetValue(),
+        Common::FS::GetEdenPath(Common::FS::EdenPath::ConfigDir) / "hdr_restore_state.txt");
     const auto output = Common::ResolveHdrOutput(
         monitor.Current(), Settings::values.hdr_mode.GetValue(),
         Settings::values.hdr_peak_luminance.GetValue(),
@@ -271,6 +276,7 @@ try
     };
     Report();
 } catch (const vk::Exception& exception) {
+    Common::DisplayHdrMonitor::Instance().ReleaseAutoHdr();
     LOG_ERROR(Render_Vulkan, "Vulkan initialization failed with error: {}", exception.what());
     throw std::runtime_error{fmt::format("Vulkan initialization error {}", exception.what())};
 }
@@ -281,6 +287,7 @@ RendererVulkan::~RendererVulkan() {
     frame_gen.DrainFlyHighSubmissions();
 #endif
     void(device.GetLogical().WaitIdle());
+    Common::DisplayHdrMonitor::Instance().ReleaseAutoHdr();
 }
 
 void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebuffers) {
