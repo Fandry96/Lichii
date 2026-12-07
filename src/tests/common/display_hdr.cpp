@@ -373,4 +373,31 @@ TEST_CASE("Pending HDR restore marker blocks overwrite on second acquire and IoE
     CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(dir_marker, backend));
     CHECK(std::filesystem::is_directory(dir_marker));
     std::filesystem::remove(dir_marker);
+
+    // If ReleaseLocked restores SDR then fails marker cleanup (IoError), a subsequent same-target
+    // Acquire must finish pending cleanup and re-enable HDR instead of returning a stale true.
+    REQUIRE(controller.Acquire(reinterpret_cast<void*>(2), HdrMode::Auto, true, marker));
+    CHECK(hdr_b);
+    REQUIRE(Common::InvalidateAndRemoveHdrRestoreMarker(marker));
+    std::filesystem::create_directories(marker);
+
+    const int calls_before_release = set_calls;
+    CHECK_FALSE(controller.TryRelease());
+    CHECK_FALSE(hdr_b);
+    CHECK(set_calls == calls_before_release + 1);
+    CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{monitor_b});
+
+    // While cleanup still fails, same-target Acquire does not report HDR enabled or toggle SDR again.
+    CHECK_FALSE(controller.Acquire(reinterpret_cast<void*>(2), HdrMode::Auto, true, marker));
+    CHECK_FALSE(hdr_b);
+    CHECK(set_calls == calls_before_release + 1);
+
+    // Once marker path recovers, same-target Acquire finishes release cleanup and re-enables HDR.
+    std::filesystem::remove(marker);
+    REQUIRE(controller.Acquire(reinterpret_cast<void*>(2), HdrMode::Auto, true, marker));
+    CHECK(hdr_b);
+    CHECK(set_calls == calls_before_release + 2);
+    REQUIRE(controller.Release());
+    CHECK_FALSE(hdr_b);
+    CHECK_FALSE(controller.ActiveTarget().has_value());
 }
