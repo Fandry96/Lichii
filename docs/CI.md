@@ -103,6 +103,8 @@ So only `nx2` saves compiler, CPM and apt caches. Pull requests and branch relea
 
 The nightly `release-binaries` run (03:17 UTC) builds `nx2` without publishing to keep those caches close to `nx2`'s head. It skips a commit that already has a successful `nx2` build.
 
+The Windows PGO job builds without precompiled headers. ccache can restore SDL3's clang-cl PCH with the timestamp of a generated `SDL_build_config.h` from a previous run. CMake regenerates that header in each fresh build tree, so clang-cl rejects the cached PCH even when the header contents have not changed. The job still caches compiler objects and ThinLTO output.
+
 ## Linux PGO profile
 
 `linux-x86_64-pgo` is the `linux-x86_64` build compiled by clang (`PGO_LLVM_VERSION`) with `-fprofile-use=eglantine.profdata`. That profile was trained on Eglantine's tree, so on this one it covers only the functions that still match. It was trained against libstdc++ 14 or later (it holds `std::vector::_M_realloc_append`, which GCC 13's headers lack).

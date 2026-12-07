@@ -51,6 +51,7 @@ Users report game bugs with Lichii logs (`eden_log.txt`, `eden_log.txt.old`). Ea
 | 01006BB00C6F0000 | The Legend of Zelda: Link's Awakening (Switch 1) |
 | 01002DA013484000 | The Legend of Zelda: Skyward Sword HD (Switch 1) |
 | 01003EC027CC8000 | Deep Rock Galactic: Survivor (Switch 1) |
+| 01006F8002326000 | Animal Crossing: New Horizons (Switch 1) |
 | 01001F5010DFA000 | Pokémon Legends: Arceus (Switch 1) |
 | 01006A800016E000 | Super Smash Bros. Ultimate (Switch 1) |
 | 01003BC0000A0000 | Splatoon 2 (US) |

@@ -75,9 +75,15 @@ bool operator<(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs)
 bool operator==(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs);
 bool operator!=(const ContentProviderEntry& lhs, const ContentProviderEntry& rhs);
 
+class ContentProviderUnion;
+
 class ContentProvider {
 public:
     virtual ~ContentProvider();
+
+    virtual const ContentProviderUnion* AsUnion() const {
+        return nullptr;
+    }
 
     virtual void Refresh() = 0;
 
@@ -234,6 +240,10 @@ class ContentProviderUnion : public ContentProvider {
 public:
     ~ContentProviderUnion() override;
 
+    const ContentProviderUnion* AsUnion() const override {
+        return this;
+    }
+
     void SetSlot(ContentProviderUnionSlot slot, ContentProvider* provider);
     void Refresh() override;
     bool HasEntry(u64 title_id, ContentRecordType type) const override;
@@ -284,6 +294,8 @@ public:
 
     /// Publish the paths from the last completed game-list scan, independently of NCA entries.
     void ReplaceApplicationPaths(GameListApplicationPaths paths);
+    /// Adds the paths of programs that have none yet.
+    void AddApplicationPaths(const GameListApplicationPaths& paths);
     std::optional<std::string> GetApplicationPath(u64 program_id) const;
     std::vector<u8> ReadApplicationIcon(u64 program_id) const;
     std::vector<u64> ListApplicationFiles() const;

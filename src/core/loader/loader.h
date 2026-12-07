@@ -360,6 +360,16 @@ public:
      */
     virtual ResultStatus ReadDisplayVersion(std::string& version);
 
+    enum class BootVersionFormat { DisplayOrRevision, DisplayOnly };
+    [[nodiscard]] std::string ReadBootVersion(
+        Core::System& system, BootVersionFormat format = BootVersionFormat::DisplayOrRevision);
+    virtual ResultStatus ReadBootSourceProgramId(u64& program_id) {
+        return ReadProgramId(program_id);
+    }
+    [[nodiscard]] virtual std::optional<std::string> ReadContainerUpdateVersion() const {
+        return std::nullopt;
+    }
+
     /**
      * Get the RomFS of the manual of the application
      *
@@ -386,6 +396,12 @@ public:
     }
 
 protected:
+    virtual ResultStatus ReadBootFileVersion(std::string& version, BootVersionFormat) {
+        return ReadDisplayVersion(version);
+    }
+    virtual ResultStatus ReadBaseDisplayVersion(std::string& version) {
+        return ReadDisplayVersion(version);
+    }
     FileSys::VirtualFile file;
     bool is_loaded = false;
 };

@@ -47,6 +47,7 @@
 #include "video_core/rasterizer_download_area.h"
 #include "video_core/render_trace.h"
 #include "video_core/texture_cache/conversion.h"
+#include "video_core/texture_cache/dirty_layers.h"
 #include "video_core/texture_cache/eviction_age.h"
 #include "video_core/texture_cache/host_memory_limit.h"
 #include "video_core/texture_cache/host_mip_limits.h"
@@ -4084,18 +4085,18 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         return;
     }
     if (True(image.flags & ImageFlagBits::CompactLayers)) {
+        // The bitmap is out of the image while its layers upload (UploadCompactLayers): a write
+        // during the upload (MarkLayersWritten, which reading guest memory can reach) starts a
+        // bitmap of its own instead of replacing the one being uploaded, and a failure puts the
+        // layers being uploaded back, or leaves the whole image dirty if that is what it was.
         const auto try_upload = [&] {
-            std::vector<u32> layers;
-            for (u32 layer = 0; layer < static_cast<u32>(image.info.resources.layers); ++layer) {
-                if (image.dirty_layers.empty() ||
-                    ((image.dirty_layers[layer / 64] >> (layer % 64)) & 1) != 0) {
-                    layers.push_back(layer);
-                }
-            }
-            if (!layers.empty()) {
-                UploadLayers(image, layers);
-            }
-            image.dirty_layers.clear();
+            UploadCompactLayers(
+                image.dirty_layers, static_cast<u32>(image.info.resources.layers),
+                [&image] {
+                    return True(image.flags & ImageFlagBits::CpuModified) &&
+                           image.dirty_layers.empty();
+                },
+                [&](std::span<const u32> layers) { UploadLayers(image, layers); });
         };
         try {
             try_upload();
@@ -4107,13 +4108,51 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
             NoteHostOutOfMemory("upload", image);
             // Sampled as it is until it is uploaded again.
             LeaveWithoutContents(image, recycled, RecycledCase::LayersNoMemory, false);
+        } catch (...) {
+            // Any other failure leaves the refresh with the layers back in the bitmap: mark the
+            // image CPU modified again, as for the written layers below.
+            image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
+            image.load_tick = previous_load_tick;
+            image.storage_written_levels = previous_storage_written_levels;
+            image.recycled = recycled;
+            throw;
         }
         runtime.InsertUploadMemoryBarrier();
         return;
     }
-    if (!image.dirty_layers.empty() && UploadWrittenLayers(image)) {
-        runtime.InsertUploadMemoryBarrier();
-        return;
+    if (!image.dirty_layers.empty()) {
+        bool uploaded = false;
+        try {
+            uploaded = UploadWrittenLayers(image);
+        } catch (const std::bad_alloc&) {
+            // The layers it was uploading are back in the bitmap: the retry uploads them again,
+            // not the whole image.
+            image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
+            image.load_tick = previous_load_tick;
+            image.storage_written_levels = previous_storage_written_levels;
+            NoteHostOutOfMemory("upload", image);
+            // Sampled as it is until it is uploaded again.
+            LeaveWithoutContents(image, recycled, RecycledCase::LayersNoMemory, false);
+            runtime.InsertUploadMemoryBarrier();
+            return;
+        } catch (...) {
+            // Any other failure leaves the refresh too. The written layers are back in the bitmap
+            // (TakenDirtyLayers restores them on any exception), so mark the image CPU modified
+            // again with its previous tick, as the bitmap alone means nothing without it: the
+            // next refresh, or ReloadUnderLanded, then uploads those layers.
+            image.flags |= ImageFlagBits::CpuModified;
+            NoteSamplingChange();
+            image.load_tick = previous_load_tick;
+            image.storage_written_levels = previous_storage_written_levels;
+            image.recycled = recycled;
+            throw;
+        }
+        if (uploaded) {
+            runtime.InsertUploadMemoryBarrier();
+            return;
+        }
     }
     image.dirty_layers.clear();
 
@@ -4408,13 +4447,11 @@ bool TextureCache<P>::UploadWrittenLayers(Image& image) {
             return false;
         }
         const u32 num_layers = static_cast<u32>(image.info.resources.layers);
-        std::vector<u32> layers;
-        for (u32 layer = 0; layer < num_layers; ++layer) {
-            if ((image.dirty_layers[layer / 64] >> (layer % 64)) & 1) {
-                layers.push_back(layer);
-            }
-        }
-        image.dirty_layers.clear();
+        // Out of the image while its layers upload; back if the upload throws (TakenDirtyLayers).
+        TakenDirtyLayers written{image.dirty_layers, [&image] {
+            return True(image.flags & ImageFlagBits::CpuModified) && image.dirty_layers.empty();
+        }};
+        const std::vector<u32> layers = DirtyLayerList(written.Words(), num_layers);
         if (layers.empty() || layers.size() == num_layers) {
             return false;
         }

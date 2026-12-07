@@ -245,12 +245,20 @@ bool ForEachContainerEntry(const std::shared_ptr<NSP>& nsp, bool only_content,
             std::string version_string;
 
             if (title_type == TitleType::Update) {
-                if (const auto version_it = versions.find(title_id); version_it != versions.end()) {
+                const auto shared_id = GetUpdateTitleID(GetBaseTitleID(title_id));
+                auto version_it = versions.find(title_id);
+                if (version_it == versions.end()) {
+                    version_it = versions.find(shared_id);
+                }
+                if (version_it != versions.end()) {
                     version = version_it->second;
                 }
 
-                if (const auto version_str_it = version_strings.find(title_id);
-                    version_str_it != version_strings.end()) {
+                auto version_str_it = version_strings.find(title_id);
+                if (version_str_it == version_strings.end()) {
+                    version_str_it = version_strings.find(shared_id);
+                }
+                if (version_str_it != version_strings.end()) {
                     version_string = version_str_it->second;
                 }
             }
@@ -1364,6 +1372,12 @@ void ManualContentProvider::ClearAllEntries() {
 
 void ManualContentProvider::ReplaceApplicationPaths(GameListApplicationPaths paths) {
     application_paths = std::move(paths);
+}
+
+void ManualContentProvider::AddApplicationPaths(const GameListApplicationPaths& paths) {
+    for (const auto& [program_id, path] : paths) {
+        application_paths.try_emplace(program_id, path);
+    }
 }
 
 std::optional<std::string> ManualContentProvider::GetApplicationPath(u64 program_id) const {

@@ -1952,6 +1952,22 @@ TEST_CASE("The own-index fallback does not mount mods without a RomFS", "[boot-i
     CHECK_FALSE(factory.OpenPatchedRomFSWithProgramIndex(program_id, 1, type));
 }
 
+TEST_CASE("Boot version reads a loose RomFS tag without a control NCA", "[boot-version]") {
+    ScopedSystemTestContext context;
+    TempDir t;
+    Put(t.path / "exefs/main", "synthetic main");
+    Put(t.path / "exefs/main.npdm", BootNpdm(TitleId, true));
+    Put(t.path / "romfs/System/Resource/ResourceSizeTable.Product.180.zs", "");
+    Put(t.path / "romfs/System/Resource/ResourceSizeTable.Product.190.zs", "");
+
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    FileSys::RealVfsFilesystem vfs;
+    const auto file = vfs.OpenFile((t.path / "exefs/main").string(), FileSys::OpenMode::Read);
+    REQUIRE(file);
+    Loader::AppLoader_DeconstructedRomDirectory loader{file};
+    CHECK(loader.ReadBootVersion(system) == "1.9.0");
+}
+
 TEST_CASE("Loose Edition folders read program, matching update and base data", "[boot-inputs]") {
     TempDir t;
     const auto root = t.path / "Game";

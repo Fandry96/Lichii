@@ -43,6 +43,10 @@ public:
         };
     }
 
+    std::optional<Common::Input::ButtonStatus> ReadButton() const override {
+        return GetStatus();
+    }
+
     void ForceUpdate() override {
         const Common::Input::CallbackStatus status{
             .type = Common::Input::InputType::Button,
@@ -104,6 +108,10 @@ public:
             .toggle = toggle,
             .turbo = turbo,
         };
+    }
+
+    std::optional<Common::Input::ButtonStatus> ReadButton() const override {
+        return GetStatus();
     }
 
     void ForceUpdate() override {

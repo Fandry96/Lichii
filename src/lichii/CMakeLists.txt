@@ -22,6 +22,7 @@ if(LICHII_TESTS)
     if(TARGET Qt6::Test)
         add_subdirectory(../tests/qt_compatibility ${CMAKE_BINARY_DIR}/qt_compatibility_tests)
         add_subdirectory(../tests/qt_iidb ${CMAKE_BINARY_DIR}/qt_iidb_tests)
+        add_subdirectory(../tests/qt_mod_store ${CMAKE_BINARY_DIR}/qt_mod_store_tests)
         add_subdirectory(../tests/qt_nup ${CMAKE_BINARY_DIR}/qt_nup_tests)
         add_subdirectory(../tests/qt_sgdb ${CMAKE_BINARY_DIR}/qt_sgdb_tests)
         add_subdirectory(../tests/qt_whats_new ${CMAKE_BINARY_DIR}/qt_whats_new_tests)
@@ -281,6 +282,35 @@ add_executable(lichii
     spotlight/dither.cpp spotlight/dither.h
     spotlight/hero_art.cpp spotlight/hero_art.h
     spotlight/launcher.cpp spotlight/launcher.h
+    channel/channel_theme.h
+    channel/controllers_page.cpp channel/controllers_page.h
+    channel/users_page.cpp channel/users_page.h
+    channel/pickers.cpp channel/pickers.h
+    channel/intro.cpp channel/intro.h
+    channel/motion.h
+    channel/music.cpp channel/music.h
+    channel/canvas.h
+    channel/players.h
+    channel/game_state.h
+    channel/grid_math.h
+    channel/order.h
+    channel/own_sticks.cpp channel/own_sticks.h
+    channel/path_case.h
+    channel/dialog_keys.h
+    channel/channel_art.cpp
+    channel/channel_art.h
+    channel/pad_reader.cpp
+    channel/pad_reader.h
+    channel/sounds.cpp
+    channel/sounds.h
+    channel/home.cpp channel/home.h
+    channel/host_checks.cpp channel/host_checks.h
+    channel/launcher_style.h
+    channel/pause_overlay.cpp channel/pause_overlay.h
+    channel/pointer_layer.cpp channel/pointer_layer.h
+    channel/pointer_math.h
+    channel/restart_args.h
+    channel/style_chooser.cpp channel/style_chooser.h
     spotlight/library_header.cpp spotlight/library_header.h
     spotlight/menu.cpp spotlight/menu.h
     spotlight/notice.cpp spotlight/notice.h
@@ -502,7 +532,7 @@ endif()
 
 target_link_libraries(lichii PRIVATE nlohmann_json::nlohmann_json)
 target_link_libraries(lichii PRIVATE common core input_common frontend_common network video_core qt_common)
-target_link_libraries(lichii PRIVATE Boost::headers Qt6::Widgets Qt6::Concurrent Qt6::Network QuaZip::QuaZip)
+target_link_libraries(lichii PRIVATE Boost::headers Qt6::Widgets Qt6::Concurrent Qt6::Network QuaZip::QuaZip LibArchive::LibArchive)
 # Unpacks NVIDIA's files from the Streamline release (nvidia_dlss_panel.cpp).
 target_link_libraries(lichii PRIVATE ZLIB::ZLIB)
 if (WIN32)

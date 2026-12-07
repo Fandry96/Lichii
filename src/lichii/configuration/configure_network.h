@@ -27,6 +27,7 @@ public:
 
     // Why nextendo.network refuses online play, from GET /api/online-status's reason.
     static QString OnlineRefusal(const std::string& reason);
+    static QString ClockOverrideNote();
 
     enum class NextendoTone { Info, Success, Warning, Error };
     // The profile the Nextendo status, sign-in and sign-out apply to.

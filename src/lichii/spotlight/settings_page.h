@@ -160,6 +160,8 @@ public:
     /// Adds a hand-built widget, such as a list or a card grid, to the section that lists `key`.
     bool AddAdvancedWidget(int category, const QString& key, QWidget* widget,
                            const QString& search_text);
+    void AddAdvancedNote(int category, const QString& key, const QString& text,
+                         const QAbstractButton* toggle = nullptr);
     void SetCategory(int category);
     void ShowAdvancedPage(int category, QWidget* page);
     void SetFooter(QWidget* widget);
