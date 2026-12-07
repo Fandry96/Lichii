@@ -2595,10 +2595,10 @@ namespace {
 /// what the driver gets for a precache build, and the effective descriptor-layout extensions
 /// (`VK_KHR_push_descriptor` and `VK_EXT_descriptor_buffer`) that choose compute pipeline layouts.
 /// Resolution scaling bakes the scale into the rescaling code of the shaders; the loop safety
-/// checks and the bloom fix change the SPIR-V; the debug setting adds a create flag. `persisted`:
-/// whether the builds outlive the run, so neither the marker nor the progress of a run whose
-/// builds were dropped is taken by one that keeps them.
-u64 WarmVariant(bool persisted, const Device& device) {
+/// checks, bloom fix, and `float16_supported` change the SPIR-V; the debug setting adds a create
+/// flag. `persisted`: whether the builds outlive the run, so neither the marker nor the progress
+/// of a run whose builds were dropped is taken by one that keeps them.
+u64 WarmVariant(bool persisted, const Device& device, bool float16_supported) {
     const auto& resolution = Settings::values.resolution_info;
     return ComputePrecacheWarmVariant({
         .emission_stamp = VideoCommon::ShaderWarm::EmissionStamp(),
@@ -2612,6 +2612,7 @@ u64 WarmVariant(bool persisted, const Device& device) {
         .persisted = persisted,
         .push_descriptor_supported = device.IsKhrPushDescriptorSupported(),
         .descriptor_buffer_supported = device.IsExtDescriptorBufferSupported(),
+        .float16_supported = float16_supported,
     });
 }
 } // Anonymous namespace
@@ -2634,7 +2635,8 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     const auto stamp = [&](u64 entries) {
         return ShaderWarm::CurrentWarmStamp(warm_file, entries, device.GetDriverVersion(),
                                             device.GetDeviceID(), CACHE_VERSION,
-                                            WarmVariant(persisted, device));
+                                            WarmVariant(persisted, device,
+                                                        device.IsFloat16Supported()));
     };
     // Compute programs of the precache file, unless a matching marker says they were built.
     size_t file_entries = 0;
