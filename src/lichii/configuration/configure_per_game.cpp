@@ -1021,7 +1021,9 @@ void ConfigurePerGame::BuildSettings() {
         {tr("Vulkan extensions"),
          {},
          {row("dyna_state", tr("Extended dynamic state")), row("mesh_shaders", tr("Mesh shaders")),
-          row("sample_shading_fraction", tr("Sample shading"))},
+          row("sample_shading_fraction", tr("Sample shading")),
+          row("shader_float16_mode", tr("Shader float16 math"),
+              tr("May trigger driver bugs when forced on"))},
          extra_chip},
     };
     settings_page->SetAdvancedSections(graphics, std::move(graphics_sections), graphics_removed);
