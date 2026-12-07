@@ -71,6 +71,7 @@ constexpr int ModPageSize = 8;
 constexpr int MaxDownloadAttempts = 3;
 constexpr int CardColumns = 4;
 constexpr qsizetype ThumbnailConcurrency = 3;
+constexpr qsizetype DetailConcurrency = 2;
 constexpr std::array Categories{ModType::Graphics, ModType::Fps, ModType::Cheats,
                                 ModType::Translation, ModType::Gameplay};
 using Spotlight::CircleButton;
@@ -1341,6 +1342,7 @@ private:
         if (offset == 0) {
             if (games_request) {
                 games_request->Cancel();
+                games_request.clear();
             }
             ++game_epoch;
             incoming_games.clear();
@@ -1360,6 +1362,8 @@ private:
                 games = std::move(incoming_games);
                 PopulateGames();
             }
+            games_request.clear();
+            LoadCardDetails();
         });
     }
 
@@ -1378,6 +1382,7 @@ private:
         pages->setCurrentWidget(installed_mode->isChecked() ? installed_page : browse_page);
         back->setAccessibleName(tr("Close Mod Store"));
         back->setToolTip(tr("Close Mod Store"));
+        LoadCardDetails();
     }
 
     void ReloadMods() {
@@ -1385,6 +1390,7 @@ private:
         ++list_epoch;
         if (list_request) {
             list_request->Cancel();
+            list_request.clear();
         }
         for (const auto& request : thumbnail_requests) {
             if (request) {
@@ -1480,8 +1486,30 @@ private:
         card->setToolTip(tooltip);
     }
 
+    void PauseCardDetails() {
+        QList<QString> paused;
+        for (auto it = detail_requests.cbegin(); it != detail_requests.cend(); ++it) {
+            if (!detail_cache.contains(it.key())) {
+                paused.append(it.key());
+            }
+            if (it.value()) {
+                it.value()->Cancel();
+            }
+        }
+        detail_requests.clear();
+        for (auto it = paused.crbegin(); it != paused.crend(); ++it) {
+            if (!detail_queue.contains(*it)) {
+                detail_queue.prepend(*it);
+            }
+        }
+    }
+
     void LoadCardDetails() {
-        while (detail_requests.size() < ThumbnailConcurrency && !detail_queue.isEmpty()) {
+        if (!pages || pages->currentWidget() != browse_page || busy || applying || games_request ||
+            list_request || mod_request || preview_loading) {
+            return;
+        }
+        while (detail_requests.size() < DetailConcurrency && !detail_queue.isEmpty()) {
             const auto id = detail_queue.takeFirst();
             if (detail_requests.contains(id) || detail_cache.contains(id)) {
                 continue;
@@ -1493,10 +1521,15 @@ private:
                 }
                 detail_requests.remove(id);
                 if (const auto* detailed = std::get_if<Mod>(&response)) {
-                    detail_cache.insert(id, *detailed);
-                    if (auto* card = cards.value(id)) {
-                        ApplyCardCompatibility(card, *detailed);
+                    if (!detail_cache.contains(id)) {
+                        detail_cache.insert(id, *detailed);
+                        if (auto* card = cards.value(id)) {
+                            ApplyCardCompatibility(card, *detailed);
+                        }
                     }
+                } else if (auto* card = cards.value(id); card && !detail_cache.contains(id)) {
+                    card->SetCompatibility(Compatibility::Unknown,
+                                           CompatibilityName(Compatibility::Unknown));
                 }
                 LoadCardDetails();
             }));
@@ -1535,6 +1568,7 @@ private:
                 if (epoch != list_epoch) {
                     return;
                 }
+                list_request.clear();
                 if (const auto* error = std::get_if<Error>(&response)) {
                     const auto message =
                         tr("Could not load the catalog: %1. Retry with Refresh; installed mods "
@@ -1547,6 +1581,7 @@ private:
                         Status(message, Spotlight::Notice::Tone::Error);
                     }
                     more->setEnabled(true);
+                    LoadCardDetails();
                     return;
                 }
                 auto page = std::get<Page<Mod>>(std::move(response));
@@ -1818,9 +1853,11 @@ private:
         ++mod_epoch;
         if (mod_request) {
             mod_request->Cancel();
+            mod_request.clear();
         }
         if (preview_request) {
             preview_request->Cancel();
+            preview_request.clear();
         }
         selected.reset();
         offer_list.clear();
@@ -1858,6 +1895,7 @@ private:
 
     void SelectMod(const QString& id, const QString& target = {}) {
         ClearDetail();
+        PauseCardDetails();
         Status({});
         local_id = id;
         local_title = target;
@@ -1888,6 +1926,7 @@ private:
             if (epoch != mod_epoch) {
                 return;
             }
+            mod_request.clear();
             if (const auto* error = std::get_if<Error>(&response)) {
                 hint->setText(tr("Could not load details: %1").arg(error->message));
                 hint->show();
@@ -2011,6 +2050,7 @@ private:
             if (epoch != mod_epoch) {
                 return;
             }
+            preview_request.clear();
             preview_loading = false;
             QImage picture;
             if (const auto* image = std::get_if<QImage>(&response)) {
@@ -2517,6 +2557,11 @@ private:
         refresh->setEnabled(!value);
         installed_mode->setEnabled(!value);
         UpdateButtons();
+        if (value) {
+            PauseCardDetails();
+        } else {
+            LoadCardDetails();
+        }
     }
 
     void StartInstall() {
