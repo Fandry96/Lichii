@@ -11,9 +11,14 @@
 
 #include "common/display_hdr.h"
 
+using Common::DisplayHdrCapability;
 using Common::DisplayHdrInfo;
+using Common::DisplayHdrSwitchBackend;
+using Common::DisplayHdrTarget;
+using Common::HdrRestoreMarkerStatus;
 using Common::HdrRestoreRecord;
 using Common::ResolveHdrOutput;
+using Common::WindowsHdrSwitchController;
 using Settings::HdrMode;
 
 TEST_CASE("HDR Auto follows the monitor's HDR state", "[display_hdr]") {
@@ -237,8 +242,9 @@ TEST_CASE("Windows auto-HDR recovers across reboot LUID changes, respects live o
     const DisplayHdrTarget decoy_old_tuple{0x1111U, 0, 10U, R"(\\?\DISPLAY#OTHER)"};
 
     bool owner_alive = true;
-    bool monitor_connected = false;
-    bool allow_restore = false;
+    bool monitor_connected = true;
+    bool allow_restore = true;
+    int set_calls = 0;
     bool hdr_rebooted_a = true;
     bool hdr_decoy = true;
 
@@ -263,6 +269,7 @@ TEST_CASE("Windows auto-HDR recovers across reboot LUID changes, respects live o
             return std::nullopt;
         },
         .set_state = [&](const DisplayHdrTarget& t, bool enable) {
+            ++set_calls;
             if (!allow_restore) {
                 return false;
             }
@@ -282,21 +289,26 @@ TEST_CASE("Windows auto-HDR recovers across reboot LUID changes, respects live o
         },
     };
 
-    // Live instance owns marker: second launch must NOT disable HDR or delete marker.
+    // Live instance owns marker (monitor connected, setter allowed): recovery must NOT call set_state.
     CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK(set_calls == 0);
     CHECK(hdr_rebooted_a);
     CHECK(Common::ReadHdrRestoreMarkerState(marker).status == HdrRestoreMarkerStatus::Valid);
 
-    // Owner dead, monitor_a disconnected: decoy matching old LUID must NOT be touched, marker stays.
+    // Owner dead, monitor_a disconnected, setter allowed: decoy matching old LUID must NOT be called.
     owner_alive = false;
+    monitor_connected = false;
     CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK(set_calls == 0);
     CHECK(hdr_decoy);
     CHECK(hdr_rebooted_a);
     CHECK(Common::ReadHdrRestoreMarkerState(marker).status == HdrRestoreMarkerStatus::Valid);
 
     // Monitor reconnected under new LUID, first disable fails -> marker preserved for retry.
     monitor_connected = true;
+    allow_restore = false;
     CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK(set_calls == 1);
     CHECK(hdr_rebooted_a);
     CHECK(Common::ReadHdrRestoreMarkerState(marker).status == HdrRestoreMarkerStatus::Valid);
 
@@ -307,4 +319,58 @@ TEST_CASE("Windows auto-HDR recovers across reboot LUID changes, respects live o
     CHECK(hdr_decoy);
     CHECK(Common::ReadHdrRestoreMarkerState(marker).status ==
           HdrRestoreMarkerStatus::MissingOrCompleted);
+    Common::InvalidateAndRemoveHdrRestoreMarker(marker);
+}
+
+TEST_CASE("Pending HDR restore marker blocks overwrite on second acquire and IoError preserves state",
+          "[common][display_hdr]") {
+    const std::filesystem::path marker =
+        std::filesystem::temp_directory_path() / "lichii_test_hdr_restore_pending.txt";
+    Common::InvalidateAndRemoveHdrRestoreMarker(marker);
+
+    const DisplayHdrTarget monitor_a{0x1234U, 0, 4352U, R"(\\?\DISPLAY#MON_A)"};
+    const DisplayHdrTarget monitor_b{0x1234U, 0, 8704U, R"(\\?\DISPLAY#MON_B)"};
+    bool hdr_b = false;
+    int set_calls = 0;
+
+    REQUIRE(Common::WriteHdrRestoreMarker(
+        marker, HdrRestoreRecord{.target = monitor_a, .owner_pid = 1111U, .owner_start_time = 2222U}));
+
+    DisplayHdrSwitchBackend backend{
+        .resolve_target = [&](void*) -> std::optional<DisplayHdrTarget> { return monitor_b; },
+        .enumerate_targets = {},
+        .query_state = [&](const DisplayHdrTarget&) -> std::optional<DisplayHdrCapability> {
+            return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_b};
+        },
+        .set_state = [&](const DisplayHdrTarget&, bool enable) {
+            ++set_calls;
+            hdr_b = enable;
+            return true;
+        },
+        .current_process_identity = []() -> std::pair<u64, u64> { return {3333U, 4444U}; },
+        .is_process_alive = {},
+    };
+
+    WindowsHdrSwitchController controller{backend};
+    CHECK_FALSE(controller.Acquire(reinterpret_cast<void*>(2), HdrMode::Auto, true, marker));
+    CHECK(set_calls == 0);
+    CHECK_FALSE(hdr_b);
+    const auto preserved = Common::ReadHdrRestoreMarker(marker);
+    REQUIRE(preserved.has_value());
+    CHECK(preserved->target == monitor_a);
+
+    REQUIRE(Common::InvalidateAndRemoveHdrRestoreMarker(marker));
+    REQUIRE(controller.Acquire(reinterpret_cast<void*>(2), HdrMode::Auto, true, marker));
+    CHECK(hdr_b);
+    REQUIRE(controller.Release());
+    CHECK_FALSE(hdr_b);
+
+    // A directory path cannot be read as a regular marker file -> IoError, and recovery leaves it alone.
+    const std::filesystem::path dir_marker =
+        std::filesystem::temp_directory_path() / "lichii_test_hdr_restore_dir";
+    std::filesystem::create_directories(dir_marker);
+    CHECK(Common::ReadHdrRestoreMarkerState(dir_marker).status == HdrRestoreMarkerStatus::IoError);
+    CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(dir_marker, backend));
+    CHECK(std::filesystem::is_directory(dir_marker));
+    std::filesystem::remove(dir_marker);
 }
