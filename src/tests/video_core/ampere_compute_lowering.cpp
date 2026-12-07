@@ -448,7 +448,7 @@ TEST_CASE("Ampere LEA.HI carry-out lowers across cbuf, register, immediate, unif
 
         // Uniform .X with carry-out PT (7) and carry-in UP2 must read UP2 (not ordinary P2) and leave R239 and P2/P4 unchanged.
         {
-            const u32 w2 = (7U << 23) | (1U << 10) | (2U << 17) | (1U << 16) | 6U; // Rc=UR6, .HI, .X, UP2 in, PT out
+            const u32 w2 = (2U << 23) | (1U << 10) | (7U << 17) | (1U << 16) | 6U; // Rc=UR6, .HI, .X, UP2 in, PT out
             const Instruction ureg_pt{{0x05047291U, 7U, w2, 0x000fe400U}};
             const auto lowered_pt = LowerToMaxwell(std::array{ureg_pt, Exit});
             INFO(lowered_pt.error);
