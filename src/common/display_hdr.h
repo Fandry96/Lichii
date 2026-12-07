@@ -112,6 +112,7 @@ private:
     std::optional<DisplayHdrTarget> active_target;
     std::optional<HdrRestoreRecord> active_record;
     std::filesystem::path active_marker_path;
+    bool sdr_restored{false};
 };
 
 /// Returns the native Win32 DisplayConfig backend on Windows (no-op backend on other platforms).

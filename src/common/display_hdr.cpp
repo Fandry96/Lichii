@@ -743,14 +743,17 @@ bool WindowsHdrSwitchController::ReleaseLocked(bool blocking_lock) {
     if (!active_target) {
         return false;
     }
-    bool sdr_confirmed = backend.set_state && backend.set_state(*active_target, false);
-    if (!sdr_confirmed && backend.query_state) {
-        if (const auto cap = backend.query_state(*active_target); cap && !cap->hdr_enabled) {
-            sdr_confirmed = true;
+    if (!sdr_restored) {
+        bool sdr_confirmed = backend.set_state && backend.set_state(*active_target, false);
+        if (!sdr_confirmed && backend.query_state) {
+            if (const auto cap = backend.query_state(*active_target); cap && !cap->hdr_enabled) {
+                sdr_confirmed = true;
+            }
         }
-    }
-    if (!sdr_confirmed) {
-        return false;
+        if (!sdr_confirmed) {
+            return false;
+        }
+        sdr_restored = true;
     }
     MarkerFileLock file_lock{active_marker_path, blocking_lock};
     if (!file_lock.Locked()) {
@@ -765,6 +768,7 @@ bool WindowsHdrSwitchController::ReleaseLocked(bool blocking_lock) {
         active_target.reset();
         active_record.reset();
         active_marker_path.clear();
+        sdr_restored = false;
         return true;
     }
     if (!InvalidateAndRemoveHdrRestoreMarker(active_marker_path)) {
@@ -773,6 +777,7 @@ bool WindowsHdrSwitchController::ReleaseLocked(bool blocking_lock) {
     active_target.reset();
     active_record.reset();
     active_marker_path.clear();
+    sdr_restored = false;
     return true;
 }
 
@@ -794,7 +799,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
         return false;
     }
     if (active_target) {
-        if (*active_target == *target) {
+        if (*active_target == *target && !sdr_restored) {
             return true;
         }
         if (!ReleaseLocked(true)) {
@@ -838,6 +843,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     active_target = *target;
     active_record = record;
     active_marker_path = marker_path;
+    sdr_restored = false;
     return true;
 }
 
