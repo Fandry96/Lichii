@@ -421,18 +421,34 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 }
 
 HdrPresent RendererVulkan::UpdateHdrPresent() {
-    const auto& monitor = Common::DisplayHdrMonitor::Instance();
-    const u64 key = (monitor.Generation() << 8) |
-                    (u64{Settings::values.hdr_auto_switch_windows.GetValue() ? 1U : 0U} << 6) |
-                    (u64{static_cast<u8>(Settings::values.hdr_mode.GetValue())} << 4) |
+    auto& monitor = Common::DisplayHdrMonitor::Instance();
+    const bool auto_switch = Settings::values.hdr_auto_switch_windows.GetValue();
+    const Settings::HdrMode mode = Settings::values.hdr_mode.GetValue();
+    const u64 key = (monitor.Generation() << 8) | (u64{auto_switch ? 1U : 0U} << 6) |
+                    (u64{static_cast<u8>(mode)} << 4) |
                     static_cast<u8>(Settings::values.hdr_swapchain.GetValue());
     const u32 luminance_key = (u32{Settings::values.hdr_peak_luminance.GetValue()} << 16) |
                               Settings::values.hdr_reference_white.GetValue();
+    const bool wants_auto_hdr = auto_switch && mode != Settings::HdrMode::Off;
     if (key == output_format_key && luminance_key == output_luminance_key) {
+        if (!wants_auto_hdr && monitor.HasPendingAutoHdr()) {
+            constexpr auto RetryInterval = std::chrono::milliseconds{500};
+            const auto now = std::chrono::steady_clock::now();
+            if (last_hdr_release_retry == std::chrono::steady_clock::time_point{} ||
+                (now - last_hdr_release_retry) >= RetryInterval) {
+                last_hdr_release_retry = now;
+                monitor.ReleaseAutoHdr();
+            }
+        } else {
+            last_hdr_release_retry = {};
+        }
         return {output_format.colorSpace, output_reference_white, output_peak};
     }
     output_format_key = key;
     output_luminance_key = luminance_key;
+    last_hdr_release_retry = wants_auto_hdr || !monitor.HasPendingAutoHdr()
+                                 ? std::chrono::steady_clock::time_point{}
+                                 : std::chrono::steady_clock::now();
     const auto previous = output_format;
     output_format = ChooseOutputFormat(device.GetPhysical(), *surface,
                                        render_window.GetWindowInfo().render_surface);

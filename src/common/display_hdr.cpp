@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -22,6 +23,7 @@
 #include <wrl/client.h>
 #else
 #include <fcntl.h>
+#include <sys/file.h>
 #include <unistd.h>
 #endif
 
@@ -40,8 +42,15 @@ bool CommitFileContents(const std::filesystem::path& path, std::string_view cont
             return false;
         }
     }
+    static std::atomic<u64> temp_seq{0};
+    const u64 seq = temp_seq.fetch_add(1, std::memory_order_relaxed);
+#ifdef _WIN32
+    const u64 pid = static_cast<u64>(GetCurrentProcessId());
+#else
+    const u64 pid = static_cast<u64>(::getpid());
+#endif
     std::filesystem::path tmp = path;
-    tmp.concat(".tmp");
+    tmp += ".tmp." + std::to_string(pid) + "." + std::to_string(seq);
 
 #ifdef _WIN32
     HANDLE handle = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
@@ -126,6 +135,87 @@ std::string SanitizeSingleLine(std::string_view input) {
     return out;
 }
 
+class MarkerFileLock {
+public:
+    MarkerFileLock(const std::filesystem::path& marker_path, bool blocking) {
+        if (marker_path.empty()) {
+            return;
+        }
+        std::error_code ec;
+        if (marker_path.has_parent_path()) {
+            std::filesystem::create_directories(marker_path.parent_path(), ec);
+            if (ec) {
+                return;
+            }
+        }
+        std::filesystem::path lock_path = marker_path;
+        lock_path += ".lock";
+#ifdef _WIN32
+        handle = CreateFileW(lock_path.c_str(), GENERIC_READ | GENERIC_WRITE,
+                             FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            return;
+        }
+        OVERLAPPED ov{};
+        const DWORD flags = LOCKFILE_EXCLUSIVE_LOCK | (blocking ? 0U : LOCKFILE_FAIL_IMMEDIATELY);
+        if (LockFileEx(handle, flags, 0, MAXDWORD, MAXDWORD, &ov) != FALSE) {
+            locked = true;
+        } else {
+            CloseHandle(handle);
+            handle = INVALID_HANDLE_VALUE;
+        }
+#else
+        fd = ::open(lock_path.c_str(), O_RDWR | O_CREAT, 0644);
+        if (fd < 0) {
+            return;
+        }
+        const int op = LOCK_EX | (blocking ? 0 : LOCK_NB);
+        int rc = -1;
+        do {
+            rc = ::flock(fd, op);
+        } while (rc != 0 && errno == EINTR && blocking);
+        if (rc == 0) {
+            locked = true;
+        } else {
+            ::close(fd);
+            fd = -1;
+        }
+#endif
+    }
+
+    ~MarkerFileLock() {
+#ifdef _WIN32
+        if (locked && handle != INVALID_HANDLE_VALUE) {
+            OVERLAPPED ov{};
+            UnlockFileEx(handle, 0, MAXDWORD, MAXDWORD, &ov);
+        }
+        if (handle != INVALID_HANDLE_VALUE) {
+            CloseHandle(handle);
+        }
+#else
+        if (fd >= 0) {
+            ::close(fd);
+        }
+#endif
+    }
+
+    MarkerFileLock(const MarkerFileLock&) = delete;
+    MarkerFileLock& operator=(const MarkerFileLock&) = delete;
+
+    [[nodiscard]] bool Locked() const {
+        return locked;
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE handle{INVALID_HANDLE_VALUE};
+#else
+    int fd{-1};
+#endif
+    bool locked{false};
+};
+
 } // Anonymous namespace
 
 #ifdef _WIN32
@@ -201,11 +291,7 @@ bool QueryActivePaths(std::vector<DISPLAYCONFIG_PATH_INFO>& paths) {
     return true;
 }
 
-std::optional<DisplayHdrTarget> ResolveTargetForWindow(void* window) {
-    if (window == nullptr) {
-        return std::nullopt;
-    }
-    const HMONITOR monitor = MonitorFromWindow(static_cast<HWND>(window), MONITOR_DEFAULTTONULL);
+std::optional<DisplayHdrTarget> ResolveTargetForMonitor(HMONITOR monitor) {
     if (monitor == nullptr) {
         return std::nullopt;
     }
@@ -237,6 +323,14 @@ std::optional<DisplayHdrTarget> ResolveTargetForWindow(void* window) {
         matched = BuildTargetFromPath(path);
     }
     return matched;
+}
+
+std::optional<DisplayHdrTarget> ResolveTargetForWindow(void* window) {
+    if (window == nullptr) {
+        return std::nullopt;
+    }
+    const HMONITOR monitor = MonitorFromWindow(static_cast<HWND>(window), MONITOR_DEFAULTTONULL);
+    return ResolveTargetForMonitor(monitor);
 }
 
 std::vector<DisplayHdrTarget> EnumerateActiveTargets() {
@@ -411,10 +505,9 @@ float QuerySdrWhiteLevel(const wchar_t* gdi_name) {
     return 0.0f;
 }
 
-// Reads the monitor showing window through factory, which must be current.
-std::optional<DisplayHdrInfo> QueryDisplayHdr(IDXGIFactory1* factory, HWND window) {
-    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
-    if (monitor == nullptr) {
+// Reads the monitor through factory, which must be current.
+std::optional<DisplayHdrInfo> QueryDisplayHdrForMonitor(IDXGIFactory1* factory, HMONITOR monitor) {
+    if (factory == nullptr || monitor == nullptr) {
         return std::nullopt;
     }
     Microsoft::WRL::ComPtr<IDXGIAdapter1> adapter;
@@ -439,21 +532,43 @@ std::optional<DisplayHdrInfo> QueryDisplayHdr(IDXGIFactory1* factory, HWND windo
     return std::nullopt;
 }
 
+std::pair<std::optional<DisplayHdrInfo>, std::optional<DisplayHdrTarget>> SampleWindowDisplay(
+    IDXGIFactory1* factory, HWND window) {
+    if (window == nullptr) {
+        return {};
+    }
+    const HMONITOR monitor = MonitorFromWindow(window, MONITOR_DEFAULTTONULL);
+    if (monitor == nullptr) {
+        return {};
+    }
+    return {QueryDisplayHdrForMonitor(factory, monitor), ResolveTargetForMonitor(monitor)};
+}
+
+std::pair<std::optional<DisplayHdrInfo>, std::optional<DisplayHdrTarget>> SampleWindowDisplay(
+    void* window) {
+    if (window == nullptr) {
+        return {};
+    }
+    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
+    IDXGIFactory1* factory_ptr = nullptr;
+    if (SUCCEEDED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
+        factory_ptr = factory.Get();
+    }
+    return SampleWindowDisplay(factory_ptr, static_cast<HWND>(window));
+}
+
 } // Anonymous namespace
 
 std::optional<DisplayHdrInfo> QueryDisplayHdr(void* window) {
-    Microsoft::WRL::ComPtr<IDXGIFactory1> factory;
-    if (window == nullptr || FAILED(CreateDXGIFactory1(IID_PPV_ARGS(&factory)))) {
-        return std::nullopt;
-    }
-    return QueryDisplayHdr(factory.Get(), static_cast<HWND>(window));
+    return SampleWindowDisplay(window).first;
 }
 
 void DisplayHdrMonitor::Watch(void* new_window) {
     if (new_window == nullptr || window.exchange(new_window) == new_window) {
         return;
     }
-    Update(QueryDisplayHdr(new_window), ResolveTargetForWindow(new_window));
+    const auto [info, target] = SampleWindowDisplay(new_window);
+    Update(info, target);
     if (!thread.joinable()) {
         thread = std::jthread([this](std::stop_token stop) { Run(stop); });
     }
@@ -478,8 +593,7 @@ void DisplayHdrMonitor::Run(std::stop_token stop) {
             continue;
         }
         auto* const current_window = static_cast<HWND>(window.load());
-        const auto info = QueryDisplayHdr(factory.Get(), current_window);
-        const auto target = ResolveTargetForWindow(current_window);
+        const auto [info, target] = SampleWindowDisplay(factory.Get(), current_window);
         UpdateIfUnchanged(gen_before, info, target);
     }
 }
@@ -532,15 +646,30 @@ HdrRestoreMarkerRead ReadHdrRestoreMarkerState(const std::filesystem::path& path
         return {};
     }
     std::error_code ec;
-    if (!std::filesystem::exists(path, ec) || ec) {
+    const bool exists = std::filesystem::exists(path, ec);
+    if (ec) {
+        return {HdrRestoreMarkerStatus::IoError, std::nullopt};
+    }
+    if (!exists) {
         return {};
+    }
+    if (std::filesystem::is_directory(path, ec) || ec) {
+        return {HdrRestoreMarkerStatus::IoError, std::nullopt};
     }
     std::ifstream in(path);
     if (!in.is_open()) {
-        return {HdrRestoreMarkerStatus::Malformed, std::nullopt};
+        std::error_code exists_ec;
+        const bool still_exists = std::filesystem::exists(path, exists_ec);
+        if (!exists_ec && !still_exists) {
+            return {};
+        }
+        return {HdrRestoreMarkerStatus::IoError, std::nullopt};
     }
     std::string line1;
     if (!std::getline(in, line1)) {
+        if (in.bad() || !in.eof()) {
+            return {HdrRestoreMarkerStatus::IoError, std::nullopt};
+        }
         return {HdrRestoreMarkerStatus::Malformed, std::nullopt};
     }
     if (!line1.empty() && line1.back() == '\r') {
@@ -552,6 +681,9 @@ HdrRestoreMarkerRead ReadHdrRestoreMarkerState(const std::filesystem::path& path
     if (line1 == "v2") {
         std::string line2;
         if (!std::getline(in, line2)) {
+            if (in.bad()) {
+                return {HdrRestoreMarkerStatus::IoError, std::nullopt};
+            }
             return {HdrRestoreMarkerStatus::Malformed, std::nullopt};
         }
         std::istringstream iss(line2);
@@ -607,7 +739,7 @@ bool InvalidateAndRemoveHdrRestoreMarker(const std::filesystem::path& path) {
 WindowsHdrSwitchController::WindowsHdrSwitchController(DisplayHdrSwitchBackend backend_)
     : backend{std::move(backend_)} {}
 
-bool WindowsHdrSwitchController::ReleaseLocked() {
+bool WindowsHdrSwitchController::ReleaseLocked(bool blocking_lock) {
     if (!active_target) {
         return false;
     }
@@ -620,10 +752,26 @@ bool WindowsHdrSwitchController::ReleaseLocked() {
     if (!sdr_confirmed) {
         return false;
     }
+    MarkerFileLock file_lock{active_marker_path, blocking_lock};
+    if (!file_lock.Locked()) {
+        return false;
+    }
+    const auto current_marker = ReadHdrRestoreMarkerState(active_marker_path);
+    if (current_marker.status == HdrRestoreMarkerStatus::IoError) {
+        return false;
+    }
+    if (current_marker.status == HdrRestoreMarkerStatus::Valid && current_marker.record &&
+        active_record && *current_marker.record != *active_record) {
+        active_target.reset();
+        active_record.reset();
+        active_marker_path.clear();
+        return true;
+    }
     if (!InvalidateAndRemoveHdrRestoreMarker(active_marker_path)) {
         return false;
     }
     active_target.reset();
+    active_record.reset();
     active_marker_path.clear();
     return true;
 }
@@ -634,7 +782,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     std::scoped_lock lock{mutex};
     if (!auto_switch_enabled || mode == Settings::HdrMode::Off) {
         if (active_target) {
-            ReleaseLocked();
+            ReleaseLocked(true);
         }
         return false;
     }
@@ -649,7 +797,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
         if (*active_target == *target) {
             return true;
         }
-        if (!ReleaseLocked()) {
+        if (!ReleaseLocked(true)) {
             return false;
         }
     }
@@ -658,6 +806,15 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
         return false;
     }
     if (marker_path.empty()) {
+        return false;
+    }
+    MarkerFileLock file_lock{marker_path, true};
+    if (!file_lock.Locked()) {
+        return false;
+    }
+    const auto existing = ReadHdrRestoreMarkerState(marker_path);
+    if (existing.status == HdrRestoreMarkerStatus::Valid ||
+        existing.status == HdrRestoreMarkerStatus::IoError) {
         return false;
     }
     HdrRestoreRecord record{.target = *target};
@@ -670,17 +827,23 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
         return false;
     }
     if (!backend.set_state(*target, true)) {
-        InvalidateAndRemoveHdrRestoreMarker(marker_path);
+        const auto after_fail = ReadHdrRestoreMarkerState(marker_path);
+        if (after_fail.status == HdrRestoreMarkerStatus::Malformed ||
+            (after_fail.status == HdrRestoreMarkerStatus::Valid && after_fail.record &&
+             *after_fail.record == record)) {
+            InvalidateAndRemoveHdrRestoreMarker(marker_path);
+        }
         return false;
     }
     active_target = *target;
+    active_record = record;
     active_marker_path = marker_path;
     return true;
 }
 
 bool WindowsHdrSwitchController::Release() {
     std::scoped_lock lock{mutex};
-    return ReleaseLocked();
+    return ReleaseLocked(true);
 }
 
 bool WindowsHdrSwitchController::TryRelease() {
@@ -688,7 +851,7 @@ bool WindowsHdrSwitchController::TryRelease() {
     if (!lock.owns_lock()) {
         return false;
     }
-    return ReleaseLocked();
+    return ReleaseLocked(false);
 }
 
 std::optional<DisplayHdrTarget> WindowsHdrSwitchController::ActiveTarget() const {
@@ -698,8 +861,16 @@ std::optional<DisplayHdrTarget> WindowsHdrSwitchController::ActiveTarget() const
 
 bool WindowsHdrSwitchController::RecoverPendingRestore(const std::filesystem::path& marker_path,
                                                        const DisplayHdrSwitchBackend& backend) {
+    if (marker_path.empty()) {
+        return false;
+    }
+    MarkerFileLock file_lock{marker_path, true};
+    if (!file_lock.Locked()) {
+        return false;
+    }
     const auto parsed = ReadHdrRestoreMarkerState(marker_path);
-    if (parsed.status == HdrRestoreMarkerStatus::MissingOrCompleted) {
+    if (parsed.status == HdrRestoreMarkerStatus::MissingOrCompleted ||
+        parsed.status == HdrRestoreMarkerStatus::IoError) {
         return false;
     }
     if (parsed.status == HdrRestoreMarkerStatus::Malformed || !parsed.record) {
@@ -764,11 +935,10 @@ bool DisplayHdrMonitor::AcquireAutoHdr(void* target_window, Settings::HdrMode mo
     }
 #ifdef _WIN32
     InstallHdrRestoreHandlers();
-    const auto target = ResolveTargetForWindow(target_window);
     // Give Windows a short window to finish the SDR->HDR mode transition so the first swapchain
     // sees DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 immediately.
     for (int attempt = 0; attempt < 10; ++attempt) {
-        const auto info = QueryDisplayHdr(target_window);
+        const auto [info, target] = SampleWindowDisplay(target_window);
         Update(info, target);
         if (info && info->hdr_enabled) {
             break;
@@ -785,7 +955,8 @@ void DisplayHdrMonitor::ReleaseAutoHdr() {
     }
 #ifdef _WIN32
     if (void* const current_window = window.load(); current_window != nullptr) {
-        Update(QueryDisplayHdr(current_window), ResolveTargetForWindow(current_window));
+        const auto [info, target] = SampleWindowDisplay(current_window);
+        Update(info, target);
     }
 #endif
 }
@@ -796,9 +967,14 @@ void DisplayHdrMonitor::TryReleaseAutoHdr() {
     }
 #ifdef _WIN32
     if (void* const current_window = window.load(); current_window != nullptr) {
-        Update(QueryDisplayHdr(current_window), ResolveTargetForWindow(current_window));
+        const auto [info, target] = SampleWindowDisplay(current_window);
+        Update(info, target);
     }
 #endif
+}
+
+bool DisplayHdrMonitor::HasPendingAutoHdr() const {
+    return hdr_switch.ActiveTarget().has_value();
 }
 
 bool DisplayHdrMonitor::RecoverPendingHdrRestore(const std::filesystem::path& marker_path) {
