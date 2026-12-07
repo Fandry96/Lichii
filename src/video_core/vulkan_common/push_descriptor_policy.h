@@ -37,14 +37,15 @@ struct PrecacheWarmVariantInput {
     bool persisted{};
     bool push_descriptor_supported{};
     bool descriptor_buffer_supported{};
+    bool float16_supported{};
 };
 
 /// Computes the shader precache `.warm` marker variant hash, incorporating effective
-/// `VK_KHR_push_descriptor` and `VK_EXT_descriptor_buffer` support so driver policy changes
-/// invalidate stale `"already done"` markers when compute pipeline descriptor layouts change.
+/// `VK_KHR_push_descriptor`, `VK_EXT_descriptor_buffer`, and guest `shaderFloat16` support so
+/// policy or override changes invalidate stale `"already done"` markers.
 [[nodiscard]] inline u64 ComputePrecacheWarmVariant(
     const PrecacheWarmVariantInput& input) noexcept {
-    const std::array<u64, 10> inputs{
+    const std::array<u64, 11> inputs{
         input.emission_stamp,
         input.resolution_active ? 1ULL : 0ULL,
         input.resolution_up_scale,
@@ -55,6 +56,7 @@ struct PrecacheWarmVariantInput {
         input.persisted ? 1ULL : 0ULL,
         input.push_descriptor_supported ? 1ULL : 0ULL,
         input.descriptor_buffer_supported ? 1ULL : 0ULL,
+        input.float16_supported ? 1ULL : 0ULL,
     };
     return Common::CityHash64(reinterpret_cast<const char*>(inputs.data()), sizeof(inputs));
 }
