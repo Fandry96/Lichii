@@ -1,0 +1,137 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <QTest>
+
+#include "lichii/mod_store/mod_store_compatibility.h"
+
+using namespace ModStore;
+using namespace Qt::StringLiterals;
+
+namespace {
+
+const QString TitleA = u"0100A1B2C3D4E000"_s;
+const QString TitleB = u"0100B1C2D3E4F000"_s;
+const QString BuildA = QString(64, u'a');
+const QString BuildB = QString(64, u'b');
+const QString RunningBuild = u"build-200"_s;
+
+Version MakeVersion(const QString& title, const QString& game_version, const QString& build_id,
+                    const QString& min_lichii = u"build-150"_s) {
+    return Version{
+        .id = u"v1"_s,
+        .title_id = title,
+        .game_version = game_version,
+        .build_id = build_id,
+        .min_lichii_build = min_lichii,
+    };
+}
+
+} // namespace
+
+class ModStoreCompatibilityTest final : public QObject {
+    Q_OBJECT
+
+private slots:
+    void matchVersionStates() {
+        const GameIdentity game_ok{.installed = true, .display_version = u"1.2.0"_s, .build_id = BuildA};
+
+        QCOMPARE(MatchVersion(TitleA, game_ok, MakeVersion(TitleA, u"1.2.0"_s, BuildA),
+                              RunningBuild),
+                 Compatibility::Match);
+        QCOMPARE(MatchVersion(TitleA, game_ok, MakeVersion(TitleA, u"1.2.0"_s, BuildA.toUpper()),
+                              RunningBuild),
+                 Compatibility::Match);
+
+        // Version, build, title, or minimum Lichii build mismatches.
+        QCOMPARE(MatchVersion(TitleA, game_ok, MakeVersion(TitleA, u"1.1.0"_s, BuildA),
+                              RunningBuild),
+                 Compatibility::Mismatch);
+        QCOMPARE(MatchVersion(TitleA, game_ok, MakeVersion(TitleA, u"1.2.0"_s, BuildB),
+                              RunningBuild),
+                 Compatibility::Mismatch);
+        QCOMPARE(MatchVersion(TitleB, game_ok, MakeVersion(TitleA, u"1.2.0"_s, BuildA),
+                              RunningBuild),
+                 Compatibility::Mismatch);
+        QCOMPARE(MatchVersion(TitleA, game_ok,
+                              MakeVersion(TitleA, u"1.2.0"_s, BuildA, u"build-201"_s),
+                              RunningBuild),
+                 Compatibility::Mismatch);
+
+        // Missing local game metadata yields Unknown rather than false Match/Mismatch.
+        QCOMPARE(MatchVersion(TitleA, {.installed = false},
+                              MakeVersion(TitleA, u"1.2.0"_s, BuildA), RunningBuild),
+                 Compatibility::Unknown);
+        QCOMPARE(MatchVersion(TitleA, {.installed = true, .display_version = u"1.2.0"_s},
+                              MakeVersion(TitleA, u"1.2.0"_s, BuildA), RunningBuild),
+                 Compatibility::Unknown);
+        QCOMPARE(MatchVersion(TitleA, game_ok, MakeVersion(TitleA, u"1.2.0"_s, BuildA), QString{}),
+                 Compatibility::Unknown);
+    }
+
+    void matchGitHubStates() {
+        const GameIdentity game_ok{.installed = true, .display_version = u"1.2.0"_s, .build_id = BuildA};
+        const GitHubBuild main_prefix{.id = BuildA.left(16).toUpper(), .main = true};
+        const GitHubBuild other_prefix{.id = BuildB.left(16), .main = true};
+        const GitHubBuild exact_sub{.id = BuildA, .main = false};
+        const GitHubBuild short_sub{.id = BuildA.left(16), .main = false};
+
+        QCOMPARE(MatchGitHubBuild(game_ok, main_prefix), Compatibility::Match);
+        QCOMPARE(MatchGitHubBuild(game_ok, other_prefix), Compatibility::Mismatch);
+        QCOMPARE(MatchGitHubBuild(game_ok, exact_sub), Compatibility::Match);
+        QCOMPARE(MatchGitHubBuild(game_ok, short_sub), Compatibility::Unknown);
+        QCOMPARE(MatchGitHubBuild({.installed = false}, main_prefix), Compatibility::Unknown);
+    }
+
+    void modTileCompatibilitySummary() {
+        const auto lookup = [](const QString& title) -> GameIdentity {
+            if (title == TitleA) {
+                return {.installed = true, .display_version = u"1.2.0"_s, .build_id = BuildA};
+            }
+            if (title == TitleB) {
+                return {.installed = true, .display_version = u"1.0.0"_s, .build_id = BuildB};
+            }
+            return {};
+        };
+
+        // Mod with multiple versions: Match if at least one version matches selected title.
+        Mod sub_mod;
+        sub_mod.id = u"mod-1"_s;
+        sub_mod.source = Source::Submission;
+        sub_mod.title_ids = {TitleA};
+        sub_mod.versions = {
+            MakeVersion(TitleA, u"1.1.0"_s, BuildB),
+            MakeVersion(TitleA, u"1.2.0"_s, BuildA),
+            MakeVersion(TitleA, u"1.2.0"_s, BuildA),
+        };
+        QCOMPARE(ModCompatibility(sub_mod, TitleA, lookup, RunningBuild), Compatibility::Match);
+        QCOMPARE(ModTargetGameVersions(sub_mod, TitleA), (QStringList{u"1.1.0"_s, u"1.2.0"_s}));
+
+        // Selected title whose installed version differs from all offered versions -> Mismatch.
+        sub_mod.title_ids = {TitleB};
+        sub_mod.versions = {MakeVersion(TitleB, u"2.0.0"_s, BuildA)};
+        QCOMPARE(ModCompatibility(sub_mod, TitleB, lookup, RunningBuild), Compatibility::Mismatch);
+
+        // All-games mode uses installed titles: Match if any installed title matches.
+        Mod multi_mod;
+        multi_mod.id = u"mod-2"_s;
+        multi_mod.source = Source::Submission;
+        multi_mod.title_ids = {TitleA, TitleB};
+        multi_mod.versions = {
+            MakeVersion(TitleA, u"1.2.0"_s, BuildA),
+            MakeVersion(TitleB, u"2.0.0"_s, BuildA),
+        };
+        QCOMPARE(ModCompatibility(multi_mod, QString{}, lookup, RunningBuild), Compatibility::Match);
+        QCOMPARE(ModCompatibility(multi_mod, TitleB, lookup, RunningBuild), Compatibility::Mismatch);
+
+        // External GameBanana mods stay Unverified (Unknown).
+        Mod gb_mod;
+        gb_mod.id = u"gb-1"_s;
+        gb_mod.source = Source::GameBanana;
+        gb_mod.title_ids = {TitleA};
+        QCOMPARE(ModCompatibility(gb_mod, TitleA, lookup, RunningBuild), Compatibility::Unknown);
+    }
+};
+
+QTEST_GUILESS_MAIN(ModStoreCompatibilityTest)
+#include "mod_store_compatibility.moc"
