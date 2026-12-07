@@ -54,6 +54,7 @@ struct HdrRestoreRecord {
 enum class HdrRestoreMarkerStatus {
     MissingOrCompleted,
     Malformed,
+    IoError,
     Valid,
 };
 
@@ -104,11 +105,12 @@ public:
                                       const DisplayHdrSwitchBackend& backend);
 
 private:
-    bool ReleaseLocked();
+    bool ReleaseLocked(bool blocking_lock);
 
     mutable std::mutex mutex;
     DisplayHdrSwitchBackend backend;
     std::optional<DisplayHdrTarget> active_target;
+    std::optional<HdrRestoreRecord> active_record;
     std::filesystem::path active_marker_path;
 };
 
@@ -172,6 +174,8 @@ public:
 
     /// Non-blocking variant for unhandled-exception handlers.
     void TryReleaseAutoHdr();
+
+    [[nodiscard]] bool HasPendingAutoHdr() const;
 
     /// Restores SDR if a previous run left a pending restore marker after a crash or power loss.
     static bool RecoverPendingHdrRestore(const std::filesystem::path& marker_path);

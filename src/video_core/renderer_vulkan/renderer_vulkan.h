@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <memory>
 #include <string>
 #include <variant>
@@ -156,6 +157,7 @@ private:
     VkSurfaceFormatKHR output_format{};
     f32 output_reference_white{};
     f32 output_peak{};
+    std::chrono::steady_clock::time_point last_hdr_release_retry{};
 
     // DrawToFrame recreates the image when the layout size or format changes.
     Frame screenshot_frame{};
