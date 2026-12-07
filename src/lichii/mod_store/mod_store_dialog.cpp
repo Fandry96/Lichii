@@ -55,6 +55,7 @@
 
 #include "common/scm_rev.h"
 #include "lichii/mod_store/mod_store_client.h"
+#include "lichii/mod_store/mod_store_compatibility.h"
 #include "lichii/mod_store/mod_store_install.h"
 #include "lichii/spotlight/big_picture.h"
 #include "lichii/spotlight/dialog.h"
@@ -93,56 +94,6 @@ struct StoreLayout {
     Spotlight::BigPictureFormFactor factor;
     qreal scale;
 };
-
-enum class Compatibility { Match, Unknown, Mismatch };
-
-std::optional<qulonglong> BuildOrdinal(const QString& tag) {
-    static const QRegularExpression format(QStringLiteral("^build-[1-9][0-9]*$"));
-    bool ok = false;
-    const auto number = tag.mid(6).toULongLong(&ok);
-    if (!ok || !format.match(tag).hasMatch()) {
-        return std::nullopt;
-    }
-    return number;
-}
-
-bool KnownBuild(const QString& build) {
-    static const QRegularExpression format(QStringLiteral("^[0-9A-Fa-f]{64}$"));
-    return format.match(build).hasMatch() &&
-           std::ranges::any_of(build, [](QChar digit) { return digit != QLatin1Char('0'); });
-}
-
-Compatibility MatchVersion(const QString& selected_title, const GameIdentity& game,
-                           const Version& version) {
-    if (selected_title != version.title_id ||
-        (!game.display_version.isEmpty() && game.display_version != version.game_version) ||
-        (KnownBuild(game.build_id) &&
-         game.build_id.compare(version.build_id, Qt::CaseInsensitive) != 0)) {
-        return Compatibility::Mismatch;
-    }
-    const auto running = BuildOrdinal(QString::fromLatin1(Common::g_build_release_tag));
-    const auto required = BuildOrdinal(version.min_lichii_build);
-    if (running && required && *running < *required) {
-        return Compatibility::Mismatch;
-    }
-    return game.installed && !game.display_version.isEmpty() && KnownBuild(game.build_id) &&
-                   running && required
-               ? Compatibility::Match
-               : Compatibility::Unknown;
-}
-
-Compatibility MatchGitHubBuild(const GameIdentity& game, const GitHubBuild& build) {
-    if (!game.installed || !KnownBuild(game.build_id)) {
-        return Compatibility::Unknown;
-    }
-    if (build.main) {
-        return game.build_id.startsWith(build.id, Qt::CaseInsensitive) ? Compatibility::Match
-                                                                      : Compatibility::Mismatch;
-    }
-    return build.id.size() == 64 && game.build_id.compare(build.id, Qt::CaseInsensitive) == 0
-               ? Compatibility::Match
-               : Compatibility::Unknown;
-}
 
 struct Offer {
     std::variant<Version, ExternalFile, GitHubBuild> file;
@@ -416,6 +367,13 @@ public:
         Spotlight::SetTextColor(this, color);
     }
 
+    void SetAppearance(const QString& text, const QColor& fill_, const QColor& color) {
+        setText(text);
+        fill = fill_;
+        Spotlight::SetTextColor(this, color);
+        update();
+    }
+
 protected:
     void paintEvent(QPaintEvent* event) override {
         {
@@ -474,16 +432,17 @@ private:
 
 class ModCard final : public QAbstractButton {
 public:
-    ModCard(const QString& title, QString subtitle_, QString source_, QString verification_,
-            QWidget* parent)
+    ModCard(const QString& title, QString subtitle_, QString source_,
+            std::optional<Compatibility> compatibility_, QString verification_, QWidget* parent)
         : QAbstractButton(parent), subtitle(std::move(subtitle_)), source(std::move(source_)),
-          verification(std::move(verification_)) {
+          compatibility(compatibility_), verification(std::move(verification_)) {
         setText(title);
         setAccessibleName(title);
         setCursor(Qt::PointingHandCursor);
         setFocusPolicy(Qt::StrongFocus);
         setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
         setMinimumWidth(160);
+        UpdateAccessibleDescription();
     }
 
     QSize sizeHint() const override {
@@ -511,8 +470,14 @@ public:
     void SetInstalled(QString label, bool enabled) {
         installed = std::move(label);
         installed_enabled = enabled;
-        setAccessibleDescription(
-            QStringList{subtitle, source, installed, verification}.join(u'\n'));
+        UpdateAccessibleDescription();
+        update();
+    }
+
+    void SetCompatibility(std::optional<Compatibility> value, QString label) {
+        compatibility = value;
+        verification = std::move(label);
+        UpdateAccessibleDescription();
         update();
     }
 
@@ -581,10 +546,15 @@ protected:
         painter.setPen(Color::TextSecondary());
         painter.drawText(QRect(14, title_top + 24, content_width, 16), Qt::AlignVCenter,
                          painter.fontMetrics().elidedText(subtitle, Qt::ElideRight, content_width));
+        const auto compat_icon =
+            compatibility == Compatibility::Match ? u"seal-check" : u"warning-circle";
+        const auto compat_color = compatibility == Compatibility::Match      ? Color::Success()
+                                  : compatibility == Compatibility::Mismatch ? Color::Accent()
+                                                                             : Color::Warning();
         const int verification_width =
             verification.isEmpty()
                 ? 0
-                : mark(u"warning-circle", verification, Color::Warning(), 12, QFont::DemiBold,
+                : mark(compat_icon, verification, compat_color, 12, QFont::DemiBold,
                        title_top + 46, 16, true, content_width * 3 / 5, 4) +
                       8;
         mark(u"globe", source, Color::TextSecondary(), 12, QFont::Medium, title_top + 46, 16,
@@ -615,7 +585,8 @@ private:
         label(subtitle, top + title_size * 3 / 2, small, QFont::Normal, Color::TextSecondary());
         const int source_width =
             label(source, top + title_size * 3, small, QFont::Medium, Color::TextMuted());
-        const auto badge = [&](const QString& value, const QColor& ink, bool overlay) {
+        const auto badge = [&](const QString& value, const QColor& ink, const QColor& fill_color,
+                               bool overlay) {
             painter.setFont(Spotlight::Font(small, QFont::DemiBold));
             const int right = image.right() - 8;
             const int left = overlay ? image.left() + 8 : 16 + source_width;
@@ -628,18 +599,30 @@ private:
             const QRect bounds(overlay ? right - w : left, overlay ? 16 : top + title_size * 3, w,
                                title_size * 3 / 2);
             painter.setPen(Qt::NoPen);
-            painter.setBrush(overlay ? Color::PanelDeep() : QColor(0xff, 0xc4, 0x6b, 38));
+            painter.setBrush(fill_color);
             painter.drawRoundedRect(bounds, title_size, title_size);
             painter.setPen(ink);
             painter.drawText(bounds, Qt::AlignCenter, line);
         };
-        badge(verification, Color::Warning(), false);
-        badge(installed, installed_enabled ? Color::Success() : Color::TextSecondary(), true);
+        const auto compat_color = compatibility == Compatibility::Match      ? Color::Success()
+                                  : compatibility == Compatibility::Mismatch ? Color::Accent()
+                                                                             : Color::Warning();
+        auto compat_fill = compat_color;
+        compat_fill.setAlpha(38);
+        badge(verification, compat_color, compat_fill, false);
+        badge(installed, installed_enabled ? Color::Success() : Color::TextSecondary(),
+              Color::PanelDeep(), true);
+    }
+
+    void UpdateAccessibleDescription() {
+        setAccessibleDescription(
+            QStringList{subtitle, source, installed, verification}.join(u'\n'));
     }
 
     int title_size{};
     QString subtitle;
     QString source;
+    std::optional<Compatibility> compatibility;
     QString verification;
     QString installed;
     Picture picture{14, true};
@@ -724,6 +707,8 @@ public:
         game_picker = new PillCombo(header, 290);
         game_picker->setAccessibleName(tr("Game"));
         game_picker->setIconSize({24, 24});
+        game_version_chip = new Chip({}, Color::Control(), Color::TextSecondary(), header);
+        game_version_chip->hide();
         installed_mode = new QAction(Spotlight::Icon(u"archive", Color::TextSecondary(), 16),
                                      tr("Installed mods"), this);
         installed_mode->setCheckable(true);
@@ -753,6 +738,14 @@ public:
         search->addAction(Spotlight::Icon(u"magnifying-glass", Color::TextSecondary(), 16),
                           QLineEdit::LeadingPosition);
         if (big_picture) {
+            picker_group = new QWidget(header);
+            picker_group->setObjectName(QStringLiteral("storeContents"));
+            picker_group->setFocusPolicy(Qt::NoFocus);
+            auto* picker_row = new QHBoxLayout(picker_group);
+            picker_row->setContentsMargins(0, 0, 0, 0);
+            picker_row->setSpacing(10);
+            picker_row->addWidget(game_picker);
+            picker_row->addWidget(game_version_chip);
             header_grid = new QGridLayout(header);
             header_grid->setContentsMargins(0, 0, 0, 0);
             header_grid->addWidget(back, 0, 0);
@@ -767,6 +760,7 @@ public:
             header_layout->addWidget(store_heading);
             header_layout->addSpacing(6);
             header_layout->addWidget(game_picker);
+            header_layout->addWidget(game_version_chip);
             header_layout->addStretch(1);
             header_layout->addWidget(search, 1);
             header_layout->addWidget(store_menu);
@@ -820,6 +814,8 @@ public:
         connect(sort, &QComboBox::currentIndexChanged, this, filters_changed);
         connect(refresh, &QAction::triggered, this, [this] {
             identities.clear();
+            detail_cache.clear();
+            UpdateGamePicker();
             if (!installed_mode->isChecked()) {
                 LoadGames();
             }
@@ -1083,9 +1079,15 @@ private:
         store_heading->setFont(detail ? Spotlight::Font(text_size, QFont::Medium)
                                       : Spotlight::DisplayFont(metrics.Pixels(40, 27, 24)));
         store_menu->setVisible(!detail);
-        game_picker->setVisible(!detail);
+        picker_group->setVisible(!detail);
         search->setVisible(!detail);
         game_picker->SetMetrics(h, text_size, metrics.Pixels(440, 300, 320));
+        game_version_chip->setFixedHeight(metrics.Pixels(34, 24, 24));
+        game_version_chip->setFont(
+            Spotlight::Font(metrics.Pixels(16, 12, 11), QFont::DemiBold));
+        const int chip_pad = metrics.Pixels(14, 10, 9);
+        game_version_chip->setContentsMargins(chip_pad, 0, chip_pad, 0);
+        static_cast<QHBoxLayout*>(picker_group->layout())->setSpacing(gap);
         search->setFont(Spotlight::Font(text_size, QFont::Normal));
         search->setFixedWidth(stacked ? width() - 2 * metrics.Pixels(96, 48, 20)
                                       : qMin(metrics.Pixels(520, 300, 350), width() / 4 + 40));
@@ -1096,13 +1098,13 @@ private:
                 .arg(h - 2)
                 .arg(h / 2));
         header_grid->setSpacing(gap);
-        header_grid->removeWidget(game_picker);
+        header_grid->removeWidget(picker_group);
         header_grid->removeWidget(search);
         if (stacked) {
-            header_grid->addWidget(game_picker, 1, 0, 1, 6, Qt::AlignLeft);
+            header_grid->addWidget(picker_group, 1, 0, 1, 6, Qt::AlignLeft);
             header_grid->addWidget(search, 2, 0, 1, 6);
         } else {
-            header_grid->addWidget(game_picker, 0, 2);
+            header_grid->addWidget(picker_group, 0, 2);
             header_grid->addWidget(search, 0, 4);
         }
         header_grid->parentWidget()->setFixedHeight(stacked && !detail ? 3 * h + 2 * gap : h);
@@ -1646,7 +1648,39 @@ private:
     void UpdateGamePicker() {
         const auto game_name = game_picker->currentText();
         const auto mods = game_picker->currentData(Qt::ToolTipRole).toString();
-        game_picker->setToolTip(mods.isEmpty() ? game_name : tr("%1 · %2").arg(game_name, mods));
+        QStringList tip_parts{game_name};
+        if (title.isEmpty()) {
+            game_version_chip->hide();
+        } else {
+            const auto identity = Identity(title);
+            if (identity.installed && !identity.display_version.isEmpty()) {
+                const auto version_text = tr("Version %1").arg(identity.display_version);
+                game_version_chip->SetAppearance(version_text, Color::Control(), Color::Text());
+                game_version_chip->setToolTip(
+                    KnownBuild(identity.build_id)
+                        ? tr("Installed game version: %1\nBuild ID: %2")
+                              .arg(identity.display_version, identity.build_id)
+                        : tr("Installed game version: %1").arg(identity.display_version));
+                tip_parts.append(version_text);
+            } else if (identity.installed) {
+                game_version_chip->SetAppearance(tr("Version unknown"), Color::Control(),
+                                                 Color::TextSecondary());
+                game_version_chip->setToolTip(
+                    KnownBuild(identity.build_id)
+                        ? tr("Build ID: %1").arg(identity.build_id)
+                        : tr("Installed game version unknown"));
+            } else {
+                game_version_chip->SetAppearance(tr("Not in library"), Color::Control(),
+                                                 Color::TextSecondary());
+                game_version_chip->setToolTip(
+                    tr("Install or add this game to check mod version compatibility."));
+            }
+            game_version_chip->show();
+        }
+        if (!mods.isEmpty()) {
+            tip_parts.append(mods);
+        }
+        game_picker->setToolTip(tip_parts.join(QStringLiteral(" · ")));
     }
 
     void LoadGames(int offset = 0) {
@@ -1705,6 +1739,13 @@ private:
         }
         thumbnail_requests.clear();
         thumbnail_queue.clear();
+        for (const auto& request : detail_requests) {
+            if (request) {
+                request->Cancel();
+            }
+        }
+        detail_requests.clear();
+        detail_queue.clear();
         next.reset();
         more->hide();
         ClearDetail();
@@ -1768,6 +1809,46 @@ private:
         card->SetInstalled(installed ? tr("Off") : QString{}, false);
     }
 
+    void ApplyCardCompatibility(ModCard* card, const Mod& mod) {
+        const auto compat = ModCompatibility(
+            mod, title, [this](const QString& target) { return Identity(target); },
+            QString::fromLatin1(Common::g_build_release_tag));
+        card->SetCompatibility(compat, CompatibilityName(compat));
+        const auto target_versions = ModTargetGameVersions(mod, title);
+        QString tooltip = mod.summary;
+        if (!target_versions.isEmpty()) {
+            const auto version_line = target_versions.size() == 1
+                                          ? tr("Target game version: %1").arg(target_versions.front())
+                                          : tr("Target game versions: %1")
+                                                .arg(target_versions.join(QStringLiteral(", ")));
+            tooltip = tooltip.isEmpty() ? version_line : tooltip + QLatin1Char('\n') + version_line;
+        }
+        card->setToolTip(tooltip);
+    }
+
+    void LoadCardDetails() {
+        while (detail_requests.size() < ThumbnailConcurrency && !detail_queue.isEmpty()) {
+            const auto id = detail_queue.takeFirst();
+            if (detail_requests.contains(id) || detail_cache.contains(id)) {
+                continue;
+            }
+            const auto epoch = list_epoch;
+            detail_requests.insert(id, client.GetMod(id, [this, id, epoch](auto response) {
+                if (epoch != list_epoch) {
+                    return;
+                }
+                detail_requests.remove(id);
+                if (const auto* detailed = std::get_if<Mod>(&response)) {
+                    detail_cache.insert(id, *detailed);
+                    if (auto* card = cards.value(id)) {
+                        ApplyCardCompatibility(card, *detailed);
+                    }
+                }
+                LoadCardDetails();
+            }));
+        }
+    }
+
     void LoadCardThumbnails() {
         while (thumbnail_requests.size() < ThumbnailConcurrency && !thumbnail_queue.isEmpty()) {
             const auto id = thumbnail_queue.takeFirst();
@@ -1821,10 +1902,13 @@ private:
                     }
                     const auto id = mod.id;
                     const auto position = static_cast<int>(cards.size());
-                    auto* card =
-                        new ModCard(mod.name, Byline(mod), SourceName(mod.source),
-                                    mod.source == Source::GameBanana ? tr("Unverified") : QString{},
-                                    browse_page);
+                    auto* card = new ModCard(
+                        mod.name, Byline(mod), SourceName(mod.source),
+                        mod.source == Source::GameBanana ? std::optional{Compatibility::Unknown}
+                                                         : std::nullopt,
+                        mod.source == Source::GameBanana ? CompatibilityName(Compatibility::Unknown)
+                                                         : QString{},
+                        browse_page);
                     card->setToolTip(mod.summary);
                     SetCardStatus(card, mod);
                     card_grid->addWidget(card, position / card_columns, position % card_columns);
@@ -1833,10 +1917,17 @@ private:
                     if (mod.preview_url.isValid() && !mod.preview_url.isEmpty()) {
                         thumbnail_queue.append(id);
                     }
+                    if (const auto cached = detail_cache.constFind(id);
+                        cached != detail_cache.cend()) {
+                        ApplyCardCompatibility(card, *cached);
+                    } else if (mod.source != Source::GameBanana) {
+                        detail_queue.append(id);
+                    }
                     catalog.insert(id, std::move(mod));
                 }
                 FitCards();
                 LoadCardThumbnails();
+                LoadCardDetails();
                 next = page.next_offset && *page.next_offset > offset ? page.next_offset
                                                                       : std::nullopt;
                 more->setVisible(next.has_value() && !debounce.isActive() && !reload_after_install);
@@ -2183,6 +2274,10 @@ private:
                 return;
             }
             selected = std::get<Mod>(std::move(response));
+            detail_cache.insert(selected->id, *selected);
+            if (auto* card = cards.value(selected->id)) {
+                ApplyCardCompatibility(card, *selected);
+            }
             if (local_title.isEmpty()) {
                 local_title = title;
                 if (local_title.isEmpty()) {
@@ -2389,8 +2484,9 @@ private:
                 }
             }
         } else {
+            const auto running_build = QString::fromLatin1(Common::g_build_release_tag);
             for (const auto& version : mod.versions) {
-                const auto match = MatchVersion(target, identity, version);
+                const auto match = MatchVersion(target, identity, version, running_build);
                 offers.append({version, version.id, match, true,
                                tr("%1 · %2 · %3")
                                    .arg(version.id, version.game_version, CompatibilityName(match)),
@@ -3113,6 +3209,9 @@ private:
     QHash<QString, QList<InstalledMod>> installed_by_title;
     QList<QString> thumbnail_queue;
     QHash<QString, QPointer<Request>> thumbnail_requests;
+    QHash<QString, Mod> detail_cache;
+    QList<QString> detail_queue;
+    QHash<QString, QPointer<Request>> detail_requests;
     QHash<QString, GameIdentity> identities;
     QList<Offer> offer_list;
     QList<std::pair<QString, QString>> update_queue;
@@ -3160,7 +3259,9 @@ private:
     QLabel* count{};
     QLabel* installed_count{};
     QLabel* browse_message{};
+    QWidget* picker_group{};
     PillCombo* game_picker{};
+    Chip* game_version_chip{};
     SegmentedControl* type{};
     PillCombo* sort{};
     PillCombo* release{};
