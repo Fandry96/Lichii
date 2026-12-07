@@ -145,6 +145,7 @@ add_executable(lichii
     configuration/configure_per_game_addons.ui
     mod_store/mod_store_client.cpp
     mod_store/mod_store_client.h
+    mod_store/mod_store_compatibility.h
     mod_store/mod_store_dialog.cpp
     mod_store/mod_store_dialog.h
     mod_store/mod_store_install.cpp
