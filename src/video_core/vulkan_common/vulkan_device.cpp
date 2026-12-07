@@ -32,6 +32,7 @@
 #include "common/settings_enums.h"
 #include "video_core/nx2_stutter_trace.h"
 #include "video_core/vulkan_common/nsight_aftermath_tracker.h"
+#include "video_core/vulkan_common/shader_float16_policy.h"
 #include "video_core/vulkan_common/vma.h"
 #include "video_core/vulkan_common/vulkan_address_map.h"
 #include "video_core/vulkan_common/vulkan_device.h"
@@ -750,12 +751,15 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
 #endif
     }
 
+    const bool hw_float16 = features.shader_float16_int8.shaderFloat16 == VK_TRUE;
+    bool nvidia_ampere_float16_workaround = false;
+    bool amd_driver_float16_workaround = false;
+    bool intel_windows_float16_workaround = false;
+
     if (is_nvidia) {
         const auto arch = GetNvidiaArch();
-        if (arch >= NvidiaArchitecture::Arch_AmpereOrNewer) {
-            LOG_WARNING(Render_Vulkan, "Ampere and newer have broken float16 math");
-            host_float16_supported = features.shader_float16_int8.shaderFloat16;
-            features.shader_float16_int8.shaderFloat16 = false;
+        if (arch >= NvidiaArchitecture::Arch_AmpereOrNewer && hw_float16) {
+            nvidia_ampere_float16_workaround = true;
         }
 
         // Use hardware depth/stencil blits instead when available
@@ -780,7 +784,7 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
     // AMD GCN4 and older are told apart by their lack of float16, read before float16 is turned
     // off for newer AMD drivers below: checked after that, every AMD GPU looked like GCN4 and lost
     // VK_EXT_sampler_filter_minmax (an RDNA3 Radeon 780M logged it).
-    const bool amd_gcn4_or_older = is_amd && !features.shader_float16_int8.shaderFloat16;
+    const bool amd_gcn4_or_older = is_amd && !hw_float16;
     // CheezyEmu 132cc46c9e: Polaris by device ID, since newer AMD drivers report shaderFloat16 on
     // Polaris and the float16 test above misses them. Polaris 10/11/20/21/30 (RX 470-590),
     // Polaris 12 (RX 540/550) and the RX 580 2048SP. Only limits pipeline build threads.
@@ -792,7 +796,7 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
                                  device_id == 0x6FDF);
         is_amd_legacy_gcn = is_amd_driver && (is_polaris || amd_gcn4_or_older);
     }
-    const bool device_float16 = features.shader_float16_int8.shaderFloat16;
+    const bool device_float16 = hw_float16;
     if (is_amd_driver) {
         // AMD drivers need a higher amount of Sets per Pool in certain circumstances like in XC2.
         sets_per_pool = 96;
@@ -805,10 +809,8 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         }
 
         // AMD drivers (2026+) have broken float16 math on DKCR
-        if (features.shader_float16_int8.shaderFloat16) {
-            LOG_WARNING(Render_Vulkan,
-                        "AMD drivers (2026+) have broken float16 math");
-            features.shader_float16_int8.shaderFloat16 = false;
+        if (hw_float16) {
+            amd_driver_float16_workaround = true;
         }
     }
 
@@ -822,10 +824,51 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         }
     }
 
-    if (features.shader_float16_int8.shaderFloat16 && is_intel_windows) {
+    if (hw_float16 && is_intel_windows) {
         // Intel's compiler crashes when using fp16 on Astral Chain, disable it for the time being.
-        LOG_WARNING(Render_Vulkan, "Intel has broken float16 math");
-        features.shader_float16_int8.shaderFloat16 = false;
+        intel_windows_float16_workaround = true;
+    }
+
+    const auto allow_float16_env = InspectAllowFloat16Env(std::getenv("EDEN_NX2_ALLOW_FLOAT16"));
+    if (allow_float16_env.state == AllowFloat16EnvState::Invalid) {
+        LOG_WARNING(Render_Vulkan, "Ignoring unrecognized EDEN_NX2_ALLOW_FLOAT16={}",
+                    allow_float16_env.raw);
+    }
+    const auto float16_decision = ResolveShaderFloat16({
+        .hw_float16 = hw_float16,
+        .nvidia_ampere_workaround = nvidia_ampere_float16_workaround,
+        .amd_driver_workaround = amd_driver_float16_workaround,
+        .intel_windows_workaround = intel_windows_float16_workaround,
+        .mode = Settings::values.shader_float16_mode.GetValue(),
+        .env_allow = allow_float16_env.state == AllowFloat16EnvState::ForceOn ? std::optional{true}
+                     : allow_float16_env.state == AllowFloat16EnvState::ForceOff
+                         ? std::optional{false}
+                         : std::nullopt,
+    });
+    features.shader_float16_int8.shaderFloat16 =
+        float16_decision.guest_float16 ? VK_TRUE : VK_FALSE;
+    host_float16_supported = float16_decision.host_float16;
+    if (float16_decision.workaround_bypassed) {
+        LOG_INFO(Render_Vulkan,
+                 "Keeping native shaderFloat16 enabled despite driver workaround ({})",
+                 allow_float16_env.state == AllowFloat16EnvState::ForceOn
+                     ? "EDEN_NX2_ALLOW_FLOAT16=1"
+                     : "shader_float16_mode=On");
+    } else if (float16_decision.disabled_by_override) {
+        LOG_INFO(Render_Vulkan, "Disabling guest shaderFloat16 via override ({})",
+                 allow_float16_env.state == AllowFloat16EnvState::ForceOff
+                     ? "EDEN_NX2_ALLOW_FLOAT16=0"
+                     : "shader_float16_mode=Off");
+    } else {
+        if (nvidia_ampere_float16_workaround) {
+            LOG_WARNING(Render_Vulkan, "Ampere and newer have broken float16 math");
+        }
+        if (amd_driver_float16_workaround) {
+            LOG_WARNING(Render_Vulkan, "AMD drivers (2026+) have broken float16 math");
+        }
+        if (intel_windows_float16_workaround) {
+            LOG_WARNING(Render_Vulkan, "Intel has broken float16 math");
+        }
     }
 
     has_broken_compute =

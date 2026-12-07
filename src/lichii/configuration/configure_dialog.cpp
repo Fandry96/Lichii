@@ -867,7 +867,10 @@ void ConfigureDialog::SetupGraphics(int graphics) {
                 {QStringLiteral("dyna_state|%1|%2")
                      .arg(tr("Extended dynamic state"), tr("Unavailable on macOS")),
                  QStringLiteral("mesh_shaders|%1").arg(tr("Mesh shaders")),
-                 QStringLiteral("sample_shading_fraction|%1").arg(tr("Sample shading"))},
+                 QStringLiteral("sample_shading_fraction|%1").arg(tr("Sample shading")),
+                 QStringLiteral("shader_float16_mode|%1|%2")
+                     .arg(tr("Shader float16 math"),
+                          tr("May trigger driver bugs when forced on"))},
                 extras},
         },
         removed_settings);
