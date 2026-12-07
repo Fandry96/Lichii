@@ -2292,12 +2292,13 @@ void PipelineCache::LoadPipelinesV2(u64 title_id,
 namespace {
 /// The precache marker's variant: the build's SPIR-V emission stamp and the settings that change
 /// what the driver gets for a precache build. Resolution scaling bakes the scale into the
-/// rescaling code of the shaders; the loop safety checks and the bloom fix change the SPIR-V; the
-/// debug setting adds a create flag. `persisted`: whether the builds outlive the run, so neither
-/// the marker nor the progress of a run whose builds were dropped is taken by one that keeps them.
-u64 WarmVariant(bool persisted) {
+/// rescaling code of the shaders; the loop safety checks, bloom fix, and `float16_supported` change
+/// the SPIR-V; the debug setting adds a create flag. `persisted`: whether the builds outlive the
+/// run, so neither the marker nor the progress of a run whose builds were dropped is taken by one
+/// that keeps them.
+u64 WarmVariant(bool persisted, bool float16_supported) {
     const auto& resolution = Settings::values.resolution_info;
-    const std::array<u64, 8> inputs{
+    const std::array<u64, 9> inputs{
         VideoCommon::ShaderWarm::EmissionStamp(),
         resolution.active ? 1ULL : 0ULL,
         resolution.up_scale,
@@ -2306,6 +2307,7 @@ u64 WarmVariant(bool persisted) {
         Settings::values.fix_bloom_effects.GetValue() ? 1ULL : 0ULL,
         Settings::values.renderer_debug.GetValue() ? 1ULL : 0ULL,
         persisted ? 1ULL : 0ULL,
+        float16_supported ? 1ULL : 0ULL,
     };
     return Common::CityHash64(reinterpret_cast<const char*>(inputs.data()), sizeof(inputs));
 }
@@ -2329,7 +2331,7 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
     const auto stamp = [&](u64 entries) {
         return ShaderWarm::CurrentWarmStamp(warm_file, entries, device.GetDriverVersion(),
                                             device.GetDeviceID(), CACHE_VERSION,
-                                            WarmVariant(persisted));
+                                            WarmVariant(persisted, device.IsFloat16Supported()));
     };
     // Compute programs of the precache file, unless a matching marker says they were built.
     size_t file_entries = 0;
