@@ -195,7 +195,8 @@ void HostRoomWindow::Host() {
                     ? std::span<const std::string>{disabled_it->second}
                     : std::span<const std::string>{};
             advertised_mods = Common::RoomModManifest::CollectActiveGameMods(
-                Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game.id, disabled);
+                Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game.id, disabled,
+                Settings::values.online_service_redirect.GetValue());
         }
         if (auto room = Network::GetRoom().lock()) {
             const bool created =

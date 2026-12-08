@@ -130,7 +130,8 @@ void ClientRoomWindow::UpdateView() {
                         ? std::span<const std::string>{disabled_it->second}
                         : std::span<const std::string>{};
                 const auto local_mods = Common::RoomModManifest::CollectActiveGameMods(
-                    Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game_id, disabled);
+                    Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game_id, disabled,
+                    Settings::values.online_service_redirect.GetValue());
                 const auto diff =
                     Common::RoomModManifest::CompareMods(information.mod_list, local_mods);
 

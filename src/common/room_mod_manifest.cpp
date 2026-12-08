@@ -19,6 +19,8 @@ namespace Common::RoomModManifest {
 
 namespace {
 
+inline constexpr std::string_view kHostRedirectModPrefix = "[Host redirect]";
+
 [[nodiscard]] std::string ToLowerAscii(std::string_view input) {
     std::string out;
     out.reserve(input.size());
@@ -28,28 +30,95 @@ namespace {
     return out;
 }
 
+[[nodiscard]] std::size_t Utf8SequenceLength(unsigned char lead) noexcept {
+    if ((lead & 0x80U) == 0) {
+        return 1;
+    }
+    if ((lead & 0xE0U) == 0xC0U) {
+        return 2;
+    }
+    if ((lead & 0xF0U) == 0xE0U) {
+        return 3;
+    }
+    if ((lead & 0xF8U) == 0xF0U) {
+        return 4;
+    }
+    return 0;
+}
+
+[[nodiscard]] bool IsValidUtf8Sequence(std::string_view raw, std::size_t pos,
+                                       std::size_t seq_len) noexcept {
+    if (seq_len == 0 || pos + seq_len > raw.size()) {
+        return false;
+    }
+    if (seq_len == 1) {
+        return true;
+    }
+    const auto b0 = static_cast<unsigned char>(raw[pos]);
+    const auto b1 = static_cast<unsigned char>(raw[pos + 1]);
+    for (std::size_t k = 1; k < seq_len; ++k) {
+        if ((static_cast<unsigned char>(raw[pos + k]) & 0xC0U) != 0x80U) {
+            return false;
+        }
+    }
+    // Reject overlong encodings, UTF-16 surrogates, and codepoints above U+10FFFF.
+    if (seq_len == 2 && b0 < 0xC2U) {
+        return false;
+    }
+    if (seq_len == 3) {
+        if ((b0 == 0xE0U && b1 < 0xA0U) || (b0 == 0xEDU && b1 >= 0xA0U)) {
+            return false;
+        }
+    }
+    if (seq_len == 4) {
+        if ((b0 == 0xF0U && b1 < 0x90U) || (b0 == 0xF4U && b1 >= 0x90U) || b0 > 0xF4U) {
+            return false;
+        }
+    }
+    return true;
+}
+
 [[nodiscard]] std::string SanitizeOneModName(std::string_view raw) {
     std::string cleaned;
     cleaned.reserve(std::min(raw.size(), kMaxModNameLength));
     bool prev_space = false;
 
-    for (const char ch : raw) {
-        const auto uch = static_cast<unsigned char>(ch);
+    for (std::size_t i = 0; i < raw.size();) {
+        const auto uch = static_cast<unsigned char>(raw[i]);
+        const std::size_t seq_len = Utf8SequenceLength(uch);
+        if (!IsValidUtf8Sequence(raw, i, seq_len)) {
+            ++i;
+            continue;
+        }
+        if (seq_len > 1) {
+            if (cleaned.size() + seq_len > kMaxModNameLength) {
+                break;
+            }
+            cleaned.append(raw.substr(i, seq_len));
+            prev_space = false;
+            i += seq_len;
+            continue;
+        }
+
+        const char ch = raw[i++];
         if (uch < 0x20 || uch == 0x7F) {
             continue;
         }
         if (std::isspace(uch) != 0) {
             if (!cleaned.empty() && !prev_space) {
+                if (cleaned.size() + 1 > kMaxModNameLength) {
+                    break;
+                }
                 cleaned.push_back(' ');
                 prev_space = true;
             }
             continue;
         }
-        cleaned.push_back(ch);
-        prev_space = false;
-        if (cleaned.size() >= kMaxModNameLength) {
+        if (cleaned.size() + 1 > kMaxModNameLength) {
             break;
         }
+        cleaned.push_back(ch);
+        prev_space = false;
     }
 
     while (!cleaned.empty() && cleaned.back() == ' ') {
@@ -59,19 +128,21 @@ namespace {
 }
 
 [[nodiscard]] bool HasModPayload(const std::filesystem::path& mod_dir) {
-    std::error_code ec;
-    for (const auto& entry : std::filesystem::directory_iterator(mod_dir, ec)) {
-        if (ec) {
-            return false;
+    std::error_code iter_ec;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it(mod_dir, iter_ec); !iter_ec && it != end;
+         it.increment(iter_ec)) {
+        std::error_code entry_ec;
+        if (!it->is_directory(entry_ec)) {
+            continue;
         }
-        if (entry.is_directory(ec)) {
-            const std::string sub = ToLowerAscii(Common::FS::PathToUTF8String(entry.path().filename()));
-            if (sub == "romfs" || sub == "exefs" || sub == "cheats") {
-                std::error_code inner_ec;
-                auto it = std::filesystem::directory_iterator(entry.path(), inner_ec);
-                if (!inner_ec && it != std::filesystem::directory_iterator{}) {
-                    return true;
-                }
+        const std::string sub = ToLowerAscii(Common::FS::PathToUTF8String(it->path().filename()));
+        if (sub == "romfs" || sub == "romfslite" || sub == "romfs_ext" || sub == "exefs" ||
+            sub == "cheats") {
+            std::error_code inner_ec;
+            std::filesystem::directory_iterator inner(it->path(), inner_ec);
+            if (!inner_ec && inner != end) {
+                return true;
             }
         }
     }
@@ -82,7 +153,7 @@ namespace {
 
 std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods) {
     std::vector<std::string> sanitized;
-    sanitized.reserve(std::min(raw_mods.size(), kMaxRoomMods));
+    sanitized.reserve(raw_mods.size());
     std::unordered_set<std::string> seen;
 
     for (const auto& raw : raw_mods) {
@@ -95,19 +166,22 @@ std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods) 
             continue;
         }
         sanitized.push_back(std::move(name));
-        if (sanitized.size() >= kMaxRoomMods) {
-            break;
-        }
     }
 
+    // Sort deterministically BEFORE bounding so filesystem enumeration order cannot drop
+    // different mods on different peers when > kMaxRoomMods exist.
     std::ranges::sort(sanitized, [](const std::string& a, const std::string& b) {
         return ToLowerAscii(a) < ToLowerAscii(b);
     });
+    if (sanitized.size() > kMaxRoomMods) {
+        sanitized.resize(kMaxRoomMods);
+    }
     return sanitized;
 }
 
 std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load_dir, u64 title_id,
-                                               std::span<const std::string> disabled_addons) {
+                                               std::span<const std::string> disabled_addons,
+                                               bool online_service_redirect_enabled) {
     if (load_dir.empty() || title_id == 0) {
         return {};
     }
@@ -125,21 +199,26 @@ std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load
     }
 
     std::vector<std::string> active;
-    for (const auto& entry : std::filesystem::directory_iterator(title_dir, ec)) {
-        if (ec) {
-            break;
-        }
-        if (!entry.is_directory(ec)) {
-            continue;
-        }
-        const std::string name = Common::FS::PathToUTF8String(entry.path().filename());
+    std::error_code iter_ec;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it(title_dir, iter_ec); !iter_ec && it != end;
+         it.increment(iter_ec)) {
+        const std::string name = Common::FS::PathToUTF8String(it->path().filename());
         if (disabled_set.contains(name)) {
             continue;
         }
-        if (!HasModPayload(entry.path())) {
-            continue;
+        std::error_code entry_ec;
+        if (it->is_directory(entry_ec)) {
+            if (!online_service_redirect_enabled && name.starts_with(kHostRedirectModPrefix)) {
+                continue;
+            }
+            if (!HasModPayload(it->path())) {
+                continue;
+            }
+            active.push_back(name);
+        } else if (it->is_regular_file(entry_ec) && name.starts_with("cheat_")) {
+            active.push_back(name);
         }
-        active.push_back(name);
     }
     return SanitizeModList(active);
 }
