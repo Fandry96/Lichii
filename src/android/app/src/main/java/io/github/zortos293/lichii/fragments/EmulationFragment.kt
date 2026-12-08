@@ -1835,6 +1835,7 @@ class EmulationFragment : Fragment(), SurfaceHolder.Callback {
             1 -> Rational(4, 3)
             2 -> Rational(21, 9)
             3 -> Rational(16, 10)
+            5 -> Rational(32, 9)
             else -> null // Best fit
         }
         when (verticalAlignment) {

@@ -1200,6 +1200,7 @@
     <string name="ratio_force_four_three" translatable="false">4:3</string>
     <string name="ratio_force_twenty_one_nine" translatable="false">21:9</string>
     <string name="ratio_force_sixteen_ten" translatable="false">16:10</string>
+    <string name="ratio_force_thirty_two_nine" translatable="false">32:9</string>
     <string name="ratio_stretch">Stretch to window</string>
 
     <!-- CPU Backend -->
