@@ -266,7 +266,7 @@ Section Uninstall
     ${IfNot} ${Errors}
       ${Do}
         ClearErrors
-        FileRead $0 $1
+        FileReadUTF16LE $0 $1
         ${If} ${Errors}
           ${ExitDo}
         ${EndIf}
