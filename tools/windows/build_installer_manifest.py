@@ -58,8 +58,8 @@ def generate_manifest(source_dir: Path, output_file: Path) -> tuple[int, int]:
     lines.extend(f"D {entry}" for _, entry in dirs)
 
     output_file.parent.mkdir(parents=True, exist_ok=True)
-    # Write CRLF so NSIS FileRead reads clean lines on Windows.
-    output_file.write_bytes(("\r\n".join(lines) + ("\r\n" if lines else "")).encode("utf-8"))
+    # Write UTF-16LE with CRLF so NSIS FileReadUTF16LE handles both ASCII and Unicode filenames.
+    output_file.write_bytes(("\r\n".join(lines) + ("\r\n" if lines else "")).encode("utf-16-le"))
     return len(files), len(dirs)
 
 
