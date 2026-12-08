@@ -68,12 +68,14 @@ class InstallerManifestTests(unittest.TestCase):
             root = Path(tmp) / "bin"
             (root / "platforms").mkdir(parents=True)
             (root / "licenses" / "flyhigh").mkdir(parents=True)
+            (root / "resources").mkdir(parents=True)
             (root / "user" / "config").mkdir(parents=True)
             (root / ".update-backup").mkdir(parents=True)
             (root / "lichii.exe").write_bytes(b"exe")
             (root / "Qt6Core.dll").write_bytes(b"dll")
             (root / "platforms" / "qwindows.dll").write_bytes(b"plat")
             (root / "licenses" / "flyhigh" / "LICENSE").write_text("MIT", encoding="utf-8")
+            (root / "resources" / "caf\u00e9.dat").write_bytes(b"utf8-asset")
             (root / "user" / "config" / "qt-config.ini").write_text("mine", encoding="utf-8")
             (root / ".update-backup" / "old.dll").write_bytes(b"bak")
             (root / "uninst.exe").write_bytes(b"old")
@@ -82,15 +84,26 @@ class InstallerManifestTests(unittest.TestCase):
             out = Path(tmp) / "out" / "install-manifest.txt"
             file_count = manifest_mod.generate_manifest(root, out)
 
-            self.assertEqual(file_count, 4)
+            self.assertEqual(file_count, 5)
             raw = out.read_bytes()
             # Must match UpdateInstaller: narrow UTF-8, LF-separated POSIX relative paths, no prefixes.
             self.assertNotIn(b"\r\n", raw)
             self.assertNotIn(b"\x00", raw)
             self.assertEqual(
                 raw.decode("utf-8"),
-                "Qt6Core.dll\nlicenses/flyhigh/LICENSE\nlichii.exe\nplatforms/qwindows.dll\n",
+                "Qt6Core.dll\nlicenses/flyhigh/LICENSE\nlichii.exe\nplatforms/qwindows.dll\nresources/caf\u00e9.dat\n",
             )
+            # On Windows, verify the exact Win32 MultiByteToWideChar(CP_UTF8) conversion used by NSIS.
+            if sys.platform == "win32":
+                import ctypes
+
+                k32 = ctypes.windll.kernel32
+                cch = k32.MultiByteToWideChar(65001, 0, raw, len(raw), None, 0)
+                self.assertGreater(cch, 0)
+                buf = ctypes.create_unicode_buffer(cch)
+                written = k32.MultiByteToWideChar(65001, 0, raw, len(raw), buf, cch)
+                self.assertEqual(written, cch)
+                self.assertIn("resources/caf\u00e9.dat", buf.value.splitlines())
 
     def test_install_update_uninstall_preserves_user_data(self) -> None:
         """Regression: NSIS install -> in-app update (drops old.dll, adds new subdir) -> uninstall."""
@@ -191,8 +204,9 @@ class InstallerScriptInvariantsTests(unittest.TestCase):
     def test_manifest_driven_uninstall_matches_updater_and_never_rmdirs_instdir(self) -> None:
         self.assertIn("install-manifest.txt", self.nsi)
         self.assertIn("Call un.RemoveManifestFile", self.nsi)
-        self.assertIn("FileRead $0 $1", self.nsi)
-        self.assertNotIn("FileReadUTF16LE", self.nsi)
+        self.assertIn("Call un.ConvertUtf8ManifestToUtf16", self.nsi)
+        self.assertIn("MultiByteToWideChar(i 65001", self.nsi)
+        self.assertIn("FileReadUTF16LE $0 $1", self.nsi)
         # Only updater-owned dot-folders may use RMDir /r; never $INSTDIR or user/.
         rmdir_r_targets = re.findall(r'(?im)^\s*RMDir\s+/r\s+"([^"]+)"', self.nsi)
         self.assertEqual(
