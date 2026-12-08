@@ -32,6 +32,8 @@ class InstallerManifestTests(unittest.TestCase):
             (root / "Qt6Core.dll").write_bytes(b"dll")
             (root / "platforms" / "qwindows.dll").write_bytes(b"plat")
             (root / "licenses" / "flyhigh" / "LICENSE").write_text("MIT", encoding="utf-8")
+            (root / "resources").mkdir(parents=True)
+            (root / "resources" / "café.dat").write_bytes(b"utf16")
             # Existing uninstaller / manifest should not duplicate themselves in manifest.
             (root / "uninst.exe").write_bytes(b"old")
             (root / "install-manifest.txt").write_text("stale", encoding="utf-8")
@@ -39,23 +41,24 @@ class InstallerManifestTests(unittest.TestCase):
             out = Path(tmp) / "out" / "install-manifest.txt"
             file_count, dir_count = manifest_mod.generate_manifest(root, out)
 
-            self.assertEqual(file_count, 4)
-            self.assertEqual(dir_count, 3)
+            self.assertEqual(file_count, 5)
+            self.assertEqual(dir_count, 4)
 
             raw = out.read_bytes()
-            self.assertIn(b"\r\n", raw)
-            lines = raw.decode("utf-8").splitlines()
+            self.assertIn("\r\n".encode("utf-16-le"), raw)
+            lines = raw.decode("utf-16-le").splitlines()
             self.assertEqual(
-                lines[:4],
+                lines[:5],
                 [
                     r"F licenses\flyhigh\LICENSE",
                     r"F lichii.exe",
                     r"F platforms\qwindows.dll",
                     r"F Qt6Core.dll",
+                    r"F resources\café.dat",
                 ],
             )
             # Deepest directory must come before its parent so non-recursive RMDir succeeds.
-            dir_lines = lines[4:]
+            dir_lines = lines[5:]
             self.assertLess(
                 dir_lines.index(r"D licenses\flyhigh"),
                 dir_lines.index(r"D licenses"),
@@ -108,6 +111,7 @@ class InstallerScriptInvariantsTests(unittest.TestCase):
 
     def test_manifest_driven_non_recursive_uninstall(self) -> None:
         self.assertIn("install-manifest.txt", self.nsi)
+        self.assertIn("FileReadUTF16LE", self.nsi)
         self.assertNotRegex(self.nsi, r"(?i)RMDir\s+/r")
 
     def test_balanced_blocks(self) -> None:
