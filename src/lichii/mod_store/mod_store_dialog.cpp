@@ -1405,6 +1405,7 @@ private:
             }
         }
         detail_requests.clear();
+        detail_generations.clear();
         detail_queue.clear();
         next.reset();
         more->hide();
@@ -1497,6 +1498,7 @@ private:
             }
         }
         detail_requests.clear();
+        detail_generations.clear();
         for (auto it = paused.crbegin(); it != paused.crend(); ++it) {
             if (!detail_queue.contains(*it)) {
                 detail_queue.prepend(*it);
@@ -1515,11 +1517,16 @@ private:
                 continue;
             }
             const auto epoch = list_epoch;
-            detail_requests.insert(id, client.GetMod(id, [this, id, epoch](auto response) {
-                if (epoch != list_epoch) {
+            const auto generation = ++detail_serial;
+            detail_generations.insert(id, generation);
+            detail_requests.insert(id, client.GetMod(id, [this, id, epoch, generation](auto response) {
+                // A paused (cancelled) request still calls back later; only the request that
+                // currently owns the entry may update it.
+                if (epoch != list_epoch || detail_generations.value(id) != generation) {
                     return;
                 }
                 detail_requests.remove(id);
+                detail_generations.remove(id);
                 if (const auto* detailed = std::get_if<Mod>(&response)) {
                     if (!detail_cache.contains(id)) {
                         detail_cache.insert(id, *detailed);
@@ -1527,7 +1534,9 @@ private:
                             ApplyCardCompatibility(card, *detailed);
                         }
                     }
-                } else if (auto* card = cards.value(id); card && !detail_cache.contains(id)) {
+                } else if (auto* card = cards.value(id);
+                           card && !detail_cache.contains(id) &&
+                           std::get<Error>(response).code != ErrorCode::Cancelled) {
                     card->SetCompatibility(Compatibility::Unknown,
                                            CompatibilityName(Compatibility::Unknown));
                 }
@@ -2851,6 +2860,8 @@ private:
     QHash<QString, Mod> detail_cache;
     QList<QString> detail_queue;
     QHash<QString, QPointer<Request>> detail_requests;
+    QHash<QString, quint64> detail_generations;
+    quint64 detail_serial{};
     QHash<QString, GameIdentity> identities;
     QList<Offer> offer_list;
     QList<std::pair<QString, QString>> update_queue;
