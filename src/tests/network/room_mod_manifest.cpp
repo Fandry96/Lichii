@@ -46,22 +46,31 @@ TEST_CASE("RoomModManifest sanitizes, deduplicates, truncates, and bounds mod li
         "60fps mod", // case-insensitive duplicate
         "HD\x07\nTextures",
         "   ",
-        std::string(90, 'X'),
+        std::string(63, 'A') + "\xC3\xA9", // 63 ASCII + 2-byte UTF-8 'é' must not split mid-char
         "Alpha Patch",
     };
 
     const auto cleaned = SanitizeModList(raw);
     REQUIRE(cleaned.size() == 4);
     CHECK(cleaned[0] == "60FPS Mod");
-    CHECK(cleaned[1] == "Alpha Patch");
-    CHECK(cleaned[2] == "HDTextures");
-    CHECK(cleaned[3] == std::string(kMaxModNameLength, 'X'));
+    CHECK(cleaned[1] == std::string(63, 'A'));
+    CHECK(cleaned[2] == "Alpha Patch");
+    CHECK(cleaned[3] == "HDTextures");
 
-    std::vector<std::string> too_many;
-    for (std::size_t i = 0; i < kMaxRoomMods + 15; ++i) {
-        too_many.push_back("Mod_" + std::to_string(i));
+    // Deterministic sorting BEFORE capping at kMaxRoomMods regardless of input order.
+    std::vector<std::string> asc;
+    std::vector<std::string> desc;
+    for (std::size_t i = 0; i < kMaxRoomMods + 10; ++i) {
+        const std::string name =
+            (i < 10 ? "Mod_0" : "Mod_") + std::to_string(i);
+        asc.push_back(name);
     }
-    CHECK(SanitizeModList(too_many).size() == kMaxRoomMods);
+    desc.assign(asc.rbegin(), asc.rend());
+    const auto bounded_asc = SanitizeModList(asc);
+    const auto bounded_desc = SanitizeModList(desc);
+    CHECK(bounded_asc.size() == kMaxRoomMods);
+    CHECK(bounded_asc == bounded_desc);
+    CHECK(bounded_asc.front() == "Mod_00");
 }
 
 TEST_CASE("RoomModManifest computes match, missing, and extra compatibility diffs",
@@ -104,13 +113,23 @@ TEST_CASE("RoomModManifest collects active non-disabled game mods from LoadDir",
 
     CreateDummyFile(game_dir / "60FPS" / "exefs" / "1.0.pchtxt");
     CreateDummyFile(game_dir / "HD Pack" / "romfs" / "tex.bin");
+    CreateDummyFile(game_dir / "Lite Pack" / "romfslite" / "lite.bin");
+    CreateDummyFile(game_dir / "Ext Pack" / "romfs_ext" / "ext.bin");
+    CreateDummyFile(game_dir / "cheat_quick.txt");
+    CreateDummyFile(game_dir / "[Host redirect] Nextendo" / "romfs" / "cfg.bin");
     CreateDummyFile(game_dir / "Disabled Mod" / "cheats" / "ABCDEF0123456789.txt");
     // Empty folder with no romfs/exefs/cheats payload should be ignored.
     std::filesystem::create_directories(game_dir / "Empty Folder");
 
     const std::vector<std::string> disabled{"Disabled Mod"};
-    const auto active = CollectActiveGameMods(tmp.path, title_id, disabled);
-    CHECK(active == std::vector<std::string>{"60FPS", "HD Pack"});
+    const auto active_with_redirect = CollectActiveGameMods(tmp.path, title_id, disabled, true);
+    CHECK(active_with_redirect == std::vector<std::string>{"60FPS", "[Host redirect] Nextendo",
+                                                           "cheat_quick.txt", "Ext Pack",
+                                                           "HD Pack", "Lite Pack"});
+
+    const auto active_without_redirect = CollectActiveGameMods(tmp.path, title_id, disabled, false);
+    CHECK(active_without_redirect == std::vector<std::string>{"60FPS", "cheat_quick.txt",
+                                                              "Ext Pack", "HD Pack", "Lite Pack"});
 }
 
 TEST_CASE("RoomModPacket preserves backward compatibility for legacy and modern packets",
