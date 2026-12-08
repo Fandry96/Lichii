@@ -391,11 +391,12 @@ add_executable(tests
     video_core/stale_pages.cpp
     input_common/calibration_configuration_job.cpp
     input_common/udp_release.cpp
+    network/room_mod_manifest.cpp
 )
 
 create_target_directory_groups(tests)
 
-target_link_libraries(tests PRIVATE common core audio_core input_common video_core frontend_common tz ZLIB::ZLIB)
+target_link_libraries(tests PRIVATE common core audio_core input_common network video_core frontend_common tz ZLIB::ZLIB)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
 target_link_libraries(tests PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto)
 

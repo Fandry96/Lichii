@@ -109,6 +109,8 @@ add_library(
     recommended_settings.cpp
     recommended_settings.h
     ring_buffer.h
+    room_mod_manifest.cpp
+    room_mod_manifest.h
     ${CMAKE_CURRENT_BINARY_DIR}/scm_rev.cpp
     scm_rev.h
     scope_exit.h

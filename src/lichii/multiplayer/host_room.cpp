@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <future>
+#include <span>
 #include <QColor>
 #include <QList>
 #include <QLocale>
@@ -12,7 +13,9 @@
 #include <QMetaType>
 #include <QTime>
 #include <QtConcurrentRun>
+#include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/room_mod_manifest.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/internal_network/network_interface.h"
@@ -184,12 +187,22 @@ void HostRoomWindow::Host() {
         if (ui->load_ban_list->isChecked()) {
             ban_list = UISettings::values.multiplayer_ban_list;
         }
+        std::vector<std::string> advertised_mods;
+        if (ui->share_mod_list->isChecked() && game.id != 0) {
+            const auto disabled_it = Settings::values.disabled_addons.find(game.id);
+            const std::span<const std::string> disabled =
+                disabled_it != Settings::values.disabled_addons.end()
+                    ? std::span<const std::string>{disabled_it->second}
+                    : std::span<const std::string>{};
+            advertised_mods = Common::RoomModManifest::CollectActiveGameMods(
+                Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game.id, disabled);
+        }
         if (auto room = Network::GetRoom().lock()) {
             const bool created =
                 room->Create(ui->room_name->text().toStdString(),
                              ui->room_description->toPlainText().toStdString(), "", port, password,
                              ui->max_player->value(), Settings::values.eden_username.GetValue(),
-                             game, CreateVerifyBackend(is_public), ban_list);
+                             game, CreateVerifyBackend(is_public), ban_list, advertised_mods);
             if (!created) {
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);

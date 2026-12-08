@@ -32,12 +32,13 @@ struct Member {
 };
 
 struct RoomInformation {
-    std::string name;          ///< Name of the server
-    std::string description;   ///< Server description
-    u32 member_slots{};        ///< Maximum number of members in this room
-    u16 port{};                ///< The port of this room
-    GameInfo preferred_game;   ///< Game to advertise that you want to play
-    std::string host_username; ///< Forum username of the host
+    std::string name;               ///< Name of the server
+    std::string description;        ///< Server description
+    u32 member_slots{};             ///< Maximum number of members in this room
+    u16 port{};                     ///< The port of this room
+    GameInfo preferred_game;        ///< Game to advertise that you want to play
+    std::string host_username;      ///< Forum username of the host
+    std::vector<std::string> mod_list; ///< Optional bounded list of active host mods
 };
 
 struct Room {
@@ -74,7 +75,8 @@ public:
      */
     virtual void SetRoomInformation(const std::string& name, const std::string& description,
                                     const u16 port, const u32 max_player, const u32 net_version,
-                                    const bool has_password, const GameInfo& preferred_game) = 0;
+                                    const bool has_password, const GameInfo& preferred_game,
+                                    const std::vector<std::string>& mod_list = {}) = 0;
     /**
      * Adds a player information to the data that gets announced
      * @param member The player to add
@@ -120,8 +122,8 @@ public:
     ~NullBackend() = default;
     void SetRoomInformation(const std::string& /*name*/, const std::string& /*description*/,
                             const u16 /*port*/, const u32 /*max_player*/, const u32 /*net_version*/,
-                            const bool /*has_password*/,
-                            const GameInfo& /*preferred_game*/) override {}
+                            const bool /*has_password*/, const GameInfo& /*preferred_game*/,
+                            const std::vector<std::string>& /*mod_list*/ = {}) override {}
     void AddPlayer(const Member& /*member*/) override {}
     WebService::WebResult Update() override {
         return WebService::WebResult{WebService::WebResult::Code::NoWebservice,

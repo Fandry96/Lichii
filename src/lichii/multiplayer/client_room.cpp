@@ -4,14 +4,19 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <future>
+#include <span>
 #include <QColor>
 #include <QImage>
 #include <QList>
 #include <QLocale>
 #include <QMetaType>
+#include <QStringList>
 #include <QTime>
 #include <QtConcurrentRun>
+#include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/room_mod_manifest.h"
+#include "common/settings.h"
 #include "network/announce_multiplayer_session.h"
 #include "ui_client_room.h"
 #include "qt_common/game_list/game_list_p.h"
@@ -113,10 +118,52 @@ void ClientRoomWindow::UpdateView() {
             setWindowTitle(
                 tr("%1 · %2").arg(QString::fromStdString(information.name),
                                   QString::fromStdString(information.preferred_game.name)));
-            SetSubtitle(tr("%1/%2 members · connected")
-                            .arg(memberlist.size())
-                            .arg(information.member_slots));
+            QString subtitle = tr("%1/%2 members · connected")
+                                   .arg(memberlist.size())
+                                   .arg(information.member_slots);
+            QString mod_tooltip;
+            if (!information.mod_list.empty()) {
+                const u64 game_id = information.preferred_game.id;
+                const auto disabled_it = Settings::values.disabled_addons.find(game_id);
+                const std::span<const std::string> disabled =
+                    disabled_it != Settings::values.disabled_addons.end()
+                        ? std::span<const std::string>{disabled_it->second}
+                        : std::span<const std::string>{};
+                const auto local_mods = Common::RoomModManifest::CollectActiveGameMods(
+                    Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game_id, disabled);
+                const auto diff =
+                    Common::RoomModManifest::CompareMods(information.mod_list, local_mods);
+
+                auto join_names = [](const std::vector<std::string>& items) {
+                    QStringList list;
+                    list.reserve(static_cast<qsizetype>(items.size()));
+                    for (const auto& item : items) {
+                        list.append(QString::fromStdString(item));
+                    }
+                    return list.join(QStringLiteral(", "));
+                };
+
+                if (diff.status == Common::RoomModManifest::CompatibilityStatus::Compatible) {
+                    subtitle += tr(" · Mods match (%1)").arg(diff.matched.size());
+                    mod_tooltip = tr("Active room mods: %1").arg(join_names(information.mod_list));
+                } else {
+                    subtitle += tr(" · Mod mismatch (%1 missing, %2 extra)")
+                                    .arg(diff.missing.size())
+                                    .arg(diff.extra.size());
+                    QStringList details;
+                    details << tr("Room mods: %1").arg(join_names(information.mod_list));
+                    if (!diff.missing.empty()) {
+                        details << tr("Missing locally: %1").arg(join_names(diff.missing));
+                    }
+                    if (!diff.extra.empty()) {
+                        details << tr("Extra local mods: %1").arg(join_names(diff.extra));
+                    }
+                    mod_tooltip = details.join(QLatin1Char('\n'));
+                }
+            }
+            SetSubtitle(subtitle);
             ui->description->setText(QString::fromStdString(information.description));
+            ui->description->setToolTip(mod_tooltip);
             return;
         }
     }

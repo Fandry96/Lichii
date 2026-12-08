@@ -4,15 +4,19 @@
 // SPDX-FileCopyrightText: Copyright 2017 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <span>
 #include <QFontDatabase>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPushButton>
+#include <QStringList>
 #include <QStyledItemDelegate>
 #include <QVBoxLayout>
 #include <QList>
 #include <QtConcurrentRun>
+#include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/room_mod_manifest.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/hle/service/acc/profile_manager.h"
@@ -372,9 +376,11 @@ void Lobby::OnRefreshLobby() {
         auto first_item = new LobbyItemGame(
             room.information.preferred_game.id,
             QString::fromStdString(room.information.preferred_game.name), game_icon);
+        auto* name_item =
+            new LobbyItemName(room.has_password, QString::fromStdString(room.information.name));
         auto row = QList<QStandardItem*>({
             first_item,
-            new LobbyItemName(room.has_password, QString::fromStdString(room.information.name)),
+            name_item,
             new LobbyItemMemberList(members, room.information.member_slots),
             new LobbyItemHost(QString::fromStdString(room.information.host_username),
                               QString::fromStdString(room.ip), room.information.port,
@@ -387,6 +393,49 @@ void Lobby::OnRefreshLobby() {
         if (!room.information.description.empty()) {
             first_item->appendRow(
                 new LobbyItemDescription(QString::fromStdString(room.information.description)));
+        }
+        if (!room.information.mod_list.empty()) {
+            const u64 game_id = room.information.preferred_game.id;
+            const auto disabled_it = Settings::values.disabled_addons.find(game_id);
+            const std::span<const std::string> disabled =
+                disabled_it != Settings::values.disabled_addons.end()
+                    ? std::span<const std::string>{disabled_it->second}
+                    : std::span<const std::string>{};
+            const auto local_mods = Common::RoomModManifest::CollectActiveGameMods(
+                Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game_id, disabled);
+            const auto diff =
+                Common::RoomModManifest::CompareMods(room.information.mod_list, local_mods);
+
+            auto join_names = [](const std::vector<std::string>& items) {
+                QStringList list;
+                list.reserve(static_cast<qsizetype>(items.size()));
+                for (const auto& item : items) {
+                    list.append(QString::fromStdString(item));
+                }
+                return list.join(QStringLiteral(", "));
+            };
+
+            const bool compatible =
+                diff.status == Common::RoomModManifest::CompatibilityStatus::Compatible;
+            QString summary;
+            if (compatible) {
+                summary = tr("Mods: Compatible (%1 active)").arg(diff.matched.size());
+            } else {
+                QStringList parts;
+                if (!diff.missing.empty()) {
+                    parts << tr("Missing: %1").arg(join_names(diff.missing));
+                }
+                if (!diff.extra.empty()) {
+                    parts << tr("Extra local: %1").arg(join_names(diff.extra));
+                }
+                summary = tr("Mods differ — %1").arg(parts.join(QStringLiteral(" · ")));
+            }
+            const QString tooltip =
+                tr("Room mods (%1): %2\n%3")
+                    .arg(room.information.mod_list.size())
+                    .arg(join_names(room.information.mod_list), summary);
+            name_item->setToolTip(tooltip);
+            first_item->appendRow(new LobbyItemModCompatibility(summary, compatible, tooltip));
         }
         if (!room.members.empty()) {
             first_item->appendRow(new LobbyItemExpandedMemberList(members));
