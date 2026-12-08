@@ -131,6 +131,113 @@ FunctionEnd
 !insertmacro ENSURE_NOT_RUNNING ""
 !insertmacro ENSURE_NOT_RUNNING "un."
 
+; Convert forward slashes to backslashes, validate a manifest relative path (rejecting
+; absolute paths, drive prefixes, '..' segments, and protected 'user' paths), delete the file,
+; and prune any now-empty parent directories up to $INSTDIR (non-recursively).
+; Expects relative path on the stack.
+Function un.RemoveManifestFile
+  Exch $R0 ; relative path
+  Push $R1 ; index / length
+  Push $R2 ; normalized backslash path
+  Push $R3 ; current char
+  Push $R4 ; path segment / parent dir
+
+  StrCpy $R2 ""
+  StrCpy $R4 ""
+  StrLen $R1 $R0
+  ${If} $R1 == 0
+    Goto cleanup_done
+  ${EndIf}
+
+  ; Normalize '/' -> '\' and validate segments as we walk.
+  Push $R5 ; loop cursor
+  StrCpy $R5 0
+  ${DoWhile} $R5 < $R1
+    StrCpy $R3 $R0 1 $R5
+    ${If} $R3 == "/"
+      StrCpy $R3 "\"
+    ${EndIf}
+    ; Reject drive letters or control characters.
+    ${If} $R3 == ":"
+      Pop $R5
+      Goto cleanup_done
+    ${EndIf}
+    ${If} $R3 == "\"
+      ; Reject leading slash, empty segment, or '..' traversal segment.
+      ${If} $R4 == ""
+      ${OrIf} $R4 == "."
+      ${OrIf} $R4 == ".."
+        Pop $R5
+        Goto cleanup_done
+      ${EndIf}
+      ; Never touch the protected top-level portable user/ folder.
+      ${If} $R2 == ""
+      ${AndIf} $R4 == "user"
+        Pop $R5
+        Goto cleanup_done
+      ${EndIf}
+      ${If} $R2 == ""
+        StrCpy $R2 "$R4"
+      ${Else}
+        StrCpy $R2 "$R2\$R4"
+      ${EndIf}
+      StrCpy $R4 ""
+    ${Else}
+      StrCpy $R4 "$R4$R3"
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+  ${Loop}
+  Pop $R5
+
+  ; Validate the final filename segment.
+  ${If} $R4 == ""
+  ${OrIf} $R4 == "."
+  ${OrIf} $R4 == ".."
+    Goto cleanup_done
+  ${EndIf}
+  ${If} $R2 == ""
+    ${If} $R4 == "user"
+      Goto cleanup_done
+    ${EndIf}
+    StrCpy $R2 "$R4"
+  ${Else}
+    StrCpy $R2 "$R2\$R4"
+  ${EndIf}
+
+  ; Delete the tracked file.
+  Delete "$INSTDIR\$R2"
+
+  ; Non-recursively prune empty parent directories up to $INSTDIR so folders introduced by
+  ; either the installer or subsequent in-app updates are cleaned up without touching user data.
+  StrCpy $R4 $R2
+  ${Do}
+    StrLen $R1 $R4
+    ${If} $R1 == 0
+      ${ExitDo}
+    ${EndIf}
+    IntOp $R1 $R1 - 1
+    ${DoWhile} $R1 >= 0
+      StrCpy $R3 $R4 1 $R1
+      ${If} $R3 == "\"
+        ${ExitDo}
+      ${EndIf}
+      IntOp $R1 $R1 - 1
+    ${Loop}
+    ${If} $R1 <= 0
+      ${ExitDo}
+    ${EndIf}
+    StrCpy $R4 $R4 $R1
+    RMDir "$INSTDIR\$R4"
+  ${Loop}
+
+  cleanup_done:
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
 ; Safely remove a per-user extension registration only when Lichii owns it.
 !macro UNREGISTER_EXTENSION EXT
   DeleteRegValue HKCU "Software\Classes\${EXT}\OpenWithProgids" "${PRODUCT_PROGID}"
@@ -204,7 +311,7 @@ Section "Base"
 
   ; The binplaced build output will be included verbatim.
   File /r "${BINARY_SOURCE_DIR}\*"
-  ; Ship the exact install manifest used by the uninstaller to remove only installed files.
+  ; Ship install-manifest.txt in UpdateInstaller's shared newline-separated relative-path format.
   File "/oname=install-manifest.txt" "${MANIFEST_FILE}"
 
   ; Create Start Menu and optional Desktop shortcuts
@@ -258,15 +365,16 @@ Section Uninstall
   Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
 
-  ; Remove only files and empty directories recorded in install-manifest.txt so user-created
-  ; data (e.g. portable user/ saves or custom configs) is never deleted.
+  ; Read the shared install-manifest.txt (written by the NSIS installer and kept up to date by
+  ; UpdateInstaller::Install on in-app updates). Only files listed in the manifest are deleted,
+  ; and parent directories are pruned non-recursively so portable user/ data is never touched.
   ${If} ${FileExists} "$INSTDIR\install-manifest.txt"
     ClearErrors
     FileOpen $0 "$INSTDIR\install-manifest.txt" r
     ${IfNot} ${Errors}
       ${Do}
         ClearErrors
-        FileReadUTF16LE $0 $1
+        FileRead $0 $1
         ${If} ${Errors}
           ${ExitDo}
         ${EndIf}
@@ -282,28 +390,9 @@ Section Uninstall
           ${EndIf}
         ${Loop}
 
-        StrLen $3 $1
-        ${If} $3 < 3
-          ${Continue}
-        ${EndIf}
-
-        StrCpy $2 $1 2
-        StrCpy $4 $1 "" 2
-
-        ; Skip empty or unsafe entries
-        ${If} $4 == ""
-          ${Continue}
-        ${EndIf}
-        StrCpy $5 $4 1
-        ${If} $5 == "\"
-        ${OrIf} $5 == "/"
-          ${Continue}
-        ${EndIf}
-
-        ${If} $2 == "F "
-          Delete "$INSTDIR\$4"
-        ${ElseIf} $2 == "D "
-          RMDir "$INSTDIR\$4"
+        ${If} $1 != ""
+          Push $1
+          Call un.RemoveManifestFile
         ${EndIf}
       ${Loop}
       FileClose $0
@@ -317,6 +406,11 @@ Section Uninstall
     Delete "$INSTDIR\LICENSE.txt"
     Delete "$INSTDIR\README.md"
   ${EndIf}
+
+  ; Clean up updater-owned rollback backup and lock files (UpdateInstaller never stores user/ here).
+  Delete "$INSTDIR\lichii.exe.lock"
+  RMDir /r "$INSTDIR\.update-backup"
+  RMDir /r "$INSTDIR\.update-staging"
 
   Delete "$INSTDIR\uninst.exe"
   ; Non-recursive RMDir removes $INSTDIR only if empty, preserving user data.
