@@ -129,11 +129,24 @@ inline bool DeleteModSet(std::vector<ModSet>& sets, std::string_view name) {
 
 [[nodiscard]] inline std::string EncodeModSetConfigName(std::string_view name) {
     static constexpr char Hex[] = "0123456789ABCDEF";
+    // INI parsers trim unquoted values, so edge whitespace is escaped to survive a reload.
+    const auto is_edge_space = [](char ch) { return ch == ' ' || ch == '\t'; };
+    std::size_t first = 0;
+    while (first < name.size() && is_edge_space(name[first])) {
+        ++first;
+    }
+    std::size_t last = name.size();
+    while (last > first && is_edge_space(name[last - 1])) {
+        --last;
+    }
     std::string out;
     out.reserve(name.size());
-    for (const char ch : name) {
+    for (std::size_t i = 0; i < name.size(); ++i) {
+        const char ch = name[i];
         const auto byte = static_cast<unsigned char>(ch);
-        if (ch == '%' || ch == '\\' || ch == '/' || ch == '"' || ch == '\r' || ch == '\n') {
+        const bool edge_space = (i < first || i >= last) && is_edge_space(ch);
+        if (edge_space || ch == '%' || ch == '\\' || ch == '/' || ch == '"' || ch == '\r' ||
+            ch == '\n') {
             out.push_back('%');
             out.push_back(Hex[(byte >> 4) & 0xFU]);
             out.push_back(Hex[byte & 0xFU]);
