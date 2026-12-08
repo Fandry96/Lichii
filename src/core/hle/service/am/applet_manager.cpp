@@ -349,8 +349,7 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
         lp.magic = LaunchParameterAccountPreselectedUserMagic;
         lp.is_account_selected = 1;
 
-        Account::ProfileManager profile_manager{};
-        const auto uuid = profile_manager.GetUser(static_cast<s32>(Settings::values.current_user));
+        const auto uuid = m_system.GetProfileManager().GetCurrentUser();
         ASSERT(uuid.has_value() && uuid->IsValid());
         lp.current_user = *uuid;
 
