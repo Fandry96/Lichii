@@ -438,6 +438,10 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$NUMBER_OF_PROCESSORS"
 
+      - name: Verify Windows NSIS installer script
+        shell: pwsh
+        run: python tools/windows/verify_installer_nsi.py -v
+
       - name: Save dependencies and compiler objects
         if: github.ref == 'refs/heads/nx2' && !cancelled()
         uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25
