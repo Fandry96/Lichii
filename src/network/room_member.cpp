@@ -16,6 +16,7 @@
 #include "network/room.h"
 #include "network/room_enet.h"
 #include "network/room_member.h"
+#include "network/room_mod_packet.h"
 
 namespace Network {
 
@@ -372,6 +373,7 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
         }
     }
     members_lock.unlock();
+    ReadRoomModManifestTail(packet, room_information.preferred_game.id, room_information.mod_list);
     Invoke(room_information);
 }
 

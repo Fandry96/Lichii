@@ -1,0 +1,175 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "common/room_mod_manifest.h"
+#include "network/packet.h"
+#include "network/room_mod_packet.h"
+
+namespace {
+
+using namespace Common::RoomModManifest;
+
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               ("lichii_room_mod_test_" + std::to_string(stamp));
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+void CreateDummyFile(const std::filesystem::path& file) {
+    std::filesystem::create_directories(file.parent_path());
+    std::ofstream out(file, std::ios::binary);
+    out << "payload";
+}
+
+} // namespace
+
+TEST_CASE("RoomModManifest sanitizes, deduplicates, truncates, and bounds mod lists",
+          "[network][room_mod_manifest]") {
+    std::vector<std::string> raw = {
+        "  60FPS Mod  ",
+        "60fps mod", // case-insensitive duplicate
+        "HD\x07\nTextures",
+        "   ",
+        std::string(90, 'X'),
+        "Alpha Patch",
+    };
+
+    const auto cleaned = SanitizeModList(raw);
+    REQUIRE(cleaned.size() == 4);
+    CHECK(cleaned[0] == "60FPS Mod");
+    CHECK(cleaned[1] == "Alpha Patch");
+    CHECK(cleaned[2] == "HDTextures");
+    CHECK(cleaned[3] == std::string(kMaxModNameLength, 'X'));
+
+    std::vector<std::string> too_many;
+    for (std::size_t i = 0; i < kMaxRoomMods + 15; ++i) {
+        too_many.push_back("Mod_" + std::to_string(i));
+    }
+    CHECK(SanitizeModList(too_many).size() == kMaxRoomMods);
+}
+
+TEST_CASE("RoomModManifest computes match, missing, and extra compatibility diffs",
+          "[network][room_mod_manifest]") {
+    SECTION("Empty room mod list reports NoModsAdvertised") {
+        const std::vector<std::string> room_mods{};
+        const std::vector<std::string> local_mods{"60FPS"};
+        const auto diff = CompareMods(room_mods, local_mods);
+        CHECK(diff.status == CompatibilityStatus::NoModsAdvertised);
+        CHECK(diff.missing.empty());
+        CHECK(diff.extra.empty());
+    }
+
+    SECTION("Identical sets (ignoring case and order) report Compatible") {
+        const std::vector<std::string> room_mods{"HD Textures", "60FPS"};
+        const std::vector<std::string> local_mods{"60fps", "hd textures"};
+        const auto diff = CompareMods(room_mods, local_mods);
+        CHECK(diff.status == CompatibilityStatus::Compatible);
+        CHECK(diff.matched.size() == 2);
+        CHECK(diff.missing.empty());
+        CHECK(diff.extra.empty());
+    }
+
+    SECTION("Missing and extra local mods are reported accurately") {
+        const std::vector<std::string> room_mods{"60FPS", "Netplay Fix", "HD Pack"};
+        const std::vector<std::string> local_mods{"60FPS", "Custom Music"};
+        const auto diff = CompareMods(room_mods, local_mods);
+        CHECK(diff.status == CompatibilityStatus::Mismatch);
+        CHECK(diff.matched == std::vector<std::string>{"60FPS"});
+        CHECK(diff.missing == std::vector<std::string>{"HD Pack", "Netplay Fix"});
+        CHECK(diff.extra == std::vector<std::string>{"Custom Music"});
+    }
+}
+
+TEST_CASE("RoomModManifest collects active non-disabled game mods from LoadDir",
+          "[network][room_mod_manifest]") {
+    TempDir tmp;
+    constexpr u64 title_id = 0x01007EF00011E000ULL;
+    const auto game_dir = tmp.path / "01007EF00011E000";
+
+    CreateDummyFile(game_dir / "60FPS" / "exefs" / "1.0.pchtxt");
+    CreateDummyFile(game_dir / "HD Pack" / "romfs" / "tex.bin");
+    CreateDummyFile(game_dir / "Disabled Mod" / "cheats" / "ABCDEF0123456789.txt");
+    // Empty folder with no romfs/exefs/cheats payload should be ignored.
+    std::filesystem::create_directories(game_dir / "Empty Folder");
+
+    const std::vector<std::string> disabled{"Disabled Mod"};
+    const auto active = CollectActiveGameMods(tmp.path, title_id, disabled);
+    CHECK(active == std::vector<std::string>{"60FPS", "HD Pack"});
+}
+
+TEST_CASE("RoomModPacket preserves backward compatibility for legacy and modern packets",
+          "[network][room_mod_manifest]") {
+    SECTION("Legacy packet with no trailing bytes yields empty mod list") {
+        Network::Packet packet;
+        packet.Write(std::string{"Legacy Room"});
+        packet.Write(static_cast<u32>(0));
+
+        std::string room_name;
+        u32 members = 1;
+        packet.Read(room_name);
+        packet.Read(members);
+        CHECK(room_name == "Legacy Room");
+        CHECK(members == 0);
+
+        u64 game_id = 0x1234ULL;
+        std::vector<std::string> mods{"stale"};
+        Network::ReadRoomModManifestTail(packet, game_id, mods);
+        CHECK(game_id == 0x1234ULL);
+        CHECK(mods.empty());
+    }
+
+    SECTION("Empty mod list writes zero trailing bytes") {
+        Network::Packet packet;
+        packet.Write(static_cast<u32>(42));
+        const std::size_t before = packet.GetDataSize();
+        const std::vector<std::string> empty{};
+        Network::WriteRoomModManifestTail(packet, 0x01007EF00011E000ULL, empty);
+        CHECK(packet.GetDataSize() == before);
+    }
+
+    SECTION("Modern packet round-trips preferred game ID and sanitized mod list") {
+        Network::Packet packet;
+        packet.Write(std::string{"Modded Room"});
+        const std::vector<std::string> input{"Netplay Fix", "60FPS", "60fps"};
+        Network::WriteRoomModManifestTail(packet, 0x01007EF00011E000ULL, input);
+
+        std::string room_name;
+        packet.Read(room_name);
+        CHECK(room_name == "Modded Room");
+
+        u64 game_id = 0;
+        std::vector<std::string> decoded;
+        Network::ReadRoomModManifestTail(packet, game_id, decoded);
+        CHECK(game_id == 0x01007EF00011E000ULL);
+        CHECK(decoded == std::vector<std::string>{"60FPS", "Netplay Fix"});
+    }
+
+    SECTION("Oversized mod count in malformed packet is rejected safely") {
+        Network::Packet packet;
+        packet.Write(kPacketMagic);
+        packet.Write(static_cast<u64>(0x01007EF00011E000ULL));
+        packet.Write(static_cast<u32>(kMaxRoomMods + 100));
+
+        u64 game_id = 99;
+        std::vector<std::string> decoded;
+        Network::ReadRoomModManifestTail(packet, game_id, decoded);
+        CHECK(game_id == 99);
+        CHECK(decoded.empty());
+    }
+}

@@ -15,6 +15,8 @@ add_library(network STATIC
     room_enet.h
     room_member.cpp
     room_member.h
+    room_mod_packet.cpp
+    room_mod_packet.h
     verify_user.cpp
     verify_user.h
 )

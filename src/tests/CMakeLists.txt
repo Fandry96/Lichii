@@ -582,6 +582,7 @@ add_executable(tests
     input_common/udp_release.cpp
     input_common/udp_rumble.cpp
     input_common/joycon2link_direct_senders.cpp
+    network/room_mod_manifest.cpp
 )
 
 if (LICHII_ENABLE_VTX_HLE)
@@ -590,7 +591,7 @@ endif()
 
 create_target_directory_groups(tests)
 
-target_link_libraries(tests PRIVATE common core audio_core input_common video_core frontend_common tz ZLIB::ZLIB)
+target_link_libraries(tests PRIVATE common core audio_core input_common network video_core frontend_common tz ZLIB::ZLIB)
 target_link_libraries(tests PRIVATE ${PLATFORM_LIBRARIES} Catch2::Catch2WithMain Threads::Threads)
 target_link_libraries(tests PRIVATE nlohmann_json::nlohmann_json OpenSSL::Crypto)
 
