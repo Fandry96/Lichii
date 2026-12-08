@@ -847,6 +847,10 @@ jobs:
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$(( NUMBER_OF_PROCESSORS * 2 ))"
 
+      - name: Verify Windows NSIS installer script
+        shell: pwsh
+        run: python tools/windows/verify_installer_nsi.py -v
+
       - name: Delete superseded caches
         if: github.ref == 'refs/heads/nx2' && !cancelled()
         continue-on-error: true
