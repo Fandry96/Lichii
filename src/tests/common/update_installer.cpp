@@ -322,3 +322,39 @@ TEST_CASE("Path list entries inside a folder are removed", "[updater]") {
     CHECK(StripPathListEntries("/a::/b", "/tmp/.mount_x") == "/a:/b");
     CHECK(StripPathListEntries("/a:/b", "") == "/a:/b");
 }
+
+TEST_CASE("NSIS install manifest interoperates with in-app update and preserves user data",
+          "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    const auto staging = install / ".update-staging";
+
+    // Simulate a fresh NSIS install with the shared newline-separated install-manifest.txt.
+    Put(install, "lichii.exe", "v1");
+    Put(install, "old.dll", "v1-only");
+    Put(install, "platforms/qwindows.dll", "plat-v1");
+    Put(install, "uninst.exe", "nsis-uninstaller");
+    Put(install, "install-manifest.txt", "lichii.exe\nold.dll\nplatforms/qwindows.dll\n");
+    Put(install, "user/config/qt-config.ini", "keep-my-settings");
+
+    // In-app update drops old.dll, updates lichii.exe, and adds styles/qmodern.dll.
+    Put(staging, "lichii.exe", "v2");
+    Put(staging, "platforms/qwindows.dll", "plat-v2");
+    Put(staging, "styles/qmodern.dll", "style-v2");
+
+    std::error_code ec;
+    REQUIRE(UpdateInstaller::Install(staging, install, ec));
+    CHECK_FALSE(ec);
+
+    // Obsolete DLL from the NSIS install was recognized via install-manifest.txt and moved to backup.
+    CHECK_FALSE(fs::exists(install / "old.dll"));
+    CHECK(Read(install / ".update-backup/old.dll") == "v1-only");
+    CHECK(Read(install / "lichii.exe") == "v2");
+    CHECK(Read(install / "styles/qmodern.dll") == "style-v2");
+    CHECK(Read(install / "uninst.exe") == "nsis-uninstaller");
+    CHECK(Read(install / "user/config/qt-config.ini") == "keep-my-settings");
+
+    // Rewritten manifest stays in the exact plain-text contract NSIS uninstaller reads.
+    CHECK(Read(install / "install-manifest.txt") ==
+          "lichii.exe\nplatforms/qwindows.dll\nstyles/qmodern.dll\n");
+}
