@@ -149,6 +149,8 @@ add_executable(lichii
     mod_store/mod_store_dialog.h
     mod_store/mod_store_install.cpp
     mod_store/mod_store_install.h
+    cheats/cheat_browser_dialog.cpp
+    cheats/cheat_browser_dialog.h
     configuration/configure_profile_manager.cpp
     configuration/configure_profile_manager.h
     configuration/configure_profile_manager.ui

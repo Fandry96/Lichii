@@ -38,7 +38,14 @@
      </property>
     </widget>
    </item>
-   <item row="0" column="0" colspan="3">
+   <item row="1" column="3">
+    <widget class="QPushButton" name="browse_cheats">
+     <property name="text">
+      <string>Browse Cheats</string>
+     </property>
+    </widget>
+   </item>
+   <item row="0" column="0" colspan="4">
     <widget class="QScrollArea" name="scrollArea">
      <property name="widgetResizable">
       <bool>true</bool>

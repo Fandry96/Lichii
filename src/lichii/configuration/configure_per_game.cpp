@@ -763,6 +763,13 @@ void ConfigurePerGame::BuildSettings() {
                                   Color::Control(), Color::Text(), Color::Stroke());
     connect(browse, &QAbstractButton::clicked, this, &ConfigurePerGame::BrowseModsRequested);
     mod_actions_layout->addWidget(browse);
+    auto* browse_cheats =
+        new ActionPill(tr("Browse Cheats"), QStringLiteral("magnifying-glass"), Color::Control(),
+                       Color::Text(), Color::Stroke());
+    browse_cheats->setEnabled(title_id != 0 && !system.IsPoweredOn());
+    connect(browse_cheats, &QAbstractButton::clicked, addons_tab.get(),
+            &ConfigurePerGameAddons::OpenCheatBrowser);
+    mod_actions_layout->addWidget(browse_cheats);
     const QString mods_chip = tr("Mods and cheats");
     const QString content_chip = tr("Updates and DLC");
     settings_page->SetAdvancedSections(
