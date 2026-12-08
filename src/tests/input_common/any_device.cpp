@@ -729,6 +729,64 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
                                          .type = Common::Input::InputType::Motion,
                                      });
         CHECK(physical_motion_count == 1);
+
+        // 6. Disconnecting the last active physical gyro emits a neutral motion sample
+        Common::Input::CallbackStatus last_motion{};
+        mot->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) {
+                if (status.type == Common::Input::InputType::Motion) {
+                    ++physical_motion_count;
+                    last_motion = status;
+                }
+            },
+        });
+        Common::Input::CallbackStatus moving_gyro{.type = Common::Input::InputType::Motion};
+        moving_gyro.motion_status.gyro.x.raw_value = 0.75f;
+        mock_in->Emit("pad2_motion", moving_gyro);
+        CHECK(last_motion.motion_status.gyro.x.raw_value == 0.75f);
+
+        active_controllers.clear();
+        provider->NotifyRefresh(true);
+        CHECK(physical_motion_count == 3);
+        CHECK(last_motion.motion_status.gyro.x.raw_value == 0.0f);
+
+        // 7. Inverted digital fallback preserves analog inversion when GameCube trigger is idle
+        zl.reset();
+        active_controllers = {
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad1"}, {"vib", "0"}},
+        };
+        provider->NotifyRefresh(true);
+        auto inv_zl = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::ZL)},
+            {"fallback", kb_zl},
+            {"inverted", "1"},
+        });
+        Common::Input::CallbackStatus inv_latest{};
+        inv_zl->SetCallback({.on_change = [&](const Common::Input::CallbackStatus& s) {
+            inv_latest = s;
+        }});
+        Common::Input::CallbackStatus idle_gc{.type = Common::Input::InputType::Trigger};
+        idle_gc.trigger_status.analog.raw_value = 0.0f;
+        idle_gc.trigger_status.analog.value = 0.0f;
+        mock_in->Emit("pad1_zl", idle_gc);
+        mock_in->Emit("kb_zl", Common::Input::CallbackStatus{
+                                   .type = Common::Input::InputType::Button,
+                                   .button_status = {.value = true},
+                               });
+        CHECK(inv_latest.type == Common::Input::InputType::Trigger);
+        CHECK(inv_latest.trigger_status.pressed.inverted == true);
+        CHECK(inv_latest.trigger_status.analog.properties.inverted == true);
+        CHECK(inv_latest.trigger_status.analog.raw_value == 1.0f);
+
+        // 8. RefreshSubscription Cancel blocks further deliveries safely
+        int calls = 0;
+        auto sub = provider->RegisterRefreshHook([&] { ++calls; });
+        sub->Invoke();
+        CHECK(calls == 1);
+        sub->Cancel();
+        sub->Invoke();
+        CHECK(calls == 1);
     }
 }
 

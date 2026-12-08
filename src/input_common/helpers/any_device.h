@@ -30,6 +30,31 @@ struct AnyDeviceProvider {
     using RefreshCallback = std::function<void()>;
     using Snapshot = std::vector<CachedAnyController>;
 
+    struct RefreshSubscription {
+        explicit RefreshSubscription(RefreshCallback callback_)
+            : callback{std::move(callback_)} {}
+
+        /// Cancels future deliveries and waits for any in-flight invocation to complete
+        /// before the subscriber's state is destroyed.
+        void Cancel() {
+            std::scoped_lock lock{call_mutex};
+            active = false;
+            callback = {};
+        }
+
+        void Invoke() {
+            std::scoped_lock lock{call_mutex};
+            if (active && callback) {
+                callback();
+            }
+        }
+
+    private:
+        std::mutex call_mutex;
+        bool active{true};
+        RefreshCallback callback;
+    };
+
     mutable std::shared_mutex mutex;
     bool alive{true};
 
@@ -64,8 +89,8 @@ struct AnyDeviceProvider {
         return snapshot;
     }
 
-    std::shared_ptr<RefreshCallback> RegisterRefreshHook(RefreshCallback callback) {
-        auto handle = std::make_shared<RefreshCallback>(std::move(callback));
+    std::shared_ptr<RefreshSubscription> RegisterRefreshHook(RefreshCallback callback) {
+        auto handle = std::make_shared<RefreshSubscription>(std::move(callback));
         std::scoped_lock lock{hooks_mutex};
         refresh_hooks.emplace_back(handle);
         return handle;
@@ -165,10 +190,10 @@ struct AnyDeviceProvider {
             return;
         }
 
-        std::vector<std::shared_ptr<RefreshCallback>> live_hooks;
+        std::vector<std::shared_ptr<RefreshSubscription>> live_hooks;
         {
             std::scoped_lock lock{hooks_mutex};
-            std::erase_if(refresh_hooks, [](const std::weak_ptr<RefreshCallback>& weak) {
+            std::erase_if(refresh_hooks, [](const std::weak_ptr<RefreshSubscription>& weak) {
                 return weak.expired();
             });
             live_hooks.reserve(refresh_hooks.size());
@@ -179,9 +204,7 @@ struct AnyDeviceProvider {
             }
         }
         for (const auto& hook : live_hooks) {
-            if (*hook) {
-                (*hook)();
-            }
+            hook->Invoke();
         }
     }
 
@@ -200,7 +223,7 @@ private:
 
     std::mutex hooks_mutex;
     std::chrono::steady_clock::time_point last_notify{};
-    std::vector<std::weak_ptr<RefreshCallback>> refresh_hooks;
+    std::vector<std::weak_ptr<RefreshSubscription>> refresh_hooks;
 };
 
 /**

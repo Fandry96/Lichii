@@ -1572,6 +1572,11 @@ bool SDLDriver::IsButtonOnLeftSide(Settings::NativeButton::Values button) const 
 }
 
 AnalogMapping SDLDriver::GetAnalogMappingForDevice(const Common::ParamPackage& params) {
+    return GetAnalogMappingForDevice(params, true);
+}
+
+AnalogMapping SDLDriver::GetAnalogMappingForDevice(const Common::ParamPackage& params,
+                                                   bool sample_live_offset) {
     if (!params.Has("guid") || !params.Has("port")) {
         return {};
     }
@@ -1591,8 +1596,10 @@ AnalogMapping SDLDriver::GetAnalogMappingForDevice(const Common::ParamPackage& p
         PreSetController(identifier);
         PreSetAxis(identifier, binding_left_x.input.axis.axis);
         PreSetAxis(identifier, binding_left_y.input.axis.axis);
-        const auto left_offset_x = -GetAxis(identifier, binding_left_x.input.axis.axis);
-        const auto left_offset_y = GetAxis(identifier, binding_left_y.input.axis.axis);
+        const auto left_offset_x =
+            sample_live_offset ? -GetAxis(identifier, binding_left_x.input.axis.axis) : 0.0f;
+        const auto left_offset_y =
+            sample_live_offset ? GetAxis(identifier, binding_left_y.input.axis.axis) : 0.0f;
         mapping.insert_or_assign(Settings::NativeAnalog::LStick,
                      BuildParamPackageForAnalog(identifier, binding_left_x.input.axis.axis,
                                     binding_left_y.input.axis.axis,
@@ -1602,8 +1609,10 @@ AnalogMapping SDLDriver::GetAnalogMappingForDevice(const Common::ParamPackage& p
         PreSetController(identifier);
         PreSetAxis(identifier, binding_left_x.input.axis.axis);
         PreSetAxis(identifier, binding_left_y.input.axis.axis);
-        const auto left_offset_x = -GetAxis(identifier, binding_left_x.input.axis.axis);
-        const auto left_offset_y = GetAxis(identifier, binding_left_y.input.axis.axis);
+        const auto left_offset_x =
+            sample_live_offset ? -GetAxis(identifier, binding_left_x.input.axis.axis) : 0.0f;
+        const auto left_offset_y =
+            sample_live_offset ? GetAxis(identifier, binding_left_y.input.axis.axis) : 0.0f;
         mapping.insert_or_assign(Settings::NativeAnalog::LStick,
                      BuildParamPackageForAnalog(identifier, binding_left_x.input.axis.axis,
                                     binding_left_y.input.axis.axis,
@@ -1615,8 +1624,10 @@ AnalogMapping SDLDriver::GetAnalogMappingForDevice(const Common::ParamPackage& p
     PreSetController(identifier);
     PreSetAxis(identifier, binding_right_x.input.axis.axis);
     PreSetAxis(identifier, binding_right_y.input.axis.axis);
-    const auto right_offset_x = -GetAxis(identifier, binding_right_x.input.axis.axis);
-    const auto right_offset_y = GetAxis(identifier, binding_right_y.input.axis.axis);
+    const auto right_offset_x =
+        sample_live_offset ? -GetAxis(identifier, binding_right_x.input.axis.axis) : 0.0f;
+    const auto right_offset_y =
+        sample_live_offset ? GetAxis(identifier, binding_right_y.input.axis.axis) : 0.0f;
     mapping.insert_or_assign(Settings::NativeAnalog::RStick,
                              BuildParamPackageForAnalog(identifier, binding_right_x.input.axis.axis,
                                                         binding_right_y.input.axis.axis, right_offset_x,

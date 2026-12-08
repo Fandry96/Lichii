@@ -193,15 +193,20 @@ public:
         : provider{std::move(provider_)}, kind{kind_}, index{index_},
           fallback_param{std::move(fallback_param_)}, button_options{button_options_},
           stick_overrides{stick_overrides_} {
-        RebuildFromSnapshot();
-
+        // Subscribe before reading the initial snapshot so no refresh between snapshot read
+        // and hook registration can be missed; rebuild_mutex serializes any concurrent delivery.
         if (provider) {
             refresh_hook = provider->RegisterRefreshHook([this] { RebuildFromSnapshot(); });
         }
+
+        RebuildFromSnapshot();
     }
 
     ~AnyInputDevice() override {
-        refresh_hook.reset();
+        if (refresh_hook) {
+            refresh_hook->Cancel();
+            refresh_hook.reset();
+        }
 
         std::vector<SourceEntry> old_sources;
         {
@@ -325,6 +330,7 @@ private:
         std::shared_ptr<Common::Input::InputDevice> device;
         bool pressed{};
         bool has_trigger{};
+        bool has_motion{};
         Common::Input::TriggerStatus trigger{};
         Common::Input::StickStatus stick{};
         u64 update_seq{};
@@ -396,7 +402,9 @@ private:
                 combined.analog = Common::Input::AnalogStatus{
                     .value = 1.0f,
                     .raw_value = 1.0f,
-                    .properties = {.deadzone = 0.0f, .range = 1.0f},
+                    .properties = {.deadzone = 0.0f,
+                                   .range = 1.0f,
+                                   .inverted = button_options.inverted},
                 };
             }
             combined.pressed = MakeButtonStatus(combined_pressed);
@@ -584,6 +592,20 @@ private:
                 keyboard_motion_active = std::any_of(
                     sources.begin(), sources.end(),
                     [](const SourceEntry& entry) { return entry.pressed; });
+                const bool removed_physical_motion = std::any_of(
+                    removed_sources.begin(), removed_sources.end(),
+                    [](const SourceEntry& entry) { return entry.has_motion; });
+                const bool surviving_physical_motion = std::any_of(
+                    sources.begin(), sources.end(),
+                    [](const SourceEntry& entry) { return entry.has_motion; });
+                if (removed_physical_motion && !surviving_physical_motion &&
+                    !keyboard_motion_active) {
+                    status_to_emit = Common::Input::CallbackStatus{
+                        .type = Common::Input::InputType::Motion,
+                        .motion_status = {},
+                    };
+                    seq = ++emit_sequence;
+                }
             }
         }
 
@@ -670,6 +692,7 @@ private:
                     to_emit = status;
                     seq = ++emit_sequence;
                 } else if (status.type == Common::Input::InputType::Motion) {
+                    entry.has_motion = true;
                     if (keyboard_motion_active) {
                         return;
                     }
@@ -711,7 +734,7 @@ private:
     std::mutex emit_mutex;
     u64 emitted_sequence{0};
 
-    std::shared_ptr<AnyDeviceProvider::RefreshCallback> refresh_hook;
+    std::shared_ptr<AnyDeviceProvider::RefreshSubscription> refresh_hook;
 };
 
 class AnyOutputDevice final : public Common::Input::OutputDevice {

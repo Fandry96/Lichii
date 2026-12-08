@@ -4,6 +4,7 @@
 #pragma once
 
 #include <array>
+#include <atomic>
 #include <memory>
 #include <string>
 #include <thread>
@@ -72,7 +73,7 @@ private:
     };
 
     struct GCController {
-        ControllerTypes type = ControllerTypes::None;
+        std::atomic<ControllerTypes> type{ControllerTypes::None};
         PadIdentifier identifier{};
         bool enable_vibration = false;
         bool rumble_on = false;

@@ -984,6 +984,7 @@ extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
         std::fputs("Stopping emulation: GPU sync request failed; see the Lichii log\n", stderr);
         return SDL_APP_FAILURE;
     }
+    state->input_subsystem.RefreshAnyDevices();
     RunKeyScript(state->input_subsystem);
     if (state->emu_window) {
         state->emu_window->ApplyPendingTitle();

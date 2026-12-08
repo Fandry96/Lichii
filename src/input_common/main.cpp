@@ -111,6 +111,12 @@ struct InputSubsystem::Impl {
             return GetButtonMappingForDevice(params);
         };
         any_provider->get_analog_mapping = [this](const Common::ParamPackage& params) {
+#ifdef HAVE_SDL3
+            // Avoid baking a held stick position as the neutral offset during automatic discovery.
+            if (params.Get("engine", "") == "sdl" && sdl) {
+                return sdl->GetAnalogMappingForDevice(params, false);
+            }
+#endif
             return GetAnalogMappingForDevice(params);
         };
         any_provider->get_motion_mapping = [this](const Common::ParamPackage& params) {
@@ -395,12 +401,16 @@ struct InputSubsystem::Impl {
 
     void PumpEvents() const {
         update_engine->PumpEvents();
-        if (any_provider) {
-            any_provider->NotifyRefresh();
-        }
 #ifdef HAVE_SDL3
         sdl->PumpEvents();
 #endif
+        RefreshAnyDevices();
+    }
+
+    void RefreshAnyDevices() const {
+        if (any_provider) {
+            any_provider->NotifyRefresh();
+        }
     }
 
     void RegisterInput(const MappingData& data) {
@@ -567,6 +577,10 @@ void InputSubsystem::StopMapping() const {
 
 void InputSubsystem::PumpEvents() const {
     impl->PumpEvents();
+}
+
+void InputSubsystem::RefreshAnyDevices() const {
+    impl->RefreshAnyDevices();
 }
 
 std::string GenerateKeyboardParam(int key_code) {

@@ -170,6 +170,9 @@ public:
     /// Signals SDL driver for new input events
     void PumpEvents() const;
 
+    /// Refreshes the cached controller snapshot for "Any" bindings from the UI/main thread
+    void RefreshAnyDevices() const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;

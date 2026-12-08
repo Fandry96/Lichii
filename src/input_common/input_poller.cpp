@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <mutex>
+
 #include "common/common_types.h"
 #include "common/input.h"
 
@@ -205,8 +207,11 @@ public:
             .stick_status = GetStatus(),
         };
 
-        last_axis_x_value = status.stick_status.x.raw_value;
-        last_axis_y_value = status.stick_status.y.raw_value;
+        {
+            std::scoped_lock lock{axis_mutex};
+            last_axis_x_value = status.stick_status.x.raw_value;
+            last_axis_y_value = status.stick_status.y.raw_value;
+        }
         TriggerOnChange(status);
     }
 
@@ -216,10 +221,17 @@ public:
             .stick_status = GetStatus(),
         };
 
-        if (status.stick_status.x.raw_value != last_axis_x_value ||
-            status.stick_status.y.raw_value != last_axis_y_value) {
-            last_axis_x_value = status.stick_status.x.raw_value;
-            last_axis_y_value = status.stick_status.y.raw_value;
+        bool changed = false;
+        {
+            std::scoped_lock lock{axis_mutex};
+            if (status.stick_status.x.raw_value != last_axis_x_value ||
+                status.stick_status.y.raw_value != last_axis_y_value) {
+                last_axis_x_value = status.stick_status.x.raw_value;
+                last_axis_y_value = status.stick_status.y.raw_value;
+                changed = true;
+            }
+        }
+        if (changed) {
             TriggerOnChange(status);
         }
     }
@@ -232,6 +244,7 @@ private:
     const Common::Input::AnalogProperties properties_y;
     int callback_key_x;
     int callback_key_y;
+    std::mutex axis_mutex;
     float last_axis_x_value;
     float last_axis_y_value;
     InputEngine* input_engine;
