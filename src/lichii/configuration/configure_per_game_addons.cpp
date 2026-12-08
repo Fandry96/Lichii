@@ -275,7 +275,16 @@ void ConfigurePerGameAddons::OpenCheatBrowser() {
         }
     }
 
-    CheatBrowserDialog dialog(title_id, build_id, this);
+    // Snapshot pending unchecked add-ons so the VM opcode budget reflects unsaved UI edits
+    // without mutating Settings::values.disabled_addons.
+    std::vector<std::string> pending_disabled;
+    for (const auto& row : list_items) {
+        if (!row.empty() && row.front()->checkState() == Qt::Unchecked) {
+            pending_disabled.push_back(AddonKey(*row.front()).toStdString());
+        }
+    }
+
+    CheatBrowserDialog dialog(title_id, build_id, std::move(pending_disabled), this);
     dialog.exec();
     if (dialog.InstalledCheats()) {
         ReloadAfterModStore({});
