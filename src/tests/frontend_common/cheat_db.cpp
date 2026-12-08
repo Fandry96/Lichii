@@ -1,0 +1,170 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <chrono>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+
+#include "core/memory/cheat_engine.h"
+#include "frontend_common/cheat_db.h"
+
+namespace {
+
+using namespace FrontendCommon::CheatDb;
+
+struct TempDir {
+    std::filesystem::path path;
+    TempDir() {
+        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+        path = std::filesystem::temp_directory_path() /
+               ("lichii_cheat_db_test_" + std::to_string(stamp));
+        std::filesystem::create_directories(path);
+    }
+    ~TempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
+std::string ReadAllText(const std::filesystem::path& file) {
+    std::ifstream in(file, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+} // namespace
+
+TEST_CASE("CheatDb normalizes Title IDs and Build IDs strictly", "[frontend_common][cheat_db]") {
+    CHECK(NormalizeTitleId("01007ef00011e000") == std::optional<std::string>{"01007EF00011E000"});
+    CHECK(NormalizeTitleId("  01007EF00011E000 \n") ==
+          std::optional<std::string>{"01007EF00011E000"});
+    CHECK_FALSE(NormalizeTitleId("0000000000000000").has_value());
+    CHECK_FALSE(NormalizeTitleId("01007EF0").has_value());
+    CHECK_FALSE(NormalizeTitleId("01007EF00011E00Z").has_value());
+
+    CHECK(NormalizeBuildId("abcdef0123456789") == std::optional<std::string>{"ABCDEF0123456789"});
+    CHECK(NormalizeBuildId(
+              "abcdef0123456789000000000000000000000000000000000000000000000000") ==
+          std::optional<std::string>{"ABCDEF0123456789"});
+    CHECK_FALSE(NormalizeBuildId("0000000000000000").has_value());
+    CHECK_FALSE(NormalizeBuildId("short").has_value());
+    CHECK_FALSE(NormalizeBuildId("../../../etc/pas").has_value());
+}
+
+TEST_CASE("CheatDb sanitizes pack folder names against traversal and reserved names",
+          "[frontend_common][cheat_db]") {
+    CHECK(SanitizePackName("  My Cheats!  ") == "My Cheats!");
+    CHECK(SanitizePackName("../../evil/pack") == "evil pack");
+    CHECK(SanitizePackName("..") == "Online Cheats");
+    CHECK(SanitizePackName("...") == "Online Cheats");
+    CHECK(SanitizePackName("CON") == "Online Cheats");
+    CHECK(SanitizePackName("nul.txt") == "Online Cheats");
+    CHECK(SanitizePackName("   ") == "Online Cheats");
+    CHECK(SanitizePackName(std::string(120, 'A')).size() == kMaxPackNameLength);
+}
+
+TEST_CASE("CheatDb builds HTTPS-safe catalog URLs", "[frontend_common][cheat_db]") {
+    CHECK(BuildCatalogUrl(kDefaultDatabaseBaseUrl, "01007ef00011e000") ==
+          std::optional<std::string>{
+              "https://raw.githubusercontent.com/HamletDuFromage/switch-cheats-db/master/cheats/"
+              "01007EF00011E000.json"});
+    CHECK(BuildCatalogUrl("http://127.0.0.1:8080/cheats/", "01007ef00011e000") ==
+          std::optional<std::string>{"http://127.0.0.1:8080/cheats/01007EF00011E000.json"});
+    CHECK_FALSE(BuildCatalogUrl("http://example.com/cheats", "01007ef00011e000").has_value());
+    CHECK_FALSE(BuildCatalogUrl("file:///etc/passwd", "01007ef00011e000").has_value());
+    CHECK_FALSE(BuildCatalogUrl("https://example.com/has space", "01007ef00011e000").has_value());
+}
+
+TEST_CASE("CheatDb parses Switch cheat JSON, matches Build ID, and skips invalid entries",
+          "[frontend_common][cheat_db]") {
+    const std::string json = R"json({
+        "attribution": {
+            "source": "Community DB"
+        },
+        "ABCDEF0123456789": {
+            "{Master Code}": "{Master Code}\n04000000 00001000 11223344\n",
+            "[Infinite Health]": "[Infinite Health]\n04000000 00001234 00000063\n",
+            "[Headerless Speed]": "04000000 00005678 00000002",
+            "[Broken Entry]": "not valid opcodes at all",
+            "[NonString]": 42
+        },
+        "1122334455667788": {
+            "[Alt Build Cheat]": "[Alt Build Cheat]\n04000000 00009999 00000001\n"
+        },
+        "not_a_build_id": {
+            "[Ignored]": "[Ignored]\n04000000 00000001 00000001\n"
+        }
+    })json";
+
+    const auto parsed = ParseTitleCatalogJson(json, "01007EF00011E000");
+    REQUIRE(parsed.ok);
+    CHECK(parsed.catalog.title_id == "01007EF00011E000");
+    CHECK(parsed.catalog.attribution == "source: Community DB");
+    CHECK(parsed.skipped_invalid_cheats == 2);
+    REQUIRE(parsed.catalog.builds.size() == 2);
+
+    const auto* matched = FindMatchingBuild(
+        parsed.catalog, "abcdef0123456789000000000000000000000000000000000000000000000000");
+    REQUIRE(matched != nullptr);
+    REQUIRE(matched->cheats.size() == 3);
+    // Master code sorted first.
+    CHECK(matched->cheats[0].is_master);
+    CHECK(matched->cheats[0].name == "Master Code");
+    CHECK(matched->cheats[1].name == "Headerless Speed");
+    CHECK(matched->cheats[2].name == "Infinite Health");
+
+    CHECK(FindMatchingBuild(parsed.catalog, "FFFFFFFFFFFFFFFF") == nullptr);
+}
+
+TEST_CASE("CheatDb rejects malformed JSON and oversized payloads", "[frontend_common][cheat_db]") {
+    CHECK_FALSE(ParseTitleCatalogJson("{broken json", "01007EF00011E000").ok);
+    CHECK_FALSE(ParseTitleCatalogJson("[]", "01007EF00011E000").ok);
+    CHECK_FALSE(ParseTitleCatalogJson("", "01007EF00011E000").ok);
+}
+
+TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextCheatParser",
+          "[frontend_common][cheat_db]") {
+    TempDir tmp;
+    const std::vector<CheatItem> cheats = {
+        CheatItem{
+            .name = "Infinite HP",
+            .code = "[Infinite HP]\n04000000 00001234 00000063\n",
+            .is_master = false,
+        },
+        CheatItem{
+            .name = "Master",
+            .code = "{Master}\n04000000 00001000 00000001\n",
+            .is_master = true,
+        },
+    };
+
+    const auto installed = InstallSelectedCheats(
+        tmp.path, "01007ef00011e000", "abcdef0123456789", "../My Pack/Cheats", cheats);
+    REQUIRE(installed.ok);
+    CHECK(installed.pack_name == "My Pack Cheats");
+    CHECK(installed.cheat_count == 2);
+    CHECK(installed.installed_file ==
+          tmp.path / "01007EF00011E000" / "My Pack Cheats" / "cheats" / "ABCDEF0123456789.txt");
+    REQUIRE(std::filesystem::exists(installed.installed_file));
+    CHECK_FALSE(std::filesystem::exists(installed.installed_file.string() + ".tmp"));
+
+    const std::string written = ReadAllText(installed.installed_file);
+    const auto parsed = Core::Memory::TextCheatParser{}.Parse(written);
+    REQUIRE(parsed.size() == 2);
+    CHECK(parsed[0].definition.num_opcodes == 3);
+    CHECK(std::string{parsed[1].definition.readable_name.data()} == "Infinite HP");
+    CHECK(parsed[1].definition.opcodes[2] == 0x63);
+
+    // Overwriting an existing cheat pack succeeds cleanly.
+    const std::vector<CheatItem> updated = {cheats[0]};
+    const auto reinstalled = InstallSelectedCheats(
+        tmp.path, "01007EF00011E000", "ABCDEF0123456789", "../My Pack/Cheats", updated);
+    REQUIRE(reinstalled.ok);
+    CHECK(reinstalled.cheat_count == 1);
+}

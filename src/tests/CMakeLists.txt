@@ -334,6 +334,7 @@ add_executable(tests
     common/fs_utf8_path.cpp
     frontend_common/bug_report_upload.cpp
     frontend_common/install_keys.cpp
+    frontend_common/cheat_db.cpp
     frontend_common/play_time.cpp
     common/game_presets.cpp
     common/host_memory.cpp
