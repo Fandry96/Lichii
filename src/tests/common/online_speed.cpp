@@ -4,6 +4,7 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/nextendo.h"
+#include "common/nextendo_game_catalog.h"
 #include "common/scope_exit.h"
 #include "common/settings.h"
 
@@ -149,4 +150,78 @@ TEST_CASE("Max FPS caps the host presenter for Switch 1 games only", "[common]")
     config.frame_pacing_mode.SetValue(Settings::FramePacingMode::Target_90);
     CHECK(Settings::HostFrameRateCap(false) == 90);
     CHECK(Settings::HostFrameRateCap(true) == 90);
+}
+
+TEST_CASE("Unsupported games do not engage Nextendo speed or 60 FPS lock", "[common][nextendo]") {
+    auto& config = Settings::values;
+    const auto old_nextendo = config.nextendo_enabled.GetValue();
+    const auto old_mode = config.current_speed_mode.GetValue();
+    const auto old_clock = config.cpu_clock.GetValue();
+    const auto old_sync = config.sync_core_speed.GetValue();
+    const auto old_host_pacing = config.frame_pacing_mode.GetValue();
+    const auto old_limit_global = config.use_speed_limit.UsingGlobal();
+    const auto old_percent_global = config.speed_limit.UsingGlobal();
+    config.use_speed_limit.SetGlobal(false);
+    config.speed_limit.SetGlobal(false);
+    const auto old_limit = config.use_speed_limit.GetValue();
+    const auto old_percent = config.speed_limit.GetValue();
+    SCOPE_EXIT {
+        config.nextendo_enabled = old_nextendo;
+        config.current_speed_mode = old_mode;
+        config.cpu_clock.SetValue(old_clock);
+        config.sync_core_speed.SetValue(old_sync);
+        config.frame_pacing_mode.SetValue(old_host_pacing);
+        config.use_speed_limit.SetValue(old_limit);
+        config.speed_limit.SetValue(old_percent);
+        config.use_speed_limit.SetGlobal(old_limit_global);
+        config.speed_limit.SetGlobal(old_percent_global);
+    };
+
+    Common::Nextendo::GameCatalog catalog;
+    catalog.titles[0x0100152000022000ULL] = {.enabled = true};
+    catalog.titles[0x01006F8002326000ULL] = {.enabled = false};
+    // Switch 2 titles: Mario Kart World & Ocarina of Time are supported; Kirby Air Riders is not.
+    CHECK(Common::Nextendo::IsTitleSupported(catalog, 0x0400C3F00006E000ULL));
+    CHECK(Common::Nextendo::IsTitleSupported(catalog, 0x0400486024DEC000ULL));
+    CHECK_FALSE(Common::Nextendo::IsTitleSupported(catalog, 0x040077201BE50000ULL));
+    // Switch 1 titles come from the signed game catalogue.
+    CHECK(Common::Nextendo::IsTitleSupported(catalog, 0x0100152000022000ULL));
+    CHECK_FALSE(Common::Nextendo::IsTitleSupported(catalog, 0x01006F8002326000ULL));
+    CHECK_FALSE(Common::Nextendo::IsTitleSupported(catalog, 0x01007EF00011E000ULL));
+    CHECK_FALSE(Common::Nextendo::IsTitleSupported(catalog, 0));
+
+    config.nextendo_enabled = true;
+    config.current_speed_mode = Settings::SpeedMode::Standard;
+    config.use_speed_limit.SetValue(false);
+    config.speed_limit.SetValue(175);
+    config.cpu_clock.SetValue(Settings::CpuClock::Overclock);
+    config.sync_core_speed.SetValue(true);
+    config.frame_pacing_mode.SetValue(Settings::FramePacingMode::Target_120);
+
+    const Common::Nextendo::GameOnlinePlay online;
+    Common::Nextendo::SetGameOnlineSupported(false);
+    CHECK(Common::Nextendo::OnlinePlayActive());
+    CHECK_FALSE(Common::Nextendo::GameOnlineSupported());
+    CHECK(Settings::GuestCpuClock() == Settings::CpuClock::Overclock);
+    CHECK(Settings::SyncCoreSpeedEnabled());
+
+    Common::Nextendo::GameConnection server;
+    server.Connect();
+    CHECK_FALSE(Settings::OnlineSpeedLocked());
+    CHECK_FALSE(Settings::SpeedLimitEnabled());
+    CHECK(Settings::SpeedLimit() == 175);
+    CHECK(Settings::HostFramePacingMode() == Settings::FramePacingMode::Target_120);
+
+    // If a late catalogue load confirms the title IS supported, open connections engage the lock.
+    Common::Nextendo::SetGameOnlineSupported(true);
+    CHECK(Common::Nextendo::GameOnlineSupported());
+    CHECK(Settings::OnlineSpeedLocked());
+    CHECK(Settings::SpeedLimit() == 100);
+    CHECK(Settings::HostFramePacingMode() == Settings::FramePacingMode::Target_Auto);
+
+    // Marking it unsupported again releases the lock immediately.
+    Common::Nextendo::SetGameOnlineSupported(false);
+    CHECK_FALSE(Settings::OnlineSpeedLocked());
+    CHECK(Settings::SpeedLimit() == 175);
+    CHECK(Settings::HostFramePacingMode() == Settings::FramePacingMode::Target_120);
 }

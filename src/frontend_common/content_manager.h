@@ -30,6 +30,7 @@ enum class InstallResult {
     Overwrite,
     Failure,
     BaseInstallAttempted,
+    PartialFailure, ///< Some titles of a container installed before a later one failed.
 };
 
 enum class GameVerificationResult {
@@ -178,10 +179,42 @@ inline bool RemoveMod(const Service::FileSystem::FileSystemController& fs_contro
 }
 
 /**
- * \brief Installs an NSP
+ * \brief Installs the updates and DLC an NSP, NSZ, XCI or XCZ carries. A card image is opened as
+ * the loader opens it, through its secure partition. The base game is not installed.
+ * \param cache Registered cache to install to
+ * \param file The container file
+ * \param copy Copies each NCA into the cache
+ * \return [InstallResult] representing how the installation finished
+ */
+inline InstallResult InstallContainer(FileSys::RegisteredCache& cache,
+                                      const FileSys::VirtualFile& file,
+                                      const FileSys::VfsCopyFunction& copy) {
+    if (file == nullptr) {
+        return InstallResult::Failure;
+    }
+    const auto nsp = Loader::OpenContainerAsNsp(file, Loader::GuessFromFilename(file->GetName()));
+    if (nsp == nullptr || nsp->IsExtractedType()) {
+        return InstallResult::Failure;
+    }
+    switch (cache.InstallEntry(*nsp, true, copy)) {
+    case FileSys::InstallResult::Success:
+        return InstallResult::Success;
+    case FileSys::InstallResult::OverwriteExisting:
+        return InstallResult::Overwrite;
+    case FileSys::InstallResult::ErrorBaseInstall:
+        return InstallResult::BaseInstallAttempted;
+    case FileSys::InstallResult::ErrorPartial:
+        return InstallResult::PartialFailure;
+    default:
+        return InstallResult::Failure;
+    }
+}
+
+/**
+ * \brief Installs an NSP, NSZ, XCI or XCZ to the user NAND (see InstallContainer)
  * \param system Reference to the system instance
  * \param vfs Reference to the VfsFilesystem instance in Core::System
- * \param filename Path to the NSP file
+ * \param filename Path to the file
  * \param callback Callback to report the progress of the installation. The first size_t
  * parameter is the total size of the virtual file and the second is the current progress. If you
  * return true to the callback, it will cancel the installation as soon as possible.
@@ -194,35 +227,8 @@ inline InstallResult InstallNSP(Core::System& system, FileSys::VfsFilesystem& vf
                                  std::size_t block_size) {
         return FrontendCommon::CopyInstallFile(src, dest, block_size, callback);
     };
-
-    std::shared_ptr<FileSys::NSP> nsp;
-    FileSys::VirtualFile file = vfs.OpenFile(filename, FileSys::OpenMode::Read);
-    const auto lower_name = boost::to_lower_copy(file->GetName());
-
-    if (lower_name.ends_with("nsp") || lower_name.ends_with("nsz")) {
-        nsp = std::make_shared<FileSys::NSP>(file);
-        if (nsp->IsExtractedType()) {
-            return InstallResult::Failure;
-        }
-    } else {
-        return InstallResult::Failure;
-    }
-
-    if (nsp->GetStatus() != Loader::ResultStatus::Success) {
-        return InstallResult::Failure;
-    }
-    const auto res =
-        system.GetFileSystemController().GetUserNANDContents()->InstallEntry(*nsp, true, copy);
-    switch (res) {
-    case FileSys::InstallResult::Success:
-        return InstallResult::Success;
-    case FileSys::InstallResult::OverwriteExisting:
-        return InstallResult::Overwrite;
-    case FileSys::InstallResult::ErrorBaseInstall:
-        return InstallResult::BaseInstallAttempted;
-    default:
-        return InstallResult::Failure;
-    }
+    return InstallContainer(*system.GetFileSystemController().GetUserNANDContents(),
+                            vfs.OpenFile(filename, FileSys::OpenMode::Read), copy);
 }
 
 /**
