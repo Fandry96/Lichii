@@ -557,7 +557,8 @@ void Config::ReadModSetValues() {
         const int d_size = BeginArray("disabled");
         for (int j = 0; j < d_size; ++j) {
             SetArrayIndex(j);
-            disabled.push_back(ReadStringSetting(std::string("d"), std::string("")));
+            disabled.push_back(Common::DecodeModSetConfigName(
+                ReadStringSetting(std::string("d"), std::string(""))));
         }
         EndArray(); // disabled
         if (title_id != 0) {
@@ -909,7 +910,8 @@ void Config::SaveModSetValues() {
             BeginArray(std::string("disabled"));
             for (std::size_t j = 0; j < set.disabled_addons.size(); ++j) {
                 SetArrayIndex(int(j));
-                WriteStringSetting(std::string("d"), set.disabled_addons[j],
+                WriteStringSetting(std::string("d"),
+                                   Common::EncodeModSetConfigName(set.disabled_addons[j]),
                                    std::make_optional(std::string("")));
             }
             EndArray(); // disabled
