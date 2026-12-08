@@ -808,9 +808,9 @@ std::unique_ptr<Common::Input::InputDevice> AnyInputFactory::Create(
     const std::string fallback = params.Get("fallback", "");
     if (params.Has("button")) {
         const ButtonOptions options{
-            .inverted = params.Get("inverted", false),
-            .toggle = params.Get("toggle", false),
-            .turbo = params.Get("turbo", false),
+            .inverted = params.Get("inverted", false) != 0,
+            .toggle = params.Get("toggle", false) != 0,
+            .turbo = params.Get("turbo", false) != 0,
         };
         return std::make_unique<AnyInputDevice>(provider, AnyKind::Button, params.Get("button", 0),
                                                 fallback, options, StickOverrides{});
