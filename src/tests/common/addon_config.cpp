@@ -214,8 +214,10 @@ TEST_CASE("Mod Set names round-trip slashes, backslashes, quotes, and percents l
     CHECK(Common::EncodeModSetConfigName("Fast\\Safe") !=
           Common::EncodeModSetConfigName("Fast/Safe"));
 
-    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Fast\\Safe", {MaxResolution});
-    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Fast/Safe", {DynamicFps});
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Fast\\Safe",
+                         {MaxResolution, "HD\"Pack"});
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Fast/Safe",
+                         {DynamicFps, "100% Speed\\Alt"});
 
     config.SaveModSetValues();
     const auto saved = config.Serialize();
@@ -226,9 +228,11 @@ TEST_CASE("Mod Set names round-trip slashes, backslashes, quotes, and percents l
     const auto& loaded = Settings::values.mod_sets.at(OcarinaTitleId);
     REQUIRE(loaded.size() == 2);
     CHECK(loaded[0].name == "Fast\\Safe");
-    CHECK(loaded[0].disabled_addons == std::vector<std::string>{MaxResolution});
+    const std::vector<std::string> expected_first{"HD\"Pack", MaxResolution};
+    CHECK(loaded[0].disabled_addons == expected_first);
     CHECK(loaded[1].name == "Fast/Safe");
-    CHECK(loaded[1].disabled_addons == std::vector<std::string>{DynamicFps});
+    const std::vector<std::string> expected_second{"100% Speed\\Alt", DynamicFps};
+    CHECK(loaded[1].disabled_addons == expected_second);
 }
 
 TEST_CASE("Mod set matching tolerates removed mods no longer present in the UI", "[addon_config]") {
