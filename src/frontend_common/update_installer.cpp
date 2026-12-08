@@ -39,10 +39,6 @@ bool EqualsIgnoringCase(const fs::path& name, std::string_view lower) {
     });
 }
 
-bool IsAscii(const fs::path& path) {
-    return std::ranges::all_of(path.native(), [](auto c) { return c >= 0 && c < 0x80; });
-}
-
 bool IsGameFile(const fs::path& relative) {
     return std::ranges::any_of(GameExtensions, [&](std::string_view extension) {
         return EqualsIgnoringCase(relative.extension(), extension);
@@ -92,20 +88,74 @@ void Move(const fs::path& from, const fs::path& to, std::error_code& ec) {
     }
 }
 
+bool IsValidUtf8(std::string_view text) {
+    std::size_t i = 0;
+    while (i < text.size()) {
+        const auto lead = static_cast<unsigned char>(text[i]);
+        if (lead < 0x80U) {
+            ++i;
+            continue;
+        }
+        std::size_t extra = 0;
+        unsigned char min_second = 0x80U;
+        unsigned char max_second = 0xBFU;
+        if (lead >= 0xC2U && lead <= 0xDFU) {
+            extra = 1;
+        } else if (lead >= 0xE0U && lead <= 0xEFU) {
+            extra = 2;
+            if (lead == 0xE0U) {
+                min_second = 0xA0U;
+            } else if (lead == 0xEDU) {
+                max_second = 0x9FU;
+            }
+        } else if (lead >= 0xF0U && lead <= 0xF4U) {
+            extra = 3;
+            if (lead == 0xF0U) {
+                min_second = 0x90U;
+            } else if (lead == 0xF4U) {
+                max_second = 0x8FU;
+            }
+        } else {
+            return false;
+        }
+        if (i + extra >= text.size()) {
+            return false;
+        }
+        const auto second = static_cast<unsigned char>(text[i + 1]);
+        if (second < min_second || second > max_second) {
+            return false;
+        }
+        for (std::size_t k = 2; k <= extra; ++k) {
+            const auto cont = static_cast<unsigned char>(text[i + k]);
+            if (cont < 0x80U || cont > 0xBFU) {
+                return false;
+            }
+        }
+        i += extra + 1;
+    }
+    return true;
+}
+
+std::string GenericUtf8(const fs::path& path) {
+    const auto u8 = path.generic_u8string();
+    return std::string(reinterpret_cast<const char*>(u8.data()), u8.size());
+}
+
 std::set<fs::path> ReadManifest(const fs::path& install_dir) {
     std::set<fs::path> files;
-    std::ifstream stream{install_dir / ManifestName};
+    std::ifstream stream{install_dir / ManifestName, std::ios::binary};
     for (std::string line; std::getline(stream, line);) {
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
-        // No package has such a name. Older versions could list a player's file here, in the code
-        // page of that PC.
-        if (std::ranges::any_of(line, [](unsigned char c) { return c >= 0x80; })) {
+        // No package has invalid UTF-8 names. Older versions could list a player's file here,
+        // in the code page of that PC.
+        if (line.empty() || !IsValidUtf8(line)) {
             continue;
         }
-        const fs::path relative{line};
-        if (!line.empty() && relative.is_relative() &&
+        const std::u8string u8_line(reinterpret_cast<const char8_t*>(line.data()), line.size());
+        const fs::path relative{u8_line};
+        if (relative.is_relative() &&
             std::ranges::none_of(relative, [](const fs::path& part) { return part == ".."; })) {
             files.insert(relative);
         }
@@ -116,9 +166,7 @@ std::set<fs::path> ReadManifest(const fs::path& install_dir) {
 void WriteManifest(const fs::path& dir, const std::set<fs::path>& files, std::error_code& ec) {
     std::ofstream stream{dir / ManifestName, std::ios::binary};
     for (const auto& relative : files) {
-        if (IsAscii(relative)) {
-            stream << relative.generic_string() << '\n';
-        }
+        stream << GenericUtf8(relative) << '\n';
     }
     stream.close();
     if (!stream) {
