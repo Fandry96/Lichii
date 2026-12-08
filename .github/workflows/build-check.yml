@@ -74,6 +74,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify Windows NSIS installer script
+        shell: pwsh
+        run: python tools/windows/verify_installer_nsi.py -v
+
       - name: Test release retests against a local API fixture
         run: python3 -B tools/ci/test_release_retest.py
 
@@ -316,6 +320,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify Windows NSIS installer script
+        shell: pwsh
+        run: python tools/windows/verify_installer_nsi.py -v
+
       - name: Install Linux dependencies
         run: |
           test "$(uname -m)" = aarch64
@@ -403,6 +411,10 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Verify Windows NSIS installer script
+        shell: pwsh
+        run: python tools/windows/verify_installer_nsi.py -v
+
       - name: Install dependencies
         env:
           HOMEBREW_NO_INSTALL_CLEANUP: 1
@@ -471,6 +483,10 @@ jobs:
           } catch {
             Write-Host "Skipping Defender tuning: $_"
           }
+
+      - name: Verify Windows NSIS installer script
+        shell: pwsh
+        run: python tools/windows/verify_installer_nsi.py -v
 
       - name: Set up MSVC
         uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756
@@ -652,10 +668,6 @@ jobs:
 
       - name: Run tests
         run: ctest --test-dir build --output-on-failure --no-tests=error --parallel "$NUMBER_OF_PROCESSORS"
-
-      - name: Verify Windows NSIS installer script
-        shell: pwsh
-        run: python tools/windows/verify_installer_nsi.py -v
 
       - name: Save dependencies and compiler objects
         if: github.ref == 'refs/heads/nx2' && !cancelled()
