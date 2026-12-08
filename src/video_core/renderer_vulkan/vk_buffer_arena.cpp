@@ -244,19 +244,79 @@ void BufferArena::Play() {
     play.Clear();
 }
 
-void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp) {
+void BufferArena::PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
+                                u32 ensure_vertex_mask) {
     clock.Map(stamp, scheduler.CurrentTick());
+    std::optional<VertexReads> deferred_reads;
     if (!commands.Empty()) {
-        PlayRecords(commands);
+        PlayRecords(commands, ensure_vertex_mask != 0 ? &deferred_reads : nullptr);
+    }
+    if (ensure_vertex_mask != 0) {
+        RebindVerticesIfNewCommandBuffer(ensure_vertex_mask);
+    }
+    if (deferred_reads) {
+        Exec(*deferred_reads, {});
     }
 }
 
-void BufferArena::PlayRecords(const VideoCommon::CommandArena& commands) {
+void BufferArena::RebindVerticesIfNewCommandBuffer(u32 enabled_mask) {
+    const u64 epoch = scheduler.RecordingEpoch();
+    if (epoch != last_vertex_epoch) {
+        last_vertex_epoch = epoch;
+        bound_in_epoch_mask = 0;
+    }
+    u32 missing = enabled_mask & ~bound_in_epoch_mask;
+    if (missing == 0) {
+        return;
+    }
+    HandleArray buffers;
+    VertexArray offsets, sizes, strides;
+    u32 run_first = 0;
+    bool run_extended = false;
+    const auto flush_run = [&] {
+        if (buffers.empty()) {
+            return;
+        }
+        NoteVerticesBound(run_first, buffers.size());
+        RecordVertices(scheduler, run_first, run_extended, std::move(buffers), std::move(offsets),
+                       std::move(sizes), std::move(strides));
+        buffers.clear();
+        offsets.clear();
+        sizes.clear();
+        strides.clear();
+    };
+    while (missing != 0) {
+        const u32 slot = static_cast<u32>(std::countr_zero(missing));
+        missing &= missing - 1;
+        if (slot >= bound_vertices.size() || !bound_vertices[slot].valid) {
+            flush_run();
+            continue;
+        }
+        const auto& b = bound_vertices[slot];
+        if (!buffers.empty() &&
+            (slot != run_first + buffers.size() || b.extended != run_extended)) {
+            flush_run();
+        }
+        if (buffers.empty()) {
+            run_first = slot;
+            run_extended = b.extended;
+        }
+        buffers.push_back(b.buffer);
+        offsets.push_back(b.offset);
+        sizes.push_back(b.size);
+        strides.push_back(b.stride);
+        bound_in_epoch_mask |= 1u << slot;
+    }
+    flush_run();
+}
+
+void BufferArena::PlayRecords(const VideoCommon::CommandArena& commands,
+                              std::optional<VertexReads>* deferred_vertex_reads) {
     ++plays;
     played_records += commands.Records();
     playing = true;
     using Arena = VideoCommon::CommandArena;
-    commands.ForEach([this](u16 kind, const u8* record) {
+    commands.ForEach([this, deferred_vertex_reads](u16 kind, const u8* record) {
         switch (static_cast<Op>(kind)) {
         case Op::OutsideRenderPass:
             Exec(Arena::Body<OutsideBody>(record), {});
@@ -291,7 +351,11 @@ void BufferArena::PlayRecords(const VideoCommon::CommandArena& commands) {
                  Arena::Array<BindFeedbackBody, VertexBinding>(record));
             break;
         case Op::CheckVertexReads:
-            Exec(Arena::Body<VertexReads>(record), {});
+            if (deferred_vertex_reads != nullptr) {
+                *deferred_vertex_reads = Arena::Body<VertexReads>(record);
+            } else {
+                Exec(Arena::Body<VertexReads>(record), {});
+            }
             break;
         }
     });
@@ -466,6 +530,18 @@ void BufferArena::Exec(const BindIndexBody& body, std::span<const u8>) {
 
 void BufferArena::Exec(const BindVertexBody& body, std::span<const u8>) {
     NoteVerticesBound(body.index, 1);
+    const u64 epoch = scheduler.RecordingEpoch();
+    if (epoch != last_vertex_epoch) {
+        last_vertex_epoch = epoch;
+        bound_in_epoch_mask = 0;
+    }
+    if (body.index < bound_vertices.size()) {
+        const VkDeviceSize vk_offset = body.buffer != VK_NULL_HANDLE ? body.offset : 0;
+        const VkDeviceSize vk_size = body.buffer != VK_NULL_HANDLE ? body.size : VK_WHOLE_SIZE;
+        bound_vertices[body.index] = {body.buffer, vk_offset, vk_size, body.stride, body.extended,
+                                      true};
+        bound_in_epoch_mask |= 1u << body.index;
+    }
     if (body.extended) {
         scheduler.Record([index = body.index, buffer = body.buffer, offset = body.offset,
                           size = body.size, stride = body.stride](vk::CommandBuffer cmdbuf) {
@@ -483,13 +559,25 @@ void BufferArena::Exec(const BindVertexBody& body, std::span<const u8>) {
 
 void BufferArena::Exec(const BindVerticesBody& body, std::span<const VertexBinding> bindings) {
     NoteVerticesBound(body.first, bindings.size());
+    const u64 epoch = scheduler.RecordingEpoch();
+    if (epoch != last_vertex_epoch) {
+        last_vertex_epoch = epoch;
+        bound_in_epoch_mask = 0;
+    }
     HandleArray buffers;
     VertexArray offsets, sizes, strides;
-    for (const VertexBinding& binding : bindings) {
+    for (size_t i = 0; i < bindings.size(); ++i) {
+        const VertexBinding& binding = bindings[i];
         buffers.push_back(binding.buffer);
         offsets.push_back(binding.offset);
         sizes.push_back(binding.size);
         strides.push_back(binding.stride);
+        const u32 slot = body.first + static_cast<u32>(i);
+        if (slot < bound_vertices.size()) {
+            bound_vertices[slot] = {binding.buffer, binding.offset, binding.size, binding.stride,
+                                    body.extended, true};
+            bound_in_epoch_mask |= 1u << slot;
+        }
     }
     RecordVertices(scheduler, body.first, body.extended, std::move(buffers), std::move(offsets),
                    std::move(sizes), std::move(strides));

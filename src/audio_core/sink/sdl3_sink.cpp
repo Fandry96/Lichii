@@ -42,8 +42,9 @@ namespace {
         // "SDL and cubeb backends previously resulted in different names for the output which
         // caused them be identified as different applications by the OS."
         //
+        // SDL 3.4 names audio clients from the app name and has no audio-specific hint for it.
         // Keep in sync with cubeb_sink.cpp name.
-        SDL_SetHint("SDL_AUDIO_DEVICE_APP_NAME", "Lichii Latency Getter");
+        SDL_SetHint(SDL_HINT_APP_NAME, "Lichii");
     }
     bool acquired = false;
 #ifdef __ANDROID__

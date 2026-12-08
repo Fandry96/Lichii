@@ -43,6 +43,7 @@
 #include "shader_recompiler/environment.h"
 #include "shader_recompiler/exception.h"
 #include "shader_recompiler/frontend/maxwell/control_flow.h"
+#include "video_core/nx2_compute_writes.h"
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/ir_opt/passes.h"
 #include "shader_recompiler/program_header.h"
@@ -1286,8 +1287,23 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
             is_new ? VideoCommon::StutterTrace::Lookup::ComputeNew
                    : VideoCommon::StutterTrace::Lookup::ComputePrebuilt);
     }
-    return entry->Get(kepler_compute->IsNativeMode(),
-                      kepler_compute->regs.code_loc.Address() + qmd.program_start, key);
+    ComputePipeline* const result =
+        entry->Get(kepler_compute->IsNativeMode(),
+                   kepler_compute->regs.code_loc.Address() + qmd.program_start, key);
+    if (result != nullptr && kepler_compute->IsNativeMode()) {
+        const u64 schema_gen = VideoCommon::Nx2ComputeWrites::Generation();
+        const u64 code_addr = kepler_compute->regs.code_loc.Address() + qmd.program_start;
+        const u64 as_id = gpu_memory->GetID();
+        if (entry->write_schema_generation != schema_gen || entry->write_schema_addr != code_addr ||
+            entry->write_schema_as != as_id) {
+            VideoCommon::Nx2ComputeWrites::Publish(as_id, code_addr, result->ShaderInfo(),
+                                                   entry->null_pointer_slots.empty());
+            entry->write_schema_generation = schema_gen;
+            entry->write_schema_addr = code_addr;
+            entry->write_schema_as = as_id;
+        }
+    }
+    return result;
 }
 
 ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
@@ -1317,7 +1333,21 @@ ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
     if (VideoCommon::StutterTrace::Enabled() && !std::exchange(entry.used, true)) {
         VideoCommon::StutterTrace::CountLookup(VideoCommon::StutterTrace::Lookup::ComputePrebuilt);
     }
-    return entry.pipeline.get();
+    ComputePipeline* const result = entry.pipeline.get();
+    if (result != nullptr && kepler_compute->IsNativeMode()) {
+        const u64 schema_gen = VideoCommon::Nx2ComputeWrites::Generation();
+        const u64 code_addr = kepler_compute->regs.code_loc.Address() + qmd.program_start;
+        const u64 as_id = gpu_memory->GetID();
+        if (entry.write_schema_generation != schema_gen || entry.write_schema_addr != code_addr ||
+            entry.write_schema_as != as_id) {
+            VideoCommon::Nx2ComputeWrites::Publish(as_id, code_addr, result->ShaderInfo(),
+                                                   entry.null_pointer_slots.empty());
+            entry.write_schema_generation = schema_gen;
+            entry.write_schema_addr = code_addr;
+            entry.write_schema_as = as_id;
+        }
+    }
+    return result;
 }
 
 void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading,

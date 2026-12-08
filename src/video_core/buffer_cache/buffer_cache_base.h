@@ -73,6 +73,16 @@ struct Nx2ListPageCopy {
     bool superseded{};
 };
 
+template <typename Handle>
+struct Nx2UnlentListCopy {
+    Handle src{};
+    DAddr page{};
+    u64 src_offset{};
+    u32 page_offset{};
+    u32 size{};
+    u64 writes{};
+};
+
 using VideoCore::Surface::PixelFormat;
 using namespace Common::Literals;
 
@@ -488,8 +498,20 @@ public:
     [[nodiscard]] bool HasEarlyDownloads() const {
         return !early_pages.empty();
     }
+    /// Drops queued speculative early-download pages (actual CPU reads still flush on demand).
+    void DropEarlyDownloads() {
+        early_pages.clear();
+    }
     /// True when it recorded copies, which the GPU completes at `tick` (the caller submits).
     bool Nx2CopyListPages(u64 tick, bool batch_compute = false);
+    /// GPUBack: resolves collected list-copy requests to value-copied buffer handles/offsets so
+    /// GPURender can record the staging copies after an unlent dispatch without lending.
+    template <typename Handle>
+    boost::container::small_vector<Nx2UnlentListCopy<Handle>, 4> Nx2TakeUnlentListCopies();
+    /// GPURender: records resolved list-page copies directly on the scheduler after an unlent
+    /// dispatch and publishes their staging buffers and ticks under nx2_list_mutex.
+    template <typename Handle>
+    bool Nx2PlayUnlentListCopies(std::span<const Nx2UnlentListCopy<Handle>> copies, u64 tick);
     enum class Nx2ListRead { Unknown, Copied, Synced, NeedsSync, Pending };
     /// Front thread: Synced when guest memory holds the page `device_addr` lies in (flushed and
     /// written by no GPU work since), else Copied with `out` filled from the copy of its last
@@ -515,13 +537,20 @@ public:
     /// ranges, and no GPU-modified range on the pages it visits.
     [[nodiscard]] bool DownloadsNothing(DAddr device_addr, u64 size) {
         if constexpr (USE_MEMORY_MAPS) {
-            if (download_cpu_read_ranges) {
+            if (download_cpu_read_ranges.load(std::memory_order_relaxed)) {
                 return false;
             }
         }
         const DAddr begin = Common::AlignDown(device_addr, Core::DEVICE_PAGESIZE);
         const DAddr end = Common::AlignUp(device_addr + size, Core::DEVICE_PAGESIZE);
         return !IsRegionGpuModified(begin, end - begin);
+    }
+
+    [[nodiscard]] bool HasDeferredCpuReadRanges() const noexcept {
+        if constexpr (USE_MEMORY_MAPS) {
+            return download_cpu_read_ranges.load(std::memory_order_acquire);
+        }
+        return false;
     }
 
     /// Whether every byte the bound compute storage and texture buffers would mark GPU-written
@@ -1108,14 +1137,14 @@ private:
         }();
         if (AsyncBufferDownloads()) {
             uncommitted_gpu_modified_ranges.Add(device_addr, size);
+            ArmReadTraps(device_addr, size);
             return;
         }
         if (!exact) {
             if (memory_tracker.IsRegionPreflushable(device_addr, size)) {
                 uncommitted_gpu_modified_ranges.Add(device_addr, size);
-            } else {
-                ArmReadTraps(device_addr, size);
             }
+            ArmReadTraps(device_addr, size);
             return;
         }
         const DAddr end = device_addr + size;
@@ -1128,9 +1157,7 @@ private:
                 queued += upper - lower;
             }
         });
-        if (queued < size) {
-            ArmReadTraps(device_addr, size);
-        }
+        ArmReadTraps(device_addr, size);
         if (Nx2DownloadTrace::g_enabled && queued != 0) [[unlikely]] {
             Nx2DownloadTrace::Queued(device_addr, size, queued);
         }
@@ -1152,7 +1179,7 @@ private:
     /// Ranges the guest CPU read after GPU writes. A read that must flush downloads the GPU
     /// writes in all of them, so the reads that usually follow it find nothing left to flush.
     Common::RangeSet<DAddr> cpu_read_ranges;
-    bool download_cpu_read_ranges{};
+    std::atomic<bool> download_cpu_read_ranges{};
     Common::RangeSet<DAddr> gpu_modified_ranges;
     std::deque<Common::RangeSet<DAddr>> committed_gpu_modified_ranges;
 

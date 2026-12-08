@@ -1718,6 +1718,23 @@ bool SettingsPage::AddAdvancedWidget(int category, const QString& key, QWidget* 
     return true;
 }
 
+void SettingsPage::AddAdvancedNote(int category, const QString& key, const QString& text,
+                                   const QAbstractButton* toggle) {
+    auto* note = Note(text);
+    note->setContentsMargins(6, 2, 6, 8);
+    note->setProperty("sourceVisible", toggle == nullptr || toggle->isChecked());
+    if (AddAdvancedWidget(category, key, note, text) && toggle != nullptr) {
+        connect(toggle, &QAbstractButton::toggled, note, [this, category, note](bool checked) {
+            note->setProperty("sourceVisible", checked);
+            if (search->text().trimmed().isEmpty()) {
+                RefreshCategory(category);
+            } else {
+                UpdateSearch();
+            }
+        });
+    }
+}
+
 void SettingsPage::BuildSections(int category) {
     auto& entry = categories[category];
     for (const auto& section : entry.sections) {

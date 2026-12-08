@@ -13,6 +13,7 @@
 
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 
+#include "common/alignment.h"
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
@@ -24,6 +25,7 @@
 #include "video_core/host_shaders/queries_prefix_scan_sum_comp_spv.h"
 #include "video_core/host_shaders/queries_prefix_scan_sum_nosubgroups_comp_spv.h"
 #include "video_core/host_shaders/resolve_conditional_render_comp_spv.h"
+#include "video_core/host_shaders/vulkan_depth_stencil_pack_comp_spv.h"
 #include "video_core/host_shaders/vulkan_quad_indexed_comp_spv.h"
 #include "video_core/host_shaders/vulkan_uint8_comp_spv.h"
 #include "video_core/host_shaders/vulkan_vertex_repack_comp_spv.h"
@@ -410,6 +412,45 @@ std::optional<std::pair<VkBuffer, VkDeviceSize>> VertexRepackPass::Assemble(VkBu
                               VK_PIPELINE_STAGE_VERTEX_INPUT_BIT, 0, write_barrier);
     });
     return std::pair<VkBuffer, VkDeviceSize>{dest.buffer, dest.offset};
+}
+
+DepthStencilPackPass::DepthStencilPackPass(const Device& device_, Scheduler& scheduler_,
+                                           DescriptorPool& descriptor_pool,
+                                           ComputePassDescriptorQueue& queue)
+    : ComputePass(device_, scheduler_, descriptor_pool, INPUT_OUTPUT_DESCRIPTOR_SET_BINDINGS,
+                  INPUT_OUTPUT_DESCRIPTOR_UPDATE_TEMPLATE, INPUT_OUTPUT_BANK_INFO,
+                  COMPUTE_PUSH_CONSTANT_RANGE<12>, VULKAN_DEPTH_STENCIL_PACK_COMP_SPV),
+      scheduler{scheduler_}, descriptor_queue{queue} {}
+
+void DepthStencilPackPass::Pack(VkBuffer buffer, VkDeviceSize depth_offset,
+                               VkDeviceSize stencil_offset, VkDeviceSize texels,
+                               bool float_depth, bool stencil_low) {
+    constexpr VkDeviceSize texels_per_group = 64 * 4;
+    const auto alignment = (std::max)(device.GetStorageBufferAlignment(), VkDeviceSize{4});
+    const auto limit = Common::AlignDown(
+        (std::min)(device.GetMaxStorageBufferRange() / 4,
+                   device.GetMaxComputeWorkGroupCount()[0] * texels_per_group),
+        alignment);
+    ASSERT(limit != 0);
+    for (VkDeviceSize base = 0; base < texels; base += limit) {
+        const auto count = (std::min)(texels - base, limit);
+        descriptor_queue.Acquire(scheduler, 2);
+        descriptor_queue.AddBuffer(buffer, depth_offset + base * 4, count * 4);
+        descriptor_queue.AddBuffer(buffer, stencil_offset + base,
+                                   Common::AlignUp(count, VkDeviceSize{4}));
+        const void* data = descriptor_queue.UpdateData();
+        const std::array constants{static_cast<u32>(count), static_cast<u32>(float_depth),
+                                   static_cast<u32>(stencil_low)};
+        const auto groups = static_cast<u32>(Common::DivCeil(count, texels_per_group));
+        scheduler.Record([this, data, constants, groups](vk::CommandBuffer cmdbuf) {
+            const VkDescriptorSet set = descriptor_allocator.Commit();
+            device.GetLogical().UpdateDescriptorSet(set, *descriptor_template, data);
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *pipeline);
+            cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+            cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, constants);
+            cmdbuf.Dispatch(groups, 1, 1);
+        });
+    }
 }
 
 Uint8Pass::Uint8Pass(const Device& device_, Scheduler& scheduler_, DescriptorPool& descriptor_pool,

@@ -159,9 +159,14 @@ public:
 
     void Note(u32 index) noexcept {
         if (index < NumRegs) {
-            const u64 bit = u64{1} << (index % 64);
-            dirty[index / 64] |= WatchMask[index / 64] & bit;
-            key_dirty |= KeyMask[index / 64] & bit;
+            const u32 word = index >> 6;
+            const u64 bit = u64{1} << (index & 63);
+            const u64 masked = WatchMask[word] & bit;
+            if (masked != 0) {
+                dirty[word] |= masked;
+                dirty_words_mask |= u64{1} << word;
+                key_dirty |= KeyMask[word] & bit;
+            }
         }
     }
     void NoteBind(size_t stage, u32 slot) noexcept;
@@ -187,7 +192,9 @@ public:
 
 private:
     std::unique_ptr<Maxwell3D> view;
+    static_assert(NumRegs / 64 <= 64);
     std::array<u64, NumRegs / 64> dirty{};
+    u64 dirty_words_mask{}; ///< Non-zero words in `dirty` (bit w => dirty[w] != 0)
     u64 key_dirty{}; ///< KeyMask words noted since the last Pack (any bits)
     std::array<u64, 2> binds{};
     Flags after;

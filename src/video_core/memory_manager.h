@@ -141,7 +141,12 @@ public:
     /// Constant buffer data to device memory the caller translated (not Switch 2 sparse memory).
     /// FlushCaching hands the written ranges, merged, to the rasterizer's
     /// InvalidateConstantBufferData instead of InnerInvalidation.
-    void WriteConstantBufferData(DAddr device_addr, const void* data, std::size_t size);
+    void WriteConstantBufferData(DAddr device_addr, const void* data, std::size_t size,
+                                 u8* single_page_ptr = nullptr);
+    /// Direct host pointer for a single device page, or nullptr if unmapped.
+    [[nodiscard]] u8* GetDevicePointer(DAddr device_addr) const {
+        return memory.GetPointer<u8>(device_addr);
+    }
     /// Whether device memory at [device_addr, device_addr + size) already holds `data`.
     [[nodiscard]] bool ConstantBufferDataMatches(DAddr device_addr, const void* data,
                                                  std::size_t size);

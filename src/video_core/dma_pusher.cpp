@@ -606,7 +606,8 @@ bool DmaPusher::Step() {
             if (safe_reads) {
                 split.WaitForSync();
             } else {
-                split.WaitForSyncedWriters();
+                split.WaitForSyncedListWrites(memory_manager, dma_state.dma_get,
+                                              size_t{header.size} * sizeof(u32));
             }
             gpu_written =
                 IsGpuWrittenCommands(dma_state.dma_get, size_t{header.size} * sizeof(u32));
@@ -1084,7 +1085,12 @@ void DmaPusher::CallMethod(u32 argument) {
         }
         const auto engine_type = subchannel_type[dma_state.subchannel];
         ShadowEngineMethod(engine_type, dma_state.method, argument);
-        const bool writer = split.Active() &&
+        const bool placed_on_front =
+            (engine_type == Engines::EngineTypes::MaxwellDMA &&
+             dma_state.method == Engines::MaxwellDMA::LaunchDmaMethod) ||
+            (engine_type == Engines::EngineTypes::KeplerCompute && split.FrontMacros() &&
+             static_cast<const Engines::KeplerCompute*>(subchannel)->FrontRunsMacros());
+        const bool writer = split.Active() && !placed_on_front &&
                             IsMemoryWriter(*subchannel, engine_type, dma_state.method);
         SCOPE_EXIT {
             if (writer) {
@@ -1147,7 +1153,12 @@ void DmaPusher::CallMultiMethod(const u32* base_start, u32 num_methods) {
             return;
         }
         const auto engine_type = subchannel_type[dma_state.subchannel];
-        const bool writer = split.Active() &&
+        const bool placed_on_front =
+            (engine_type == Engines::EngineTypes::MaxwellDMA &&
+             dma_state.method == Engines::MaxwellDMA::LaunchDmaMethod) ||
+            (engine_type == Engines::EngineTypes::KeplerCompute && split.FrontMacros() &&
+             static_cast<const Engines::KeplerCompute*>(subchannel)->FrontRunsMacros());
+        const bool writer = split.Active() && !placed_on_front &&
                             IsMemoryWriter(*subchannel, engine_type, dma_state.method);
         SCOPE_EXIT {
             if (writer) {
@@ -1237,12 +1248,14 @@ void DmaPusher::NoteEngineWrites(Engines::EngineTypes type, u32 method) {
     }
     const auto writes = MaxwellDMA::WritesOfLaunch(dma_registers);
     split.NoteWrite(memory_manager, writes.destination.address, writes.destination.size);
+    split.NotePlacedWriter(memory_manager, writes.destination.address, writes.destination.size);
     if (writes.semaphore.size == 0) {
         return;
     }
     // As MaxwellDMA::ReleaseSemaphore writes it: fence-flagged reports, which land once their
     // fence ran.
     split.NoteWrite(memory_manager, writes.semaphore.address, writes.semaphore.size);
+    split.NotePlacedWriter(memory_manager, writes.semaphore.address, writes.semaphore.size);
     const auto device = memory_manager.GpuToCpuAddress(writes.semaphore.address);
     if (!device) {
         return;
@@ -1333,7 +1346,7 @@ bool DmaPusher::ReadGpuWrittenCommands(GPUVAddr address, u32 count, bool* pendin
     // meanwhile too.
     const bool resumed = std::exchange(resumed_list_read, false);
     if (split.Active() && !resumed) {
-        split.WaitForWriters();
+        split.WaitForListCopyWriters(memory_manager, address, u64{count} * sizeof(u32));
     }
     bool past_sync = !split.Active();
     using GpuWrittenList = VideoCore::RasterizerInterface::GpuWrittenList;

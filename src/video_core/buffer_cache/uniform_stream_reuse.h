@@ -47,9 +47,11 @@ public:
     static constexpr size_t NumStages = 5;
     static constexpr size_t NumSlots = 18; // Maxwell constant buffers per stage
     /// After this many binds in a row with other bytes than the slot's last, the slot's next
-    /// DirectBinds binds skip the compare (per-draw matrices change every bind).
-    static constexpr u16 MissStreak = 8;
+    /// direct burst skips the compare (per-draw matrices change every bind), backing off from
+    /// DirectBinds up to DirectBindsMax on consecutive miss streaks until a reuse hit resets it.
+    static constexpr u16 MissStreak = 3;
     static constexpr u16 DirectBinds = 64;
+    static constexpr u16 DirectBindsMax = 1024;
 
     struct Slot {
         Ref ref{};
@@ -58,6 +60,7 @@ public:
         u32 size{};        // 0: nothing streamed yet
         u16 misses{};      ///< Binds in a row whose bytes differed from the slot's last
         u16 direct{};      ///< Binds left that copy without comparing
+        u16 direct_cap{DirectBinds};
         std::array<u8, MaxBytes> bytes{};
     };
 
@@ -68,6 +71,7 @@ public:
                 slot.tick = 0;
                 slot.misses = 0;
                 slot.direct = 0;
+                slot.direct_cap = DirectBinds;
             }
         }
     }
@@ -107,17 +111,30 @@ template <class Runtime, class DeviceMemory>
     Reuse& reuse = UniformStreamReuseState<typename Runtime::StreamUniformRef>();
     typename Reuse::Slot& slot = reuse.slots[stage][index];
     slot.device_addr = device_addr;
+    const u8* direct_ptr = nullptr;
+    if constexpr (requires(DeviceMemory& dm, u64 addr) { dm.template GetPointer<u8>(addr); }) {
+        constexpr u64 PageSize = 4096;
+        if ((device_addr & (PageSize - 1)) + size <= PageSize) [[likely]] {
+            direct_ptr = device_memory.template GetPointer<u8>(device_addr);
+        }
+    }
     if (slot.direct != 0) {
         // Keeps use the allocation, not its CPU copy. The next comparison and the verifier
         // still need the previous bind's bytes.
         const bool snapshot = --slot.direct == 0 || verify_keeps;
         if (snapshot) {
-            device_memory.ReadBlockUnsafe(device_addr, slot.bytes.data(), size);
+            if (direct_ptr != nullptr) [[likely]] {
+                std::memcpy(slot.bytes.data(), direct_ptr, size);
+            } else {
+                device_memory.ReadBlockUnsafe(device_addr, slot.bytes.data(), size);
+            }
         }
         slot.size = size;
         const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
         if (snapshot) {
             std::memcpy(span.data(), slot.bytes.data(), size);
+        } else if (direct_ptr != nullptr) [[likely]] {
+            std::memcpy(span.data(), direct_ptr, size);
         } else {
             device_memory.ReadBlockUnsafe(device_addr, span.data(), size);
         }
@@ -125,31 +142,45 @@ template <class Runtime, class DeviceMemory>
         slot.tick = runtime.CurrentTick();
         return true;
     }
-    u8* const scratch = reuse.scratch.data();
-    device_memory.ReadBlockUnsafe(device_addr, scratch, size);
+    const u8* src = direct_ptr;
+    if (src == nullptr) {
+        u8* const scratch = reuse.scratch.data();
+        device_memory.ReadBlockUnsafe(device_addr, scratch, size);
+        src = scratch;
+    }
 
-    const bool same_bytes =
-        slot.size == size && std::memcmp(slot.bytes.data(), scratch, size) == 0;
+    const bool same_bytes = slot.size == size && std::memcmp(slot.bytes.data(), src, size) == 0;
     if (same_bytes && slot.tick == runtime.CurrentTick()) {
         slot.misses = 0;
+        slot.direct_cap = Reuse::DirectBinds;
         runtime.RebindStreamUniform(slot.ref, size);
         return true;
     }
+    if (!same_bytes) {
+        slot.size = size;
+        const bool enter_direct = ++slot.misses >= Reuse::MissStreak;
+        if (enter_direct) {
+            slot.misses = 0;
+            slot.direct = slot.direct_cap;
+            if (slot.direct_cap < Reuse::DirectBindsMax) {
+                slot.direct_cap = static_cast<u16>((std::min<u32>)(
+                    u32{slot.direct_cap} * 2, Reuse::DirectBindsMax));
+            }
+        }
+        if (!enter_direct || verify_keeps) {
+            std::memcpy(slot.bytes.data(), src, size);
+            src = slot.bytes.data();
+        }
+    } else {
+        slot.misses = 0;
+        slot.direct_cap = Reuse::DirectBinds;
+        src = slot.bytes.data();
+    }
     const std::span<u8> span = runtime.BindMappedUniformBuffer(stage, binding_index, size);
-    std::memcpy(span.data(), scratch, size);
+    std::memcpy(span.data(), src, size);
     slot.ref = runtime.LastStreamUniformRef();
     // After the allocation: the tick the stream region is tagged with is the one current now.
     slot.tick = runtime.CurrentTick();
-    if (same_bytes) {
-        slot.misses = 0;
-    } else {
-        slot.size = size;
-        std::memcpy(slot.bytes.data(), scratch, size);
-        if (++slot.misses >= Reuse::MissStreak) {
-            slot.misses = 0;
-            slot.direct = Reuse::DirectBinds;
-        }
-    }
     return true;
 }
 

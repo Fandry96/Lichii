@@ -407,7 +407,7 @@ struct Memory::Impl {
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, const u8* const ptr) {
             if (!unsafe) {
-                HandleRasterizerDownload(GetInteger(current_vaddr), copy_amount);
+                HandleRasterizerDownload(ptr, GetInteger(current_vaddr), copy_amount);
             }
             std::memcpy(reinterpret_cast<u8*>(buffer) + offset, ptr, copy_amount);
         });
@@ -442,14 +442,15 @@ struct Memory::Impl {
             std::memcpy(ptr, reinterpret_cast<u8 const*>(buffer) + offset, copy_amount);
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
+            bool mem_change = false;
             if (!unsafe) {
-                HandleRasterizerWrite(GetInteger(current_vaddr), copy_amount);
+                mem_change = HandleRasterizerWrite(ptr, GetInteger(current_vaddr), copy_amount);
             } else {
                 // The caches aren't told, but constant buffer data equal to memory must be.
-                VideoCommon::Nx2FastDraw::BeginMemoryChange();
+                mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
             }
             std::memcpy(ptr, reinterpret_cast<u8 const*>(buffer) + offset, copy_amount);
-            EndRasterizerWrite();
+            EndRasterizerWrite(mem_change);
             VideoCommon::GpuTrace::NoteCpuWrite(ptr, copy_amount);
         });
     }
@@ -463,9 +464,9 @@ struct Memory::Impl {
             std::memset(ptr, 0, copy_amount);
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
-            HandleRasterizerWrite(GetInteger(current_vaddr), copy_amount);
+            const bool mem_change = HandleRasterizerWrite(ptr, GetInteger(current_vaddr), copy_amount);
             std::memset(ptr, 0, copy_amount);
-            EndRasterizerWrite();
+            EndRasterizerWrite(mem_change);
             VideoCommon::GpuTrace::NoteCpuWrite(ptr, copy_amount);
         });
     }
@@ -480,7 +481,7 @@ struct Memory::Impl {
             WriteBlockImpl(dest_addr + offset, ptr, copy_amount, false);
         },
         [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const ptr) {
-            HandleRasterizerDownload(GetInteger(current_vaddr), copy_amount);
+            HandleRasterizerDownload(ptr, GetInteger(current_vaddr), copy_amount);
             WriteBlockImpl(dest_addr + offset, ptr, copy_amount, false);
         });
     }
@@ -494,36 +495,36 @@ struct Memory::Impl {
                 had_unmapped = true;
             },
             [](const std::size_t offset, const std::size_t copy_amount, u8* const host_ptr) {},
-            [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const host_ptr) { cb(current_vaddr, offset, copy_amount); }
+            [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t copy_amount, u8* const host_ptr) { cb(current_vaddr, offset, copy_amount, host_ptr); }
         );
         return had_unmapped ? Kernel::ResultInvalidCurrentMemory : ResultSuccess;
     }
 
     Result InvalidateDataCache(Common::ProcessAddress dest_addr, std::size_t size) {
-        auto on_rasterizer = [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t block_size) {
+        auto on_rasterizer = [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t block_size, u8* const host_ptr) {
             // dc ivac: Invalidate to point of coherency
             // GPU flush -> CPU invalidate
-            HandleRasterizerDownload(GetInteger(current_vaddr), block_size);
+            HandleRasterizerDownload(host_ptr, GetInteger(current_vaddr), block_size);
         };
         return PerformCacheOperation(dest_addr, size, on_rasterizer);
     }
 
     Result StoreDataCache(Common::ProcessAddress dest_addr, std::size_t size) {
-        auto on_rasterizer = [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t block_size) {
+        auto on_rasterizer = [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t block_size, u8* const host_ptr) {
             // dc cvac: Store to point of coherency
             // CPU flush -> GPU invalidate
-            HandleRasterizerWrite(GetInteger(current_vaddr), block_size);
-            EndRasterizerWrite();
+            const bool mem_change = HandleRasterizerWrite(host_ptr, GetInteger(current_vaddr), block_size);
+            EndRasterizerWrite(mem_change);
         };
         return PerformCacheOperation(dest_addr, size, on_rasterizer);
     }
 
     Result FlushDataCache(Common::ProcessAddress dest_addr, std::size_t size) {
-        auto on_rasterizer = [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t block_size) {
+        auto on_rasterizer = [&](const Common::ProcessAddress current_vaddr, const std::size_t offset, const std::size_t block_size, u8* const host_ptr) {
             // dc civac: Store to point of coherency, and invalidate from cache
             // CPU flush -> GPU invalidate
-            HandleRasterizerWrite(GetInteger(current_vaddr), block_size);
-            EndRasterizerWrite();
+            const bool mem_change = HandleRasterizerWrite(host_ptr, GetInteger(current_vaddr), block_size);
+            EndRasterizerWrite(mem_change);
         };
         return PerformCacheOperation(dest_addr, size, on_rasterizer);
     }
@@ -626,9 +627,10 @@ struct Memory::Impl {
             if (!cached) {
                 perm |= Common::MemoryPermission::Write;
             }
-            host_buffer->Protect(vaddr, size, perm);
             if (cached && perm != Common::MemoryPermission{}) {
-                ProtectArmedPages(vaddr, size);
+                ProtectCachedRegion(vaddr, size, perm);
+            } else {
+                host_buffer->Protect(vaddr, size, perm);
             }
         }
 
@@ -690,17 +692,16 @@ struct Memory::Impl {
         }
     }
 
-    /// Read traps replace reactive flushing's blanket read protection of every cached page: only
-    /// pages the GPU writes are protected, and each one only until its first read
-    /// (EDEN_NX2_READ_TRAPS=0 turns them off). Under NCE every fault is taken as a write, so they
-    /// are not used there.
+    /// Read traps replace reactive flushing's blanket read protection of every cached page when
+    /// reactive flushing is off: only pages the GPU writes are protected, and each one only until
+    /// its first read (EDEN_NX2_READ_TRAPS=0 turns them off). Under NCE every fault is taken as a
+    /// write, so they are not used there.
     bool ReadTrapsEnabled() const {
         static const bool disabled = [] {
             const char* value = std::getenv("EDEN_NX2_READ_TRAPS");
             return value != nullptr && value[0] == '0';
         }();
-        return !disabled && current_page_table->fastmem_arena &&
-               !Settings::ReactiveFlushing() &&
+        return !Settings::ReactiveFlushing() && !disabled && current_page_table->fastmem_arena &&
 #ifdef HAS_NCE
                !Settings::IsNceEnabled();
 #else
@@ -708,12 +709,117 @@ struct Memory::Impl {
 #endif
     }
 
+    /// Lock-free software read traps when reactive flushing is enabled: filters slow-path cached
+    /// reads to GPU-written pages without modifying host page protections (avoiding per-page
+    /// VirtualProtect TLB shootdowns and extra fastmem faults).
+    bool SoftwareReadTrapsEnabled() const {
+        static const bool disabled = [] {
+            const char* value = std::getenv("EDEN_NX2_READ_TRAPS");
+            return value != nullptr && value[0] == '0';
+        }();
+        return Settings::ReactiveFlushing() && !disabled &&
+#ifdef HAS_NCE
+               !Settings::IsNceEnabled();
+#else
+               Settings::values.cpu_backend.GetValue() != Settings::CpuBackend::Nce;
+#endif
+    }
+
+    void ArmSoftwareReadTraps(u64 vaddr, u64 size) {
+        vaddr &= 0xffffffffffffULL;
+        const u64 first_page = vaddr >> LICHII_PAGEBITS;
+        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
+        bool any_new = false;
+        u64 page = first_page;
+        while (page < page_end) {
+            const u64 l1 = page >> SwTrapL2Shift;
+            if (l1 >= SwTrapL1Count) [[unlikely]] {
+                read_trap_generation.fetch_add(1, std::memory_order_release);
+                return;
+            }
+            SwTrapBlock* block = sw_trap_l1[l1].load(std::memory_order_acquire);
+            if (block == nullptr) [[unlikely]] {
+                std::scoped_lock lk{sw_trap_alloc_mutex};
+                block = sw_trap_l1[l1].load(std::memory_order_relaxed);
+                if (block == nullptr) {
+                    auto owned = std::make_unique<SwTrapBlock>();
+                    block = owned.get();
+                    sw_trap_blocks.push_back(std::move(owned));
+                    sw_trap_l1[l1].store(block, std::memory_order_release);
+                }
+            }
+            const u64 word_idx = (page >> 6) & 511;
+            const u64 bit = page & 63;
+            const u64 take = (std::min)(page_end - page, u64{64} - bit);
+            const u64 mask = take == 64 ? ~u64{0} : ((u64{1} << take) - 1) << bit;
+            const u64 prev = block->words[word_idx].fetch_or(mask, std::memory_order_release);
+            if ((prev & mask) != mask) {
+                any_new = true;
+            }
+            page += take;
+        }
+        if (any_new) {
+            if (!sw_trap_any.load(std::memory_order_relaxed)) {
+                sw_trap_any.store(true, std::memory_order_release);
+            }
+            read_trap_generation.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    [[nodiscard]] bool SoftwareReadTrapArmed(u64 vaddr, size_t size) const {
+        if (!sw_trap_any.load(std::memory_order_acquire)) {
+            return false;
+        }
+        vaddr &= 0xffffffffffffULL;
+        const u64 first_page = vaddr >> LICHII_PAGEBITS;
+        const u64 last_page = (vaddr + size - 1) >> LICHII_PAGEBITS;
+        for (u64 page = first_page; page <= last_page; ++page) {
+            const u64 l1 = page >> SwTrapL2Shift;
+            if (l1 >= SwTrapL1Count) [[unlikely]] {
+                return true;
+            }
+            const SwTrapBlock* block = sw_trap_l1[l1].load(std::memory_order_acquire);
+            if (block != nullptr &&
+                (block->words[(page >> 6) & 511].load(std::memory_order_acquire) &
+                 (u64{1} << (page & 63))) != 0) [[unlikely]] {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void DisarmSoftwareReadTraps(u64 vaddr, size_t size) {
+        if (!sw_trap_any.load(std::memory_order_acquire)) {
+            return;
+        }
+        vaddr &= 0xffffffffffffULL;
+        const u64 first_page = vaddr >> LICHII_PAGEBITS;
+        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
+        u64 page = first_page;
+        while (page < page_end) {
+            const u64 l1 = page >> SwTrapL2Shift;
+            if (l1 >= SwTrapL1Count) [[unlikely]] {
+                return;
+            }
+            SwTrapBlock* block = sw_trap_l1[l1].load(std::memory_order_acquire);
+            const u64 word_idx = (page >> 6) & 511;
+            const u64 bit = page & 63;
+            const u64 take = (std::min)(page_end - page, u64{64} - bit);
+            if (block != nullptr) {
+                const u64 mask = take == 64 ? ~u64{0} : ((u64{1} << take) - 1) << bit;
+                if ((block->words[word_idx].load(std::memory_order_relaxed) & mask) != 0) {
+                    block->words[word_idx].fetch_and(~mask, std::memory_order_acq_rel);
+                }
+            }
+            page += take;
+        }
+    }
+
     void RasterizerArmReadTraps(u64 vaddr, u64 size) {
-        // Clean cached read areas also need invalidation when reactive flushing is enabled.
-        read_trap_generation.fetch_add(1, std::memory_order_release);
 #ifdef HAS_NATIVE_PAGE_PROTECTION
         if (nce_pages && vaddr != 0 && size != 0 &&
             AddressSpaceContains(*current_page_table, vaddr, size)) {
+            read_trap_generation.fetch_add(1, std::memory_order_release);
             std::scoped_lock lock{nce_page_mutex};
             const u64 begin = vaddr & ~LICHII_PAGEMASK;
             const u64 end = Common::AlignUp(vaddr + size, LICHII_PAGESIZE);
@@ -726,8 +832,21 @@ struct Memory::Impl {
             return;
         }
 #endif
+        static const bool nx2_no_reactive = [] {
+            const char* value = std::getenv("EDEN_NX2_NO_REACTIVE");
+            return value != nullptr && value[0] == '1';
+        }();
         if (vaddr == 0 || size == 0 || !AddressSpaceContains(*current_page_table, vaddr, size) ||
-            !ReadTrapsEnabled()) {
+            (nx2_no_reactive && Settings::CurrentProgramIsSwitch2())) {
+            return;
+        }
+        if (SoftwareReadTrapsEnabled()) {
+            ArmSoftwareReadTraps(vaddr, size);
+            return;
+        }
+        // Clean cached read areas also need invalidation when reactive flushing is enabled.
+        read_trap_generation.fetch_add(1, std::memory_order_release);
+        if (!ReadTrapsEnabled()) {
             return;
         }
         const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
@@ -746,12 +865,12 @@ struct Memory::Impl {
         for (u64 page = vaddr >> LICHII_PAGEBITS; page != page_end; ++page) {
             const bool cached = std::as_const(current_page_table->entries)[page].Type() ==
                                 Common::PageType::RasterizerCachedMemory;
-            armed_read_trap_count.fetch_add(1, std::memory_order_relaxed);
             if (!cached || !armed_read_traps.insert(page).second) {
-                armed_read_trap_count.fetch_sub(1, std::memory_order_relaxed);
                 protect_run();
                 continue;
             }
+            read_trap_buckets[page & (ReadTrapBuckets - 1)].fetch_add(1, std::memory_order_release);
+            armed_read_trap_count.fetch_add(1, std::memory_order_release);
             if (run_pages == 0) {
                 run_begin = page;
             }
@@ -761,42 +880,107 @@ struct Memory::Impl {
     }
 
     bool ReadTrapArmed(u64 vaddr, u64 size) {
-        if (armed_read_trap_count.load(std::memory_order_relaxed) == 0) {
+        if (armed_read_trap_count.load(std::memory_order_acquire) == 0) {
+            return false;
+        }
+        const u64 first_page = vaddr >> LICHII_PAGEBITS;
+        const u64 last_page = (vaddr + size - 1) >> LICHII_PAGEBITS;
+        if (first_page == last_page &&
+            read_trap_buckets[first_page & (ReadTrapBuckets - 1)].load(std::memory_order_acquire) ==
+                0) [[likely]] {
             return false;
         }
         std::scoped_lock lk{read_trap_mutex};
-        const auto it = armed_read_traps.lower_bound(vaddr >> LICHII_PAGEBITS);
-        return it != armed_read_traps.end() && *it <= ((vaddr + size - 1) >> LICHII_PAGEBITS);
+        const auto it = armed_read_traps.lower_bound(first_page);
+        return it != armed_read_traps.end() && *it <= last_page;
     }
 
-    /// Takes read permission away again from armed pages that were just cached again.
-    void ProtectArmedPages(u64 vaddr, u64 size) {
-        if (armed_read_trap_count.load(std::memory_order_relaxed) == 0) {
+    /// Protects a newly cached region in coalesced runs so armed pages keep None permission
+    /// directly without a momentary Read window or per-page VirtualProtect calls.
+    void ProtectCachedRegion(u64 vaddr, u64 size, Common::MemoryPermission unarmed_perm) {
+        const u64 first_page = vaddr >> LICHII_PAGEBITS;
+        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
+        if (armed_read_trap_count.load(std::memory_order_acquire) == 0 ||
+            (first_page + 1 == page_end &&
+             read_trap_buckets[first_page & (ReadTrapBuckets - 1)].load(
+                 std::memory_order_acquire) == 0)) {
+            host_buffer->Protect(vaddr, size, unarmed_perm);
             return;
         }
         std::scoped_lock lk{read_trap_mutex};
-        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
-        for (auto it = armed_read_traps.lower_bound(vaddr >> LICHII_PAGEBITS);
-             it != armed_read_traps.end() && *it < page_end; ++it) {
-            host_buffer->Protect(*it << LICHII_PAGEBITS, LICHII_PAGESIZE, Common::MemoryPermission{});
+        auto it = armed_read_traps.lower_bound(first_page);
+        if (it == armed_read_traps.end() || *it >= page_end) {
+            host_buffer->Protect(vaddr, size, unarmed_perm);
+            return;
+        }
+        u64 cur = first_page;
+        while (it != armed_read_traps.end() && *it < page_end) {
+            const u64 armed_start = *it;
+            if (cur < armed_start) {
+                host_buffer->Protect(cur << LICHII_PAGEBITS,
+                                     (armed_start - cur) << LICHII_PAGEBITS, unarmed_perm);
+            }
+            u64 armed_end = armed_start + 1;
+            ++it;
+            while (it != armed_read_traps.end() && *it < page_end && *it == armed_end) {
+                ++armed_end;
+                ++it;
+            }
+            host_buffer->Protect(armed_start << LICHII_PAGEBITS,
+                                 (armed_end - armed_start) << LICHII_PAGEBITS,
+                                 Common::MemoryPermission{});
+            cur = armed_end;
+        }
+        if (cur < page_end) {
+            host_buffer->Protect(cur << LICHII_PAGEBITS, (page_end - cur) << LICHII_PAGEBITS,
+                                 unarmed_perm);
         }
     }
 
     /// A slow-path read of a cached page: its trap, if any, has done its job.
     void DisarmReadTraps(u64 vaddr, size_t size) {
-        if (armed_read_trap_count.load(std::memory_order_relaxed) == 0) {
+        if (SoftwareReadTrapsEnabled()) {
+            DisarmSoftwareReadTraps(vaddr, size);
+        }
+        if (armed_read_trap_count.load(std::memory_order_acquire) == 0) {
+            return;
+        }
+        const u64 first_page = vaddr >> LICHII_PAGEBITS;
+        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
+        if (first_page + 1 == page_end &&
+            read_trap_buckets[first_page & (ReadTrapBuckets - 1)].load(std::memory_order_acquire) ==
+                0) {
             return;
         }
         std::scoped_lock lk{read_trap_mutex};
-        const u64 page_end = ((vaddr + size - 1) >> LICHII_PAGEBITS) + 1;
-        auto it = armed_read_traps.lower_bound(vaddr >> LICHII_PAGEBITS);
+        auto it = armed_read_traps.lower_bound(first_page);
+        u64 run_begin = 0;
+        u64 run_pages = 0;
+        const auto flush_run = [&] {
+            if (run_pages > 0) {
+                // Still cached (this read came through the rasterizer path): writes stay trapped.
+                host_buffer->Protect(run_begin << LICHII_PAGEBITS, run_pages << LICHII_PAGEBITS,
+                                     Common::MemoryPermission::Read);
+                run_pages = 0;
+            }
+        };
         while (it != armed_read_traps.end() && *it < page_end) {
-            // Still cached (this read came through the rasterizer path): writes stay trapped.
-            host_buffer->Protect(*it << LICHII_PAGEBITS, LICHII_PAGESIZE,
-                                 Common::MemoryPermission::Read);
+            const u64 page = *it;
+            if (run_pages == 0) {
+                run_begin = page;
+                run_pages = 1;
+            } else if (page == run_begin + run_pages) {
+                ++run_pages;
+            } else {
+                flush_run();
+                run_begin = page;
+                run_pages = 1;
+            }
+            read_trap_buckets[page & (ReadTrapBuckets - 1)].fetch_sub(1, std::memory_order_release);
             it = armed_read_traps.erase(it);
             armed_read_trap_count.fetch_sub(1, std::memory_order_relaxed);
         }
+        flush_run();
     }
 
     /**
@@ -867,7 +1051,11 @@ struct Memory::Impl {
                     return GetPointerFromDebugMemory(vaddr);
                 case Common::PageType::RasterizerCachedMemory: {
                     u8* const host_ptr{GetPointerFromRasterizerCachedMemory(vaddr)};
-                    on_rasterizer();
+                    if constexpr (std::invocable<G&, u8*>) {
+                        on_rasterizer(host_ptr);
+                    } else {
+                        on_rasterizer();
+                    }
                     return host_ptr;
                 }
                 case Common::PageType::Unmapped: [[unlikely]] {
@@ -914,9 +1102,14 @@ struct Memory::Impl {
                 LOG_ERROR(HW_Memory, "Unmapped Read{} @ {:#016x} (#{})", sizeof(T) * 8, addr, count);
             }
             ++UnmappedReadFlag();
-        }, [&]() {
-            if (!ReadTrapsEnabled() || ReadTrapArmed(addr & 0xffffffffffffULL, sizeof(T))) {
-                HandleRasterizerDownload(addr, sizeof(T));
+        }, [&](u8* host_ptr) {
+            const u64 masked_addr = addr & 0xffffffffffffULL;
+            if (SoftwareReadTrapsEnabled()) {
+                if (SoftwareReadTrapArmed(masked_addr, sizeof(T))) [[unlikely]] {
+                    HandleRasterizerDownload(host_ptr, addr, sizeof(T));
+                }
+            } else if (!ReadTrapsEnabled() || ReadTrapArmed(masked_addr, sizeof(T))) {
+                HandleRasterizerDownload(host_ptr, addr, sizeof(T));
             }
         }); ptr) [[likely]] {
             // It may be tempting to rewrite this particular section to use "reinterpret_cast";
@@ -936,6 +1129,7 @@ struct Memory::Impl {
     inline void Write(Common::ProcessAddress vaddr, const T data) noexcept requires(std::is_trivially_copyable_v<T>) {
         const u64 addr = GetInteger(vaddr);
         bool rasterizer_write = false;
+        bool mem_change = false;
         if (auto const ptr = GetPointerImpl(addr, [addr, data]() {
             // As with unmapped reads, a guest spinning on a bad pointer writes unmapped memory
             // tens of thousands of times a second (#1340's fill loop): keep the first ones and
@@ -944,8 +1138,8 @@ struct Memory::Impl {
             if (const u64 count = unmapped_writes.fetch_add(1); count < 1000 || count % 100000 == 0) {
                 LOG_ERROR(HW_Memory, "Unmapped Write{} @ {:#016x} = {:#016x}", sizeof(T) * 8, addr, u64(data));
             }
-        }, [&]() {
-            HandleRasterizerWrite(addr, sizeof(T));
+        }, [&](u8* host_ptr) {
+            mem_change = HandleRasterizerWrite(host_ptr, addr, sizeof(T));
             rasterizer_write = true;
         }); ptr) [[likely]] {
             std::memcpy(ptr, &data, sizeof(T));
@@ -953,27 +1147,26 @@ struct Memory::Impl {
                 VideoCommon::GpuTrace::NoteCpuWrite(ptr, sizeof(T));
             }
         }
-        if (rasterizer_write) [[unlikely]] {
-            EndRasterizerWrite();
+        if (mem_change) [[unlikely]] {
+            EndRasterizerWrite(true);
         }
     }
 
     template <typename T>
     bool WriteExclusive(Common::ProcessAddress vaddr, const T data, const T expected) {
-        bool rasterizer_write = false;
+        bool mem_change = false;
         u8* const ptr = GetPointerImpl(
             GetInteger(vaddr),
             [vaddr, data]() {
                 LOG_ERROR(HW_Memory, "Unmapped WriteExclusive{} @ {:#016x} = {:#016x}",
                           sizeof(T) * 8, GetInteger(vaddr), static_cast<u64>(data));
             },
-            [&]() {
-                HandleRasterizerWrite(GetInteger(vaddr), sizeof(T));
-                rasterizer_write = true;
+            [&](u8* host_ptr) {
+                mem_change = HandleRasterizerWrite(host_ptr, GetInteger(vaddr), sizeof(T));
             });
         SCOPE_EXIT {
-            if (rasterizer_write) {
-                EndRasterizerWrite();
+            if (mem_change) {
+                EndRasterizerWrite(true);
             }
         };
         if (ptr) {
@@ -985,20 +1178,19 @@ struct Memory::Impl {
     }
 
     bool WriteExclusive128(Common::ProcessAddress vaddr, const u128 data, const u128 expected) {
-        bool rasterizer_write = false;
+        bool mem_change = false;
         u8* const ptr = GetPointerImpl(
             GetInteger(vaddr),
             [vaddr, data]() {
                 LOG_ERROR(HW_Memory, "Unmapped WriteExclusive128 @ {:#016x} = {:#016x}{:016X}",
                           GetInteger(vaddr), static_cast<u64>(data[1]), static_cast<u64>(data[0]));
             },
-            [&]() {
-                HandleRasterizerWrite(GetInteger(vaddr), sizeof(u128));
-                rasterizer_write = true;
+            [&](u8* host_ptr) {
+                mem_change = HandleRasterizerWrite(host_ptr, GetInteger(vaddr), sizeof(u128));
             });
         SCOPE_EXIT {
-            if (rasterizer_write) {
-                EndRasterizerWrite();
+            if (mem_change) {
+                EndRasterizerWrite(true);
             }
         };
         if (ptr) {
@@ -1026,23 +1218,27 @@ struct Memory::Impl {
                   static_cast<u32>(raw.type), static_cast<u32>(raw.block));
     }
 
-    void HandleRasterizerDownload(VAddr v_address, size_t size) {
+    void HandleRasterizerDownload(const u8* p, VAddr v_address, size_t size) {
         if (!Kernel::Nx2ThreadStats::g_enabled) {
-            DownloadFromRasterizer(v_address, size);
+            DownloadFromRasterizer(p, v_address, size);
             return;
         }
         auto& timing = system.CoreTiming();
         const u64 start = timing.GetClockTicks();
         const u64 reads = VideoCore::AsyncReadback::t_reads;
-        DownloadFromRasterizer(v_address, size);
+        DownloadFromRasterizer(p, v_address, size);
         Kernel::Nx2ThreadStats::CountMemory(Kernel::Nx2ThreadStats::t_run,
                                             timing.GetClockTicks() - start,
                                             VideoCore::AsyncReadback::t_reads != reads);
     }
 
-    void DownloadFromRasterizer(VAddr v_address, size_t size) {
+    void HandleRasterizerDownload(VAddr v_address, size_t size) {
         const auto* p = GetPointerImpl(
             v_address, []() {}, []() {});
+        HandleRasterizerDownload(p, v_address, size);
+    }
+
+    void DownloadFromRasterizer(const u8* p, VAddr v_address, size_t size) {
         if (!gpu_device_memory) [[unlikely]] {
             gpu_device_memory = &system.Host1x().MemoryManager();
         }
@@ -1082,26 +1278,27 @@ struct Memory::Impl {
     }
 
     /// Callers store the bytes after this and call EndRasterizerWrite once they landed.
-    void HandleRasterizerWrite(VAddr v_address, size_t size) {
-        VideoCommon::Nx2FastDraw::BeginMemoryChange();
+    [[nodiscard]] bool HandleRasterizerWrite(const u8* p, VAddr v_address, size_t size) {
+        const bool mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
         if (!Kernel::Nx2ThreadStats::g_enabled) {
-            WriteToRasterizer(v_address, size);
-            return;
+            WriteToRasterizer(p, v_address, size);
+            return mem_change;
         }
         auto& timing = system.CoreTiming();
         const u64 start = timing.GetClockTicks();
-        WriteToRasterizer(v_address, size);
+        WriteToRasterizer(p, v_address, size);
         Kernel::Nx2ThreadStats::CountMemory(Kernel::Nx2ThreadStats::t_run,
                                             timing.GetClockTicks() - start, false);
+        return mem_change;
     }
 
-    void EndRasterizerWrite() {
-        VideoCommon::Nx2FastDraw::EndMemoryChange();
+    void EndRasterizerWrite(bool mem_change) {
+        if (mem_change) [[unlikely]] {
+            VideoCommon::Nx2FastDraw::EndMemoryChange();
+        }
     }
 
-    void WriteToRasterizer(VAddr v_address, size_t size) {
-        const auto* p = GetPointerImpl(
-            v_address, []() {}, []() {});
+    void WriteToRasterizer(const u8* p, VAddr v_address, size_t size) {
         constexpr size_t sys_core = Core::Hardware::NUM_CPU_CORES - 1;
         const size_t core = (std::min)(system.GetCurrentHostThreadID(),
                                      sys_core); // any other calls threads go to syscore.
@@ -1152,8 +1349,9 @@ struct Memory::Impl {
     void InvalidateGPUMemory(u8* p, size_t size) {
         // NCE stores the bytes once the trap returns: flagged before they land (pages it
         // untracks are flagged once unwatched).
-        VideoCommon::Nx2FastDraw::BeginMemoryChange();
-        VideoCommon::Nx2FastDraw::EndMemoryChange();
+        if (VideoCommon::Nx2FastDraw::TryBeginMemoryChange()) {
+            VideoCommon::Nx2FastDraw::EndMemoryChange();
+        }
         constexpr size_t sys_core = Core::Hardware::NUM_CPU_CORES - 1;
         const size_t core = (std::min)(system.GetCurrentHostThreadID(),
                                      sys_core); // any other calls threads go to syscore.
@@ -1340,6 +1538,17 @@ struct Memory::Impl {
     std::array<VideoCore::RasterizerDownloadArea, Core::Hardware::NUM_CPU_CORES> rasterizer_read_areas{};
     std::array<u64, Core::Hardware::NUM_CPU_CORES> read_area_generations{};
     std::atomic<u64> read_trap_generation{};
+    struct SwTrapBlock {
+        std::array<std::atomic<u64>, 512> words{};
+    };
+    static constexpr u64 SwTrapL2Shift = 15;
+    static constexpr u64 SwTrapL1Count = 8192;
+    std::array<std::atomic<SwTrapBlock*>, SwTrapL1Count> sw_trap_l1{};
+    std::vector<std::unique_ptr<SwTrapBlock>> sw_trap_blocks;
+    std::atomic<bool> sw_trap_any{};
+    std::mutex sw_trap_alloc_mutex;
+    static constexpr size_t ReadTrapBuckets = 4096;
+    std::array<std::atomic<u32>, ReadTrapBuckets> read_trap_buckets{};
     std::set<u64> armed_read_traps;
     std::atomic<size_t> armed_read_trap_count{};
     std::mutex read_trap_mutex;

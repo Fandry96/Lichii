@@ -677,13 +677,20 @@ struct DataRamWords {
 };
 
 /// Every channel's, by data RAM (front thread only; a channel's goes with its compute engine).
+inline std::vector<DataRamWords>* g_channels_ptr{};
+
 inline std::vector<DataRamWords>& Channels() {
     static std::vector<DataRamWords> channels;
+    g_channels_ptr = &channels;
     return channels;
 }
 
 [[nodiscard]] inline DataRamWords* FindChannel(const void* data_ram) {
-    for (DataRamWords& channel : Channels()) {
+    auto* const channels = g_channels_ptr;
+    if (channels == nullptr) [[likely]] {
+        return nullptr;
+    }
+    for (DataRamWords& channel : *channels) {
         if (channel.data_ram == data_ram) {
             return &channel;
         }

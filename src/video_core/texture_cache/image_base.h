@@ -174,6 +174,7 @@ struct ImageBase {
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
     u32 storage_written_levels = 0;
     size_t lru_index = SIZE_MAX;
+    u64 lru_tick = (std::numeric_limits<u64>::max)();
 
     std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};
 

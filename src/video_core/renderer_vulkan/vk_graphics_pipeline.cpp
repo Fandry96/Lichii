@@ -1210,7 +1210,7 @@ bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
                 static_cast<float>(clip_set ? clip_height : u32{regs.rt[0].height})};
         }
     }
-    buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp);
+    buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp, half.ensure_vertex_mask);
     if (!BindSeparateSet(render_separate_refs)) {
         return false;
     }

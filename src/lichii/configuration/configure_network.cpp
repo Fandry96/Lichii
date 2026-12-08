@@ -191,6 +191,11 @@ QString ConfigureNetwork::NetworkInterfaceNote() const {
         .arg(network_interface_missing);
 }
 
+QString ConfigureNetwork::ClockOverrideNote() {
+    return tr("Nextendo uses the Normal CPU clock and turns off Sync core speed, even offline. "
+              "Turn Nextendo off and restart the game to use your clock settings.");
+}
+
 void ConfigureNetwork::ShowNetworkInterfaces(const std::string& saved) {
     const auto interfaces = Network::GetAvailableNetworkInterfaces();
     const auto label = [](const Network::NetworkInterface& iface) {

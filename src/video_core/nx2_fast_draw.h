@@ -63,6 +63,9 @@ inline constexpr std::array<const char*, static_cast<size_t>(Reason::Count)> rea
 
 /// Read by every thread: on its own cache line, away from the serials the breaks bump.
 alignas(64) inline std::atomic<bool> g_enabled{true};
+/// Enabled while unlent draws run with full fast draws off: tracks only constant buffer binds and
+/// inline constant buffer device writes so BufferCache::BeginGraphicsUniforms keeps unchanged UBOs.
+alignas(64) inline std::atomic<bool> g_uniform_delta{false};
 
 /// Whether pipelines take their vertex input as dynamic state (VK_EXT_vertex_input_dynamic_state):
 /// then the vertex attribute formats are draw parameters, as only each attribute's type class is
@@ -78,6 +81,11 @@ inline std::atomic<bool> g_dynamic_vertex_streams{};
 /// latches it per draw (on the thread that draws) and starts with a full resolve when it turns on.
 [[nodiscard]] inline bool Enabled() {
     return g_enabled.load(std::memory_order_relaxed);
+}
+
+[[nodiscard]] inline bool UniformDeltaEnabled() {
+    return g_enabled.load(std::memory_order_relaxed) ||
+           g_uniform_delta.load(std::memory_order_relaxed);
 }
 
 /// Tests only.
@@ -147,6 +155,17 @@ inline void BeginMemoryChange() {
     g_changes_landing.fetch_add(1, std::memory_order_relaxed);
     // Visible before the bytes: a comparison that finds them finds the change landing too.
     std::atomic_thread_fence(std::memory_order_seq_cst);
+}
+
+/// Fast path for guest writes when full fast draws are disabled (e.g. unlent render follower):
+/// returns false without touching g_changes_landing or issuing a fence, and caller skips
+/// EndMemoryChange.
+[[nodiscard]] inline bool TryBeginMemoryChange() {
+    if (!Enabled()) [[likely]] {
+        return false;
+    }
+    BeginMemoryChange();
+    return true;
 }
 
 /// Once the change landed. `changed` false ends a BeginMemoryChange that changed nothing.
@@ -374,7 +393,7 @@ inline bool AppendRange(std::array<u64, Delta::MaxWrites>& begins,
 }
 
 inline void NoteBind(size_t stage, u32 slot) {
-    if (Enabled()) {
+    if (UniformDeltaEnabled()) {
         g_delta.binds[stage] |= 1U << slot;
     }
 }
@@ -390,7 +409,7 @@ inline void NoteConstantData(GPUVAddr begin, GPUVAddr end) {
 
 /// The device addresses [begin, end) that inline constant buffer data landed on.
 inline void NoteDeviceData(DAddr begin, DAddr end) {
-    if (Enabled()) {
+    if (UniformDeltaEnabled()) {
         Delta& delta = g_delta;
         delta.no_uniform_keeps |= AppendRange(delta.device_begin, delta.device_end,
                                               delta.num_device_writes, begin, end);

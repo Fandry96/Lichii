@@ -8,6 +8,7 @@
 #include <memory>
 #include <span>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 // Eden's Xbyak configuration (its hash maps): every translation unit must see the same one.
@@ -26,6 +27,8 @@ class TuringMacroJit {
 public:
     using Word = std::uint32_t;
     using Result = TuringMacroInterpreter::Result;
+
+    enum class EmitResult { Rejected, Accepted, FifoChanged };
 
     struct State {
         std::array<Word, 24> regs;
@@ -138,11 +141,19 @@ private:
         Read& read;
         Emit& emit;
         static bool CallEmit(State* state, Word method, Word value) {
-            const bool ok = static_cast<Thunks*>(state->user)->emit(method, value);
-            // MME_DMA_READ_FIFOED appends to the FIFO from inside the emit.
+            auto result = static_cast<Thunks*>(state->user)->emit(method, value);
+            if constexpr (std::is_same_v<decltype(result), EmitResult>) {
+                if (result != EmitResult::FifoChanged) {
+                    return result == EmitResult::Accepted;
+                }
+            }
             state->params = state->fifo->data();
             state->params_size = static_cast<Word>(state->fifo->size());
-            return ok;
+            if constexpr (std::is_same_v<decltype(result), EmitResult>) {
+                return true;
+            } else {
+                return result;
+            }
         }
         static Word CallRead(State* state, Word address) {
             return static_cast<Thunks*>(state->user)->read(address);

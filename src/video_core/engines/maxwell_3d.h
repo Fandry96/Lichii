@@ -3230,6 +3230,8 @@ public:
     /// EDEN_NX2_REG_BLOCK_VERIFY=1 also runs them one by one and compares.
     void WriteStateRegisters(Core::System& system, std::span<const u64, 4> flags,
                              std::span<const u64> writes, u32 last_break);
+    void WriteConstBufferBlock(Core::System& system, u16 slot_mask,
+                               const std::array<u8, 16>& slot_last, const u32* words, u32 count);
 
     /// GPU thread split with macros on its front half (gpu_split.h, EDEN_NX2_SPLIT=2), called by
     /// the front instead of CallMethod: runs macros and macro uploads against a copy of the
@@ -3443,17 +3445,24 @@ private:
     VideoCommon::Nx2FastDraw::DeviceSpans fast_draw_header_spans;
     VideoCommon::Nx2FastDraw::DeviceSpans fast_draw_sampler_spans;
 
-    /// The constant buffer WriteBoundConstantBuffer last translated, and the state it read.
+    /// The constant buffers WriteBoundConstantBuffer last translated, and the state they read.
     struct BoundConstantBuffer {
         GPUVAddr address{};
         u32 size{};
         u64 map_serial{};
+        u64 host_serial{};
         GPUVAddr tic{};
         u64 tic_size{};
         GPUVAddr tsc{};
         u64 tsc_size{};
         DAddr device{}; ///< 0: the general path writes its data
-    } bound_constant_buffer;
+        DAddr cached_page{~DAddr{0}};
+        u8* cached_page_ptr{};
+        bool checked_headers{};
+    };
+    static constexpr size_t BoundConstBufferSlots = 4;
+    std::array<BoundConstantBuffer, BoundConstBufferSlots> bound_constant_buffers{};
+    u32 bound_cb_next{};
 
     VideoCore::RasterizerInterface* rasterizer = nullptr;
 
@@ -3519,7 +3528,8 @@ private:
     // Split GPU thread, macros on the front (FrontCallMethod): the front's state, and whether
     // the front owns the macro code and bindings (the back thread then leaves them alone).
     struct FrontState;
-    FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
+    inline FrontState& Front(Core::System& system, VideoCommon::GpuSplit& split);
+    FrontState& FrontSlow(Core::System& system, VideoCommon::GpuSplit& split);
     void ReleaseFront();
     void FrontWrite(VideoCommon::GpuSplit& split, FrontState& state, u32 method, u32 argument,
                     bool is_last_call, bool from_macro);
@@ -3539,6 +3549,7 @@ private:
     void FrontVerify(VideoCommon::GpuSplit& split, FrontState& state);
     void FinishFrontMacro(Core::System& system);
     std::unique_ptr<FrontState> front;
+    u32 front_split_start{};
     bool front_macros{};
     // EDEN_NX2_SPLIT_VERIFY: the last SET_SHADOW_RAM_CONTROL writes each side saw (argument,
     // mode before, path), printed when the sides disagree.

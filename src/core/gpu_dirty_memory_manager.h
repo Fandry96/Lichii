@@ -52,7 +52,7 @@ public:
             std::scoped_lock lk(guard);
             pending = back_buffer;
             pending.insert(pending.end(), front_buffer.begin(), front_buffer.end());
-            const TransformAddress t = current.load(std::memory_order_acquire);
+            const TransformAddress t = current.load(std::memory_order_seq_cst);
             if (IsValid(t.address)) {
                 pending.push_back(t);
             }
@@ -133,7 +133,7 @@ private:
                 if (IsValid(tmp.address)) {
                     std::scoped_lock lk(guard);
                     back_buffer.emplace_back(tmp);
-                    current.exchange(t, std::memory_order_relaxed);
+                    current.exchange(t, std::memory_order_seq_cst);
                     CountCollect();
                     return;
                 }
@@ -144,7 +144,7 @@ private:
                 return;
             }
             tmp.mask |= t.mask;
-        } while (!current.compare_exchange_weak(original, tmp, std::memory_order_release,
+        } while (!current.compare_exchange_weak(original, tmp, std::memory_order_seq_cst,
                                                 std::memory_order_relaxed));
         CountCollect();
     }

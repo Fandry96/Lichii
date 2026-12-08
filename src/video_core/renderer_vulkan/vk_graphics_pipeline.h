@@ -302,6 +302,8 @@ public:
         /// The buffer commands, played on GPURender as the draw's stamp.
         VideoCommon::CommandArena commands;
         u64 stamp{};
+        /// When non-zero, enabled vertex buffer slots to rebind on a new command buffer epoch.
+        u32 ensure_vertex_mask{};
     };
     /// Per stage, the constant buffers the back reads handles and storage buffer descriptors
     /// from (all of them where a handle is computed at draw time).

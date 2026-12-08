@@ -75,6 +75,18 @@ private:
     ComputePassDescriptorQueue& descriptor_queue;
 };
 
+class DepthStencilPackPass final : public ComputePass {
+public:
+    DepthStencilPackPass(const Device& device, Scheduler& scheduler,
+                         DescriptorPool& descriptor_pool, ComputePassDescriptorQueue& queue);
+    void Pack(VkBuffer buffer, VkDeviceSize depth_offset, VkDeviceSize stencil_offset,
+              VkDeviceSize texels, bool float_depth, bool stencil_low);
+
+private:
+    Scheduler& scheduler;
+    ComputePassDescriptorQueue& descriptor_queue;
+};
+
 class Uint8Pass final : public ComputePass {
 public:
     explicit Uint8Pass(const Device& device_, Scheduler& scheduler_,

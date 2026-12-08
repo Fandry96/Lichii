@@ -63,6 +63,18 @@ if (LICHII_TESTS)
     target_include_directories(game_list_scan_cache_tests PRIVATE ..)
     target_link_libraries(game_list_scan_cache_tests PRIVATE Qt6::Core)
     add_test(NAME game_list_scan_cache_tests COMMAND game_list_scan_cache_tests)
+
+    add_executable(game_list_worker_tests
+        ../../tools/integration/game_list_worker_test.cpp)
+    target_include_directories(game_list_worker_tests PRIVATE ..)
+    target_link_libraries(game_list_worker_tests PRIVATE qt_common core frontend_common
+        video_core Qt6::Widgets zstd::zstd ${PLATFORM_LIBRARIES})
+    if (NOT MSVC)
+        target_compile_options(game_list_worker_tests PRIVATE
+            -Wno-unused-variable -Wno-missing-field-initializers)
+    endif()
+    add_test(NAME game_list_worker_tests COMMAND game_list_worker_tests)
+    set_tests_properties(game_list_worker_tests PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
 endif()
 
 if (UNIX)

@@ -192,12 +192,12 @@ struct GPU::Impl {
 
     /// Request a host GPU memory flush from the CPU.
     template <typename Func>
-    [[nodiscard]] u64 RequestSyncOperation(Func&& action) {
+    [[nodiscard]] u64 RequestSyncOperation(Func&& action, bool needs_render_sync = true) {
         std::unique_lock lck{sync_request_mutex};
         if (sync_requests_dropped) {
             return 0;
         }
-        sync_requests.emplace_back(std::forward<Func>(action));
+        sync_requests.push_back(SyncRequest{std::forward<Func>(action), needs_render_sync});
         const u64 fence = ++last_sync_fence;
         requested_sync_fence.store(fence, std::memory_order_release);
         return fence;
@@ -235,6 +235,10 @@ struct GPU::Impl {
 
     /// Tick pending requests within the GPU.
     bool HasSyncRequests() {
+        if (requested_sync_fence.load(std::memory_order_acquire) ==
+            current_sync_fence.load(std::memory_order_acquire)) {
+            return false;
+        }
         std::scoped_lock lck{sync_request_mutex};
         return !sync_requests_dropped && !sync_requests.empty();
     }
@@ -274,11 +278,23 @@ struct GPU::Impl {
             sync_requests.pop_front();
             lck.unlock();
             try {
-                if (VideoCommon::GpuSplit::OnBackThread()) {
-                    VideoCommon::GpuSplit::Get().WaitRender();
+                if (request.needs_render_sync) {
+                    if (VideoCommon::GpuSplit::LendsToRender()) {
+                        VideoCommon::GpuSplit::Get().LendRender([&] {
+                            VideoCommon::Nx2FastDraw::Break(
+                                VideoCommon::Nx2FastDraw::Reason::TickWork);
+                            request.action();
+                        });
+                    } else {
+                        if (VideoCommon::GpuSplit::OnBackThread()) {
+                            VideoCommon::GpuSplit::Get().WaitRender();
+                        }
+                        VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::TickWork);
+                        request.action();
+                    }
+                } else {
+                    request.action();
                 }
-                VideoCommon::Nx2FastDraw::Break(VideoCommon::Nx2FastDraw::Reason::TickWork);
-                request();
             } catch (const std::exception& e) {
                 FailSyncRequests(e.what());
                 return;
@@ -494,6 +510,9 @@ struct GPU::Impl {
                 free_swap_counters.pop_front();
             }
         }
+        // Registering syncpoint waits touches only Host1x::SyncpointManager and does not need
+        // GPURender to drain; if a fence is already reached, CompositeOnOwner queues the present
+        // back with needs_render_sync = true.
         pending_composite_fence = RequestSyncOperation(
             [this, current_request_counter, num_fences, composite_layers = std::move(layers),
              composite_fences = std::move(fences), done = std::move(on_composited)] {
@@ -516,7 +535,8 @@ struct GPU::Impl {
                     syncpoint_manager.RegisterGuestAction(composite_fences[i].id,
                                                           composite_fences[i].value, executer);
                 }
-            });
+            },
+            num_fences == 0);
         if (pending_composite_fence != 0) {
             gpu_thread.TickGPU(is_async);
         }
@@ -594,7 +614,11 @@ struct GPU::Impl {
 
     std::condition_variable sync_cv;
 
-    std::list<std::function<void()>> sync_requests;
+    struct SyncRequest {
+        std::function<void()> action;
+        bool needs_render_sync{true};
+    };
+    std::list<SyncRequest> sync_requests;
     std::atomic<u64> current_sync_fence{};
     std::atomic<u64> requested_sync_fence{}; ///< last_sync_fence, for TickWork without the mutex
     std::atomic<AmpereAnchor> ampere_anchor{};

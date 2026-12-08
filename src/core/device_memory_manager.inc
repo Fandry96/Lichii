@@ -836,9 +836,11 @@ void DeviceMemoryManager<Traits>::UpdatePagesCachedCountNoLock(DAddr addr, size_
     // (writes to unwatched pages tell no one), from before its count changes until its
     // protection does.
     bool watch_changed = false;
-    VideoCommon::Nx2FastDraw::BeginMemoryChange();
+    const bool mem_change = VideoCommon::Nx2FastDraw::TryBeginMemoryChange();
     SCOPE_EXIT {
-        VideoCommon::Nx2FastDraw::EndMemoryChange(watch_changed);
+        if (mem_change) {
+            VideoCommon::Nx2FastDraw::EndMemoryChange(watch_changed);
+        }
     };
     std::atomic_thread_fence(std::memory_order_acquire);
     const size_t page_end = Common::DivCeil(addr + size, Memory::LICHII_PAGESIZE);

@@ -35,7 +35,8 @@ bool ClientFrame() {
 #ifdef Q_OS_MACOS
     return false;
 #else
-    static const bool client = !UISettings::values.system_title_bar.GetValue();
+    static const bool client =
+        !UISettings::values.system_title_bar.GetValue() && !UISettings::ClassicWindow();
     return client;
 #endif
 }

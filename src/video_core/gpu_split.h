@@ -297,6 +297,8 @@ public:
         WaitForIdle,    ///< EDEN_NX2_RENDER_POST_WFI: a wait for idle with no query sync owed
         FenceReport,    ///< EDEN_NX2_RENDER_POST_FENCE_REPORT: a fence-flagged payload report
         ListWords,      ///< EDEN_NX2_RENDER_LIST_WORDS_E: a list word snapshot or owed word copy
+        PayloadWrite,   ///< Immediate payload release posted to GPURender when behind
+        BindChannel,    ///< Render-side channel switch posted to GPURender
         Count,
     };
     /// Why a fence the back could post was lent (EDEN_NX2_RENDER_POST_FENCE).
@@ -342,6 +344,9 @@ public:
     [[nodiscard]] static bool SoftReleasesOnBack() {
         return on_back_thread && instance.soft_release_e;
     }
+    [[nodiscard]] bool SoftReleasesEnabled() const noexcept {
+        return soft_release_e;
+    }
     void NoteSoftRelease() {
         ++soft_releases;
     }
@@ -351,11 +356,13 @@ public:
     [[nodiscard]] static bool PayloadsOnBack() {
         return on_back_thread && instance.payload_e;
     }
-    enum class PayloadWrite : u8 { OnBack, LentBehind, LentDownload };
+    enum class PayloadWrite : u8 { OnBack, Posted, LentBehind, LentDownload };
     void NotePayloadOnBack(PayloadWrite where) {
         switch (where) {
         case PayloadWrite::OnBack:
             ++payloads.written;
+            break;
+        case PayloadWrite::Posted:
             break;
         case PayloadWrite::LentBehind:
             ++payloads.behind;
@@ -616,7 +623,21 @@ public:
     enum class Writer : u8 { Word, Block, ConstantData, Payload, Gather, Count };
     void StampWrite(DAddr device_addr, u64 size, Writer writer) {
         if (Guarding()) [[unlikely]] {
+            const u64 first_page = device_addr >> 12;
+            const u64 last_page = (device_addr + (std::max)(size, u64{1}) - 1) >> 12;
+            const u64 seq = render_follower->Pushed();
+            if (first_page == last_page && first_page == last_stamp_page &&
+                seq == last_stamp_seq && writer == last_stamp_writer) [[likely]] {
+                return;
+            }
             Stamp(device_addr, size, writer);
+            if (first_page == last_page) {
+                last_stamp_page = first_page;
+                last_stamp_seq = seq;
+                last_stamp_writer = writer;
+            } else {
+                last_stamp_page = ~u64{0};
+            }
         }
     }
     /// GPURender reading guest memory for an unlent draw (image uploads): bytes the back wrote
@@ -821,6 +842,9 @@ public:
     /// anywhere. Port of Damfortx's state blocks (76548f0bf1), after #717's StateDelta.
     void StateWrite(Tegra::Engines::EngineInterface* engine, u32 method, u32 value,
                     std::array<u8, 2> flags, bool breaks, bool anywhere) {
+        if (cb_count != 0) [[unlikely]] {
+            FlushCbDataSlow();
+        }
         if (engine != state_engine || state_count == MaxStateWrites) {
             FlushState();
             state_engine = engine;
@@ -834,6 +858,33 @@ public:
             state_breaks = true;
         }
         state_anywhere = state_anywhere || anywhere;
+    }
+
+    /// Consecutive Maxwell3D const_buffer.buffer[0..15] writes from the front (not in replay),
+    /// coalesced into one CbData entry (WriteConstBufferBlock) and one NoteWrite on flush.
+    void CbDataWrite(Tegra::Engines::EngineInterface* engine, Tegra::MemoryManager& memory,
+                     u32 slot, GPUVAddr gpu_addr, u32 value, bool anywhere) {
+        if (state_count != 0) [[unlikely]] {
+            FlushStateSlow();
+        }
+        if (cb_count != 0 &&
+            (engine != cb_engine || cb_count == MaxCbWords ||
+             gpu_addr != cb_start_addr + u64{cb_count} * sizeof(u32))) {
+            FlushCbDataSlow();
+        }
+        if (cb_count == 0) {
+            cb_engine = engine;
+            cb_memory = &memory;
+            cb_start_addr = gpu_addr;
+            cb_slot_mask = 0;
+            cb_anywhere = anywhere;
+        } else {
+            cb_anywhere = cb_anywhere || anywhere;
+        }
+        const u32 idx = cb_count++;
+        cb_words[idx] = value;
+        cb_slot_mask |= static_cast<u16>(1u << slot);
+        cb_slot_last[slot] = static_cast<u8>(idx);
     }
 
     /// Defer flag: the call doesn't end fast draw reuse (nx2_fast_draw.h).
@@ -922,7 +973,7 @@ public:
     /// runs its idle hook (the deferred submit) and sleeps now instead of spinning for more, as it
     /// did when every poll drained (Drain asks for the hook), but without the wait.
     void SettleIdleBack() {
-        if (state_count != 0) {
+        if (state_count != 0 || cb_count != 0) {
             Publish();
             return;
         }
@@ -963,9 +1014,16 @@ public:
     void NoteWriter() {
         last_writer_position = write_position;
     }
+    /// Placed compute SSBO or copy destination range: avoids stalling unrelated command lists.
+    void NotePlacedWriter(DAddr device_begin, u64 size);
+    void NotePlacedWriter(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// Waits until the back executed the compute and copy work sent so far (not what came after).
     /// Returns whether any of it was still queued.
     bool WaitForWriters();
+    /// Waits for unplaced writers plus any placed writer overlapping [address, address + size).
+    bool WaitForListCopyWriters(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
+    /// Waits for synced unplaced writers plus any synced placed writer overlapping [address, address + size).
+    bool WaitForSyncedListWrites(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size);
     /// A host-level wait was just sent (a syncpoint acquire, a host WFI, a GP entry with its sync
     /// bit; semaphore acquires drain, or note it when a release still queued meets them): the
     /// guest's GPU work before it is complete before the commands after it are fetched.
@@ -1156,6 +1214,8 @@ private:
         Call,   ///< Bits 8-31 payload size in words; word 1 thunk, then the payload
         State,  ///< Bits 8-23 last method that breaks, 32-63 count; flag HasBreak; words 1-4
                 ///< dirty flags; then (method | value << 32) per write (StateWrite)
+        CbData, ///< Bits 16-31 slot mask, 32-63 word count; words 1-2 last word idx per slot;
+                ///< then count u32 constant buffer words (CbDataWrite)
     };
     static constexpr u64 IsLast = 1 << 4;
     static constexpr u64 HasSegment = 1 << 5;
@@ -1233,13 +1293,17 @@ private:
                                  static_cast<size_t>(payload[function_words])});
     }
 
-    /// Sends the state writes gathered so far (before any other entry, publish or wait).
+    /// Sends the state or constant-buffer writes gathered so far (before any other entry, publish or wait).
     void FlushState() {
-        if (state_count != 0) {
+        if (state_count != 0) [[unlikely]] {
             FlushStateSlow();
+        }
+        if (cb_count != 0) [[unlikely]] {
+            FlushCbDataSlow();
         }
     }
     void FlushStateSlow();
+    void FlushCbDataSlow();
 
     /// Room for an entry of `words` at the write position (never across the ring's end).
     u64* Reserve(size_t words) {
@@ -1383,6 +1447,29 @@ private:
     bool state_anywhere{};
     std::array<u64, StateFlagWords> state_flags{};
     std::array<u64, MaxStateWrites> state_writes{};
+    /// Placed compute/copy destination ranges (NotePlacedWriter) in flight on the back.
+    static constexpr size_t MaxPlacedWriters = 2048;
+    static constexpr size_t PlacedWritersMask = MaxPlacedWriters - 1;
+    struct PlacedWriter {
+        DAddr begin{};
+        DAddr end{};
+        u64 position{};
+    };
+    u64 PlacedWritersTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size,
+                            u64 max_position);
+    u64 placed_head{};
+    u64 placed_tail{};
+    std::array<PlacedWriter, MaxPlacedWriters> placed_writers{};
+    /// Consecutive const_buffer.buffer[0..15] writes being gathered (CbDataWrite).
+    static constexpr u32 MaxCbWords = 64;
+    Tegra::Engines::EngineInterface* cb_engine{};
+    Tegra::MemoryManager* cb_memory{};
+    GPUVAddr cb_start_addr{};
+    u32 cb_count{};
+    u16 cb_slot_mask{};
+    bool cb_anywhere{};
+    std::array<u8, 16> cb_slot_last{};
+    std::array<u32, MaxCbWords> cb_words{};
 
     // Back side, in its own block.
     alignas(128) Tegra::Engines::EngineInterface* back_engine{};
@@ -1549,6 +1636,9 @@ private:
     u64 idle_post_count{};
     /// Device page and the back's packet count when it wrote there (CheckRenderRead), hashed.
     std::unique_ptr<std::atomic<u64>[]> stamps;
+    u64 last_stamp_page{~u64{0}};
+    u64 last_stamp_seq{~u64{0}};
+    Writer last_stamp_writer{Writer::Count};
     void LogUnlend() const;
     /// Must be 0: uses of GPURender's objects on the back, and of the back's on GPURender
     /// outside a lent call.

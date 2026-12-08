@@ -52,13 +52,14 @@ struct Launcher::BackdropScene {
     QColor scrim;
 };
 
-Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* placeholder,
+Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* placeholder_,
                    RunningTitleBar* running_title_, const PlayTime::PlayTimeManager& playtime_,
                    LauncherActions actions, QWidget* parent)
     : QWidget(parent), owner(window), games(games_), running_title(running_title_),
       playtime(playtime_), hero(new Hero(this)),
       library(new LibraryHeader(actions.grid, actions.list, actions.artwork_size, this)),
-      library_stack(new QStackedLayout), pin_menu(new QAction(tr("Show menu bar\tAlt"), this)) {
+      library_stack(new QStackedLayout), placeholder(placeholder_),
+      pin_menu(new QAction(tr("Show menu bar\tAlt"), this)) {
     setObjectName(QStringLiteral("spotlightLauncher"));
     setAttribute(Qt::WA_OpaquePaintEvent);
     backdrop_pool.setMaxThreadCount(1);
@@ -124,7 +125,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
     column->addWidget(hero, 1);
     library_stack->addWidget(placeholder);
     library_stack->addWidget(games);
-    placeholder->setContentsMargins(0, GameGrid::HeaderOverlap, 0, 0);
+    placeholder_->setContentsMargins(0, GameGrid::HeaderOverlap, 0, 0);
     auto* library_body = new QVBoxLayout;
     library_body->setContentsMargins(0, library->minimumHeight() - GameGrid::HeaderOverlap, 0, 0);
     library_body->addLayout(library_stack);
@@ -191,11 +192,28 @@ void Launcher::SetInlineFullscreen(bool fullscreen) {
     UpdateChrome();
 }
 
+void Launcher::AttachLibrary() {
+    if (library_stack->indexOf(placeholder) < 0) {
+        library_stack->insertWidget(0, placeholder);
+    }
+    if (library_stack->indexOf(games) < 0) {
+        library_stack->insertWidget(1, games);
+    }
+    SetLibraryAvailable(library_available);
+}
+
+void Launcher::SetMenuBarForced(bool forced) {
+    menu_forced = forced;
+    UpdateChrome();
+}
+
 void Launcher::UpdateChrome() {
     if constexpr (HiddenMenuBar) {
-        running_title->setVisible(inline_emulation && !inline_fullscreen);
+        // The old window keeps the game's menus in its menu bar alone.
+        running_title->setVisible(inline_emulation && !inline_fullscreen &&
+                                  !UISettings::ClassicWindow());
         owner->menuBar()->setVisible(!inline_fullscreen &&
-                                     (pin_menu->isChecked() || temporary_menu));
+                                     (pin_menu->isChecked() || temporary_menu || menu_forced));
         if (edges) {
             edges->setGeometry(owner->rect());
             edges->setVisible(!inline_fullscreen && !owner->isFullScreen() &&
@@ -270,6 +288,13 @@ bool Launcher::eventFilter(QObject* watched, QEvent* event) {
 }
 
 void Launcher::UpdateSelection(const QModelIndex& game, int count) {
+    if (!isVisible()) {
+        selection_pending = true;
+        pending_game = game;
+        pending_count = count;
+        return;
+    }
+    selection_pending = false;
     if (!game.isValid() && showing_game && games->IsPopulating()) {
         return;
     }
@@ -281,7 +306,8 @@ void Launcher::UpdateSelection(const QModelIndex& game, int count) {
     }
     const u64 id = game.data(GameListItemPath::ProgramIdRole).toULongLong();
     if (game.isValid()) {
-        hero->SetGame(title, Lichii::PlatformOf(game), playtime.GetPlayTime(id), id);
+        hero->SetGame(title, Lichii::PlatformOf(game), playtime.GetPlayTime(id), id,
+                      game.data(GameListItemPath::VersionRole).toString());
     } else {
         hero->SetEmpty(library_available, count == 0 && !games->IsPopulating());
     }
@@ -441,6 +467,9 @@ void Launcher::changeEvent(QEvent* event) {
 
 bool Launcher::event(QEvent* event) {
     const bool result = QWidget::event(event);
+    if (event->type() == QEvent::Show && selection_pending) {
+        UpdateSelection(pending_game, pending_count);
+    }
     if (event->type() == QEvent::Polish) {
         // The style sheet's transparent background clears this, but the backdrop covers every
         // pixel, so nothing behind the launcher needs painting.

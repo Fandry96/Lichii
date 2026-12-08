@@ -349,6 +349,7 @@ public:
         VkExtent2D extent{};
     } temporal_history;
 
+    std::optional<DepthStencilPackPass> depth_stencil_pack_pass;
     std::optional<ASTCDecoderPass> astc_decoder_pass;
     std::optional<BcEncoderPass> bc_encoder_pass;
     std::optional<AstcBcPass> astc_bc_pass;
@@ -648,6 +649,8 @@ public:
     void DownloadMemory(const StagingBufferRef& map,
                         std::span<const VideoCommon::BufferImageCopy> copies);
 
+    [[nodiscard]] bool CanPackDepthStencil() const;
+
     void AllocateComputeUnswizzleImage();
 
     [[nodiscard]] VkImage Handle() const noexcept {
@@ -726,6 +729,8 @@ public:
     friend class BlockLinearUnswizzle3DPass;
 
 private:
+    [[nodiscard]] VkFormat PackedDepthStencilHostFormat() const;
+
     bool BlitScaleHelper(bool scale_up);
 
     bool NeedsScaleHelper() const;

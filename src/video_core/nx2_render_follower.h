@@ -33,7 +33,8 @@ namespace VideoCommon {
 class Nx2RenderFollower {
 public:
     static constexpr std::chrono::nanoseconds DefaultSpin = std::chrono::microseconds{30};
-    static constexpr size_t DefaultBytes = size_t{1} << 20;
+    static constexpr std::chrono::nanoseconds DefaultRenderSpin = std::chrono::microseconds{4};
+    static constexpr size_t DefaultBytes = size_t{4} << 20;
     static constexpr size_t Align = 16;
 
     enum class Kind : u8 { Pad, Packet, Lent, Stop };
@@ -55,8 +56,10 @@ public:
     /// With "ahead" E may post while earlier packets are unplayed; without it a post first waits
     /// for the packet before it, as the single slot did.
     explicit Nx2RenderFollower(std::chrono::nanoseconds spin_ = DefaultSpin, bool ahead_ = false,
-                               size_t bytes = DefaultBytes)
-        : capacity{bytes}, slots{bytes / sizeof(Header) + 1}, spin{spin_}, ahead{ahead_},
+                               size_t bytes = DefaultBytes,
+                               std::chrono::nanoseconds render_spin_ = DefaultRenderSpin)
+        : capacity{bytes}, slots{bytes / sizeof(Header) + 1}, engine_spin{spin_},
+          render_spin{render_spin_}, ahead{ahead_},
           ring{std::make_unique<Block[]>(bytes / Align)},
           positions{std::make_unique<u64[]>(slots)} {
         ASSERT(bytes % sizeof(Header) == 0 && bytes >= 2 * sizeof(Header));
@@ -128,7 +131,7 @@ public:
             std::memcpy(&header, at, sizeof(header));
             if (header.kind == Kind::Pad) {
                 read_at += header.bytes;
-                freed.store(read_at, std::memory_order_release);
+                freed.store(read_at, std::memory_order_seq_cst);
                 WakeEngine();
                 continue;
             }
@@ -223,7 +226,7 @@ private:
             const Header header{static_cast<u32>(pad), Kind::Pad, 0, 0, nullptr};
             std::memcpy(Base() + offset, &header, sizeof(header));
             write += pad;
-            sent.store(write, std::memory_order_release);
+            sent.store(write, std::memory_order_seq_cst);
             WakeRender();
             ++wraps;
         }
@@ -248,7 +251,7 @@ private:
         max_depth = depth > max_depth ? depth : max_depth;
         // The position before the count: Floor reads it after an acquire of the count.
         sent_packets.store(number, std::memory_order_release);
-        sent.store(write, std::memory_order_release);
+        sent.store(write, std::memory_order_seq_cst);
         WakeRender();
     }
 
@@ -264,7 +267,7 @@ private:
         if (ready()) {
             return Waited::No;
         }
-        if (Poll(ready)) {
+        if (Poll(ready, engine_spin)) {
             return Waited::Polled;
         }
         e_waiting.store(true, std::memory_order_seq_cst);
@@ -282,11 +285,10 @@ private:
 
     void RenderWait() {
         const auto ready = [&] { return sent.load(std::memory_order_acquire) != read_at; };
-        if (Poll(ready)) {
+        if (Poll(ready, render_spin)) {
             return;
         }
         r_sleeping.store(true, std::memory_order_seq_cst);
-        std::atomic_thread_fence(std::memory_order_seq_cst);
         const u32 seen = r_wake.load(std::memory_order_seq_cst);
         if (!ready()) {
             r_wake.wait(seen, std::memory_order_seq_cst);
@@ -295,7 +297,6 @@ private:
     }
 
     void WakeRender() {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
         if (r_sleeping.load(std::memory_order_seq_cst)) {
             r_wake.fetch_add(1, std::memory_order_seq_cst);
             r_wake.notify_one();
@@ -303,7 +304,6 @@ private:
     }
 
     void WakeEngine() {
-        std::atomic_thread_fence(std::memory_order_seq_cst);
         if (e_waiting.load(std::memory_order_seq_cst)) {
             e_wake.fetch_add(1, std::memory_order_seq_cst);
             e_wake.notify_one();
@@ -324,11 +324,11 @@ private:
 
     /// Whether "ready" turned true within the spin.
     template <typename Ready>
-    bool Poll(Ready&& ready) const {
-        if (spin.count() <= 0) {
+    bool Poll(Ready&& ready, std::chrono::nanoseconds duration) const {
+        if (duration.count() <= 0) {
             return ready();
         }
-        const auto deadline = std::chrono::steady_clock::now() + spin;
+        const auto deadline = std::chrono::steady_clock::now() + duration;
         for (;;) {
             for (u32 i = 0; i < 64; ++i) {
                 if (ready()) {
@@ -344,7 +344,8 @@ private:
 
     const size_t capacity;
     const size_t slots;
-    const std::chrono::nanoseconds spin;
+    const std::chrono::nanoseconds engine_spin;
+    const std::chrono::nanoseconds render_spin;
     const bool ahead;
     std::unique_ptr<Block[]> ring;
     /// The ring position of packet n at n % slots: fewer than "slots" packets fit in the ring.
