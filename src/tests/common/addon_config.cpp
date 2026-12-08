@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <utility>
 #include <catch2/catch_test_macros.hpp>
 #include "common/settings.h"
@@ -233,6 +234,38 @@ TEST_CASE("Mod Set names round-trip slashes, backslashes, quotes, and percents l
     CHECK(loaded[1].name == "Fast/Safe");
     const std::vector<std::string> expected_second{"100% Speed\\Alt", DynamicFps};
     CHECK(loaded[1].disabled_addons == expected_second);
+}
+
+TEST_CASE("Mod Set disabled add-ons keep leading and trailing whitespace",
+          "[addon_config]") {
+    AddonSettingsScope scope;
+    AddonConfig config;
+
+    CHECK(Common::EncodeModSetConfigName(" HD Pack ") == "%20HD Pack%20");
+    CHECK(Common::EncodeModSetConfigName("\tTabbed\t") == "%09Tabbed%09");
+    CHECK(Common::EncodeModSetConfigName("Inner  Spaces") == "Inner  Spaces");
+    CHECK(Common::DecodeModSetConfigName("%20HD Pack%20") == " HD Pack ");
+
+    const std::string padded_mod{" HD Pack "};
+    const std::string tabbed_mod{"\tTabbed\t"};
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Padded Set",
+                         {padded_mod, tabbed_mod});
+
+    for (int i = 0; i < 2; ++i) {
+        config.SaveModSetValues();
+        const auto saved = config.Serialize();
+        Settings::values.mod_sets.clear();
+        config.Load(saved);
+
+        REQUIRE(Settings::values.mod_sets.contains(OcarinaTitleId));
+        const auto& loaded = Settings::values.mod_sets.at(OcarinaTitleId);
+        REQUIRE(loaded.size() == 1);
+        CHECK(loaded[0].name == "Padded Set");
+        const auto& disabled = loaded[0].disabled_addons;
+        REQUIRE(disabled.size() == 2);
+        CHECK(std::find(disabled.begin(), disabled.end(), padded_mod) != disabled.end());
+        CHECK(std::find(disabled.begin(), disabled.end(), tabbed_mod) != disabled.end());
+    }
 }
 
 TEST_CASE("Mod set matching tolerates removed mods no longer present in the UI", "[addon_config]") {
