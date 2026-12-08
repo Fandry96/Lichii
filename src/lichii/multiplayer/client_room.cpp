@@ -17,6 +17,8 @@
 #include "common/logging.h"
 #include "common/room_mod_manifest.h"
 #include "common/settings.h"
+#include "core/core.h"
+#include "core/file_sys/registered_cache.h"
 #include "network/announce_multiplayer_session.h"
 #include "ui_client_room.h"
 #include "qt_common/game_list/game_list_p.h"
@@ -122,18 +124,34 @@ void ClientRoomWindow::UpdateView() {
                                    .arg(memberlist.size())
                                    .arg(information.member_slots);
             QString mod_tooltip;
-            if (!information.mod_list.empty()) {
+            if (!information.mod_list.empty() || information.mod_list_truncated) {
                 const u64 game_id = information.preferred_game.id;
-                const auto disabled_it = Settings::values.disabled_addons.find(game_id);
-                const std::span<const std::string> disabled =
-                    disabled_it != Settings::values.disabled_addons.end()
-                        ? std::span<const std::string>{disabled_it->second}
-                        : std::span<const std::string>{};
+                std::optional<u64> parent_id;
+                if (const auto* mp_state = qobject_cast<MultiplayerState*>(parentWidget())) {
+                    parent_id =
+                        mp_state->GetSystem().GetContentProvider().GetParentApplicationId(game_id);
+                }
+                std::vector<std::string> disabled;
+                if (const auto disabled_it = Settings::values.disabled_addons.find(game_id);
+                    disabled_it != Settings::values.disabled_addons.end()) {
+                    disabled.insert(disabled.end(), disabled_it->second.begin(),
+                                    disabled_it->second.end());
+                }
+                if (parent_id.has_value() && *parent_id != game_id) {
+                    if (const auto parent_it = Settings::values.disabled_addons.find(*parent_id);
+                        parent_it != Settings::values.disabled_addons.end()) {
+                        disabled.insert(disabled.end(), parent_it->second.begin(),
+                                        parent_it->second.end());
+                    }
+                }
+                bool local_truncated = false;
                 const auto local_mods = Common::RoomModManifest::CollectActiveGameMods(
                     Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game_id, disabled,
-                    Settings::values.online_service_redirect.GetValue());
-                const auto diff =
-                    Common::RoomModManifest::CompareMods(information.mod_list, local_mods);
+                    Settings::values.online_service_redirect.GetValue(), parent_id,
+                    &local_truncated);
+                const auto diff = Common::RoomModManifest::CompareMods(
+                    information.mod_list, local_mods, information.mod_list_truncated,
+                    local_truncated);
 
                 auto join_names = [](const std::vector<std::string>& items) {
                     QStringList list;
@@ -147,17 +165,36 @@ void ClientRoomWindow::UpdateView() {
                 if (diff.status == Common::RoomModManifest::CompatibilityStatus::Compatible) {
                     subtitle += tr(" · Mods match (%1)").arg(diff.matched.size());
                     mod_tooltip = tr("Active room mods: %1").arg(join_names(information.mod_list));
+                } else if (diff.status ==
+                           Common::RoomModManifest::CompatibilityStatus::Incomplete) {
+                    subtitle += tr(" · Mods incomplete (>%1 mods)")
+                                    .arg(Common::RoomModManifest::kMaxRoomMods);
+                    mod_tooltip =
+                        tr("Room mods (%1%2): %3\nManifest truncated at %4 mods — cannot verify "
+                           "full compatibility.")
+                            .arg(information.mod_list.size())
+                            .arg(information.mod_list_truncated ? QStringLiteral("+") : QString())
+                            .arg(join_names(information.mod_list))
+                            .arg(Common::RoomModManifest::kMaxRoomMods);
                 } else {
                     subtitle += tr(" · Mod mismatch (%1 missing, %2 extra)")
                                     .arg(diff.missing.size())
                                     .arg(diff.extra.size());
                     QStringList details;
-                    details << tr("Room mods: %1").arg(join_names(information.mod_list));
+                    details << tr("Room mods (%1%2): %3")
+                                   .arg(information.mod_list.size())
+                                   .arg(information.mod_list_truncated ? QStringLiteral("+")
+                                                                       : QString())
+                                   .arg(join_names(information.mod_list));
                     if (!diff.missing.empty()) {
                         details << tr("Missing locally: %1").arg(join_names(diff.missing));
                     }
                     if (!diff.extra.empty()) {
                         details << tr("Extra local mods: %1").arg(join_names(diff.extra));
+                    }
+                    if (diff.truncated) {
+                        details << tr("Note: mod list was truncated at %1 mods.")
+                                       .arg(Common::RoomModManifest::kMaxRoomMods);
                     }
                     mod_tooltip = details.join(QLatin1Char('\n'));
                 }

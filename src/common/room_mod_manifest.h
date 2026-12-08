@@ -5,6 +5,7 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
@@ -22,27 +23,36 @@ enum class CompatibilityStatus {
     NoModsAdvertised,
     Compatible,
     Mismatch,
+    Incomplete, ///< Either manifest was truncated past kMaxRoomMods, so full match cannot be proven.
 };
 
 struct CompatibilityDiff {
     CompatibilityStatus status{CompatibilityStatus::NoModsAdvertised};
+    bool truncated{false};
     std::vector<std::string> matched;
     std::vector<std::string> missing; ///< Advertised by room, absent locally.
     std::vector<std::string> extra;   ///< Active locally, not advertised by room.
 };
 
 /// Sanitizes, deduplicates (case-insensitively), sorts, and bounds a list of mod names
-/// for safe network advertisement and display.
-[[nodiscard]] std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods);
+/// for safe network advertisement and display. Sets `*out_truncated` to true if distinct
+/// entries were discarded to enforce `kMaxRoomMods`.
+[[nodiscard]] std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods,
+                                                       bool* out_truncated = nullptr);
 
 /// Enumerates active (non-disabled) mod folders and root `cheat_*` files for `title_id`
-/// under `<load_dir>/<TITLE_ID>/`.
+/// (and optional `parent_title_id` for child programs) under `<load_dir>/<TITLE_ID>/`.
+/// Sets `*out_truncated` to true if more than `kMaxRoomMods` distinct active mods were found.
 [[nodiscard]] std::vector<std::string> CollectActiveGameMods(
     const std::filesystem::path& load_dir, u64 title_id,
-    std::span<const std::string> disabled_addons, bool online_service_redirect_enabled = true);
+    std::span<const std::string> disabled_addons, bool online_service_redirect_enabled = true,
+    std::optional<u64> parent_title_id = std::nullopt, bool* out_truncated = nullptr);
 
 /// Compares a room's advertised mods against the local player's active mods (case-insensitively).
+/// Never reports `Compatible` if either manifest was truncated.
 [[nodiscard]] CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
-                                            std::span<const std::string> local_mods);
+                                            std::span<const std::string> local_mods,
+                                            bool room_truncated = false,
+                                            bool local_truncated = false);
 
 } // namespace Common::RoomModManifest

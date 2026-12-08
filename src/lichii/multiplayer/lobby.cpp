@@ -19,6 +19,7 @@
 #include "common/room_mod_manifest.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/file_sys/registered_cache.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/internal_network/network_interface.h"
 #include "lichii/game/artwork_image.h"
@@ -394,18 +395,29 @@ void Lobby::OnRefreshLobby() {
             first_item->appendRow(
                 new LobbyItemDescription(QString::fromStdString(room.information.description)));
         }
-        if (!room.information.mod_list.empty()) {
+        if (!room.information.mod_list.empty() || room.information.mod_list_truncated) {
             const u64 game_id = room.information.preferred_game.id;
-            const auto disabled_it = Settings::values.disabled_addons.find(game_id);
-            const std::span<const std::string> disabled =
-                disabled_it != Settings::values.disabled_addons.end()
-                    ? std::span<const std::string>{disabled_it->second}
-                    : std::span<const std::string>{};
+            const auto parent_id = system.GetContentProvider().GetParentApplicationId(game_id);
+            std::vector<std::string> disabled;
+            if (const auto disabled_it = Settings::values.disabled_addons.find(game_id);
+                disabled_it != Settings::values.disabled_addons.end()) {
+                disabled.insert(disabled.end(), disabled_it->second.begin(),
+                                disabled_it->second.end());
+            }
+            if (parent_id.has_value() && *parent_id != game_id) {
+                if (const auto parent_it = Settings::values.disabled_addons.find(*parent_id);
+                    parent_it != Settings::values.disabled_addons.end()) {
+                    disabled.insert(disabled.end(), parent_it->second.begin(),
+                                    parent_it->second.end());
+                }
+            }
+            bool local_truncated = false;
             const auto local_mods = Common::RoomModManifest::CollectActiveGameMods(
                 Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game_id, disabled,
-                Settings::values.online_service_redirect.GetValue());
-            const auto diff =
-                Common::RoomModManifest::CompareMods(room.information.mod_list, local_mods);
+                Settings::values.online_service_redirect.GetValue(), parent_id, &local_truncated);
+            const auto diff = Common::RoomModManifest::CompareMods(
+                room.information.mod_list, local_mods, room.information.mod_list_truncated,
+                local_truncated);
 
             auto join_names = [](const std::vector<std::string>& items) {
                 QStringList list;
@@ -421,6 +433,9 @@ void Lobby::OnRefreshLobby() {
             QString summary;
             if (compatible) {
                 summary = tr("Mods: Compatible (%1 active)").arg(diff.matched.size());
+            } else if (diff.status == Common::RoomModManifest::CompatibilityStatus::Incomplete) {
+                summary = tr("Mods: Incomplete (>%1 mods, cannot verify full match)")
+                              .arg(Common::RoomModManifest::kMaxRoomMods);
             } else {
                 QStringList parts;
                 if (!diff.missing.empty()) {
@@ -429,11 +444,15 @@ void Lobby::OnRefreshLobby() {
                 if (!diff.extra.empty()) {
                     parts << tr("Extra local: %1").arg(join_names(diff.extra));
                 }
+                if (diff.truncated) {
+                    parts << tr("Truncated at %1 mods").arg(Common::RoomModManifest::kMaxRoomMods);
+                }
                 summary = tr("Mods differ — %1").arg(parts.join(QStringLiteral(" · ")));
             }
             const QString tooltip =
-                tr("Room mods (%1): %2\n%3")
+                tr("Room mods (%1%2): %3\n%4")
                     .arg(room.information.mod_list.size())
+                    .arg(room.information.mod_list_truncated ? QStringLiteral("+") : QString())
                     .arg(join_names(room.information.mod_list), summary);
             name_item->setToolTip(tooltip);
             first_item->appendRow(new LobbyItemModCompatibility(summary, compatible, tooltip));

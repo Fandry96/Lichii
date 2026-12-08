@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -149,56 +150,14 @@ inline constexpr std::string_view kHostRedirectModPrefix = "[Host redirect]";
     return false;
 }
 
-} // namespace
-
-std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods) {
-    std::vector<std::string> sanitized;
-    sanitized.reserve(raw_mods.size());
-    std::unordered_set<std::string> seen;
-
-    for (const auto& raw : raw_mods) {
-        std::string name = SanitizeOneModName(raw);
-        if (name.empty()) {
-            continue;
-        }
-        std::string lower = ToLowerAscii(name);
-        if (!seen.insert(std::move(lower)).second) {
-            continue;
-        }
-        sanitized.push_back(std::move(name));
-    }
-
-    // Sort deterministically BEFORE bounding so filesystem enumeration order cannot drop
-    // different mods on different peers when > kMaxRoomMods exist.
-    std::ranges::sort(sanitized, [](const std::string& a, const std::string& b) {
-        return ToLowerAscii(a) < ToLowerAscii(b);
-    });
-    if (sanitized.size() > kMaxRoomMods) {
-        sanitized.resize(kMaxRoomMods);
-    }
-    return sanitized;
-}
-
-std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load_dir, u64 title_id,
-                                               std::span<const std::string> disabled_addons,
-                                               bool online_service_redirect_enabled) {
-    if (load_dir.empty() || title_id == 0) {
-        return {};
-    }
-
-    const std::filesystem::path title_dir = load_dir / fmt::format("{:016X}", title_id);
+void CollectFromTitleDir(const std::filesystem::path& title_dir,
+                         const std::unordered_set<std::string>& disabled_set,
+                         bool online_service_redirect_enabled, std::vector<std::string>& active) {
     std::error_code ec;
     if (!std::filesystem::is_directory(title_dir, ec)) {
-        return {};
+        return;
     }
 
-    std::unordered_set<std::string> disabled_set;
-    disabled_set.reserve(disabled_addons.size());
-    for (const auto& name : disabled_addons) {
-        disabled_set.insert(name);
-    }
-
-    std::vector<std::string> active;
     std::error_code iter_ec;
     const std::filesystem::directory_iterator end;
     for (std::filesystem::directory_iterator it(title_dir, iter_ec); !iter_ec && it != end;
@@ -220,19 +179,86 @@ std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load
             active.push_back(name);
         }
     }
-    return SanitizeModList(active);
+}
+
+} // namespace
+
+std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods,
+                                         bool* out_truncated) {
+    std::vector<std::string> sanitized;
+    sanitized.reserve(raw_mods.size());
+    std::unordered_set<std::string> seen;
+
+    for (const auto& raw : raw_mods) {
+        std::string name = SanitizeOneModName(raw);
+        if (name.empty()) {
+            continue;
+        }
+        std::string lower = ToLowerAscii(name);
+        if (!seen.insert(std::move(lower)).second) {
+            continue;
+        }
+        sanitized.push_back(std::move(name));
+    }
+
+    // Sort deterministically BEFORE bounding so filesystem enumeration order cannot drop
+    // different mods on different peers when > kMaxRoomMods exist.
+    std::ranges::sort(sanitized, [](const std::string& a, const std::string& b) {
+        return ToLowerAscii(a) < ToLowerAscii(b);
+    });
+    const bool truncated = sanitized.size() > kMaxRoomMods;
+    if (out_truncated != nullptr) {
+        *out_truncated = truncated;
+    }
+    if (truncated) {
+        sanitized.resize(kMaxRoomMods);
+    }
+    return sanitized;
+}
+
+std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load_dir, u64 title_id,
+                                               std::span<const std::string> disabled_addons,
+                                               bool online_service_redirect_enabled,
+                                               std::optional<u64> parent_title_id,
+                                               bool* out_truncated) {
+    if (out_truncated != nullptr) {
+        *out_truncated = false;
+    }
+    if (load_dir.empty() || title_id == 0) {
+        return {};
+    }
+
+    std::unordered_set<std::string> disabled_set;
+    disabled_set.reserve(disabled_addons.size());
+    for (const auto& name : disabled_addons) {
+        disabled_set.insert(name);
+    }
+
+    std::vector<std::string> active;
+    CollectFromTitleDir(load_dir / fmt::format("{:016X}", title_id), disabled_set,
+                        online_service_redirect_enabled, active);
+    if (parent_title_id && *parent_title_id != 0 && *parent_title_id != title_id) {
+        CollectFromTitleDir(load_dir / fmt::format("{:016X}", *parent_title_id), disabled_set,
+                            online_service_redirect_enabled, active);
+    }
+    return SanitizeModList(active, out_truncated);
 }
 
 CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
-                              std::span<const std::string> local_mods) {
+                              std::span<const std::string> local_mods, bool room_truncated,
+                              bool local_truncated) {
     CompatibilityDiff diff;
-    const auto norm_room = SanitizeModList(room_mods);
+    bool room_overflow = false;
+    const auto norm_room = SanitizeModList(room_mods, &room_overflow);
     if (norm_room.empty()) {
         diff.status = CompatibilityStatus::NoModsAdvertised;
         return diff;
     }
 
-    const auto norm_local = SanitizeModList(local_mods);
+    bool local_overflow = false;
+    const auto norm_local = SanitizeModList(local_mods, &local_overflow);
+    diff.truncated = room_truncated || local_truncated || room_overflow || local_overflow;
+
     std::unordered_set<std::string> local_keys;
     local_keys.reserve(norm_local.size());
     for (const auto& mod : norm_local) {
@@ -257,8 +283,13 @@ CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
         }
     }
 
-    diff.status = (diff.missing.empty() && diff.extra.empty()) ? CompatibilityStatus::Compatible
-                                                               : CompatibilityStatus::Mismatch;
+    if (!diff.missing.empty() || !diff.extra.empty()) {
+        diff.status = CompatibilityStatus::Mismatch;
+    } else if (diff.truncated) {
+        diff.status = CompatibilityStatus::Incomplete;
+    } else {
+        diff.status = CompatibilityStatus::Compatible;
+    }
     return diff;
 }
 

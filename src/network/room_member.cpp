@@ -361,7 +361,8 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
         }
     }
     members_lock.unlock();
-    ReadRoomModManifestTail(packet, room_information.preferred_game.id, room_information.mod_list);
+    ReadRoomModManifestTail(packet, room_information.preferred_game.id, room_information.mod_list,
+                            &room_information.mod_list_truncated);
     Invoke(room_information);
 }
 

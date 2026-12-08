@@ -18,6 +18,7 @@
 #include "common/room_mod_manifest.h"
 #include "common/settings.h"
 #include "core/core.h"
+#include "core/file_sys/registered_cache.h"
 #include "core/internal_network/network_interface.h"
 #include "lichii/game/artwork_image.h"
 #include "lichii/game/common.h"
@@ -188,22 +189,34 @@ void HostRoomWindow::Host() {
             ban_list = UISettings::values.multiplayer_ban_list;
         }
         std::vector<std::string> advertised_mods;
+        bool advertised_mods_truncated = false;
         if (ui->share_mod_list->isChecked() && game.id != 0) {
-            const auto disabled_it = Settings::values.disabled_addons.find(game.id);
-            const std::span<const std::string> disabled =
-                disabled_it != Settings::values.disabled_addons.end()
-                    ? std::span<const std::string>{disabled_it->second}
-                    : std::span<const std::string>{};
+            const auto parent_id = system.GetContentProvider().GetParentApplicationId(game.id);
+            std::vector<std::string> disabled;
+            if (const auto disabled_it = Settings::values.disabled_addons.find(game.id);
+                disabled_it != Settings::values.disabled_addons.end()) {
+                disabled.insert(disabled.end(), disabled_it->second.begin(),
+                                disabled_it->second.end());
+            }
+            if (parent_id.has_value() && *parent_id != game.id) {
+                if (const auto parent_it = Settings::values.disabled_addons.find(*parent_id);
+                    parent_it != Settings::values.disabled_addons.end()) {
+                    disabled.insert(disabled.end(), parent_it->second.begin(),
+                                    parent_it->second.end());
+                }
+            }
             advertised_mods = Common::RoomModManifest::CollectActiveGameMods(
                 Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game.id, disabled,
-                Settings::values.online_service_redirect.GetValue());
+                Settings::values.online_service_redirect.GetValue(), parent_id,
+                &advertised_mods_truncated);
         }
         if (auto room = Network::GetRoom().lock()) {
             const bool created =
                 room->Create(ui->room_name->text().toStdString(),
                              ui->room_description->toPlainText().toStdString(), "", port, password,
                              ui->max_player->value(), Settings::values.eden_username.GetValue(),
-                             game, CreateVerifyBackend(is_public), ban_list, advertised_mods);
+                             game, CreateVerifyBackend(is_public), ban_list, advertised_mods,
+                             advertised_mods_truncated);
             if (!created) {
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
