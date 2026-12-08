@@ -359,22 +359,108 @@ Section -Post
   ${EndIf}
 SectionEnd
 
+; Converts UTF-8 install-manifest.txt to UTF-16LE in $PLUGINSDIR using MultiByteToWideChar(CP_UTF8)
+; so FileReadUTF16LE decodes non-ASCII paths losslessly regardless of the Windows ANSI code page.
+; Pushes "1" on success, "0" on failure.
+Function un.ConvertUtf8ManifestToUtf16
+  Push $1
+  Push $2
+  Push $3
+  Push $4
+  Push $5
+  Push $6
+  Push $7
+  Push $8
+  Push $9
+  StrCpy $1 "0"
+
+  InitPluginsDir
+  System::Call 'kernel32::CreateFileW(w "$INSTDIR\install-manifest.txt", i 0x80000000, i 1, p 0, i 3, i 0x80, p 0) p .r2'
+  ${If} $2 != 0
+  ${AndIf} $2 != -1
+    System::Call 'kernel32::GetFileSize(p r2, p 0) i .r3'
+    ${If} $3 > 0
+    ${AndIf} $3 <= 1048576
+      System::Alloc $3
+      Pop $4
+      ${If} $4 != 0
+        System::Call 'kernel32::ReadFile(p r2, p r4, i r3, *i .r5, p 0) i .r6'
+        System::Call 'kernel32::CloseHandle(p r2)'
+        StrCpy $2 0
+        ${If} $6 != 0
+        ${AndIf} $5 > 0
+          System::Call 'kernel32::MultiByteToWideChar(i 65001, i 0, p r4, i r5, p 0, i 0) i .r7'
+          ${If} $7 > 0
+            IntOp $8 $7 * 2
+            System::Alloc $8
+            Pop $9
+            ${If} $9 != 0
+              System::Call 'kernel32::MultiByteToWideChar(i 65001, i 0, p r4, i r5, p r9, i r7) i .r6'
+              ${If} $6 > 0
+                System::Call 'kernel32::CreateFileW(w "$PLUGINSDIR\install-manifest.utf16", i 0x40000000, i 0, p 0, i 2, i 0x80, p 0) p .r2'
+                ${If} $2 != 0
+                ${AndIf} $2 != -1
+                  System::Call 'kernel32::WriteFile(p r2, p r9, i r8, *i .r5, p 0) i .r6'
+                  System::Call 'kernel32::CloseHandle(p r2)'
+                  StrCpy $2 0
+                  ${If} $6 != 0
+                  ${AndIf} $5 == $8
+                    StrCpy $1 "1"
+                  ${EndIf}
+                ${EndIf}
+              ${EndIf}
+              System::Free $9
+            ${EndIf}
+          ${EndIf}
+        ${EndIf}
+        System::Free $4
+      ${EndIf}
+    ${EndIf}
+    ${If} $2 != 0
+    ${AndIf} $2 != -1
+      System::Call 'kernel32::CloseHandle(p r2)'
+    ${EndIf}
+  ${EndIf}
+
+  StrCpy $0 $1
+  Pop $9
+  Pop $8
+  Pop $7
+  Pop $6
+  Pop $5
+  Pop $4
+  Pop $3
+  Pop $2
+  Pop $1
+  Push $0
+FunctionEnd
+
 Section Uninstall
   Call un.EnsureNotRunning
 
   Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
 
-  ; Read the shared install-manifest.txt (written by the NSIS installer and kept up to date by
-  ; UpdateInstaller::Install on in-app updates). Only files listed in the manifest are deleted,
-  ; and parent directories are pruned non-recursively so portable user/ data is never touched.
+  ; Read the shared UTF-8 install-manifest.txt (written by the NSIS installer and kept up to date by
+  ; UpdateInstaller::Install on in-app updates). Decode UTF-8 explicitly via MultiByteToWideChar(65001)
+  ; into a temporary UTF-16LE file so non-ASCII paths work on any Windows code page.
   ${If} ${FileExists} "$INSTDIR\install-manifest.txt"
+    Call un.ConvertUtf8ManifestToUtf16
+    Pop $3
     ClearErrors
-    FileOpen $0 "$INSTDIR\install-manifest.txt" r
+    ${If} $3 == "1"
+      FileOpen $0 "$PLUGINSDIR\install-manifest.utf16" r
+    ${Else}
+      FileOpen $0 "$INSTDIR\install-manifest.txt" r
+    ${EndIf}
     ${IfNot} ${Errors}
       ${Do}
         ClearErrors
-        FileRead $0 $1
+        ${If} $3 == "1"
+          FileReadUTF16LE $0 $1
+        ${Else}
+          FileRead $0 $1
+        ${EndIf}
         ${If} ${Errors}
           ${ExitDo}
         ${EndIf}
@@ -397,6 +483,7 @@ Section Uninstall
       ${Loop}
       FileClose $0
     ${EndIf}
+    Delete "$PLUGINSDIR\install-manifest.utf16"
     Delete "$INSTDIR\install-manifest.txt"
   ${Else}
     ; Fallback cleanup when upgrading from an older install without install-manifest.txt.
