@@ -35,10 +35,11 @@ struct CompatibilityDiff {
 /// for safe network advertisement and display.
 [[nodiscard]] std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods);
 
-/// Enumerates active (non-disabled) mod folders for `title_id` under `<load_dir>/<TITLE_ID>/`.
+/// Enumerates active (non-disabled) mod folders and root `cheat_*` files for `title_id`
+/// under `<load_dir>/<TITLE_ID>/`.
 [[nodiscard]] std::vector<std::string> CollectActiveGameMods(
     const std::filesystem::path& load_dir, u64 title_id,
-    std::span<const std::string> disabled_addons);
+    std::span<const std::string> disabled_addons, bool online_service_redirect_enabled = true);
 
 /// Compares a room's advertised mods against the local player's active mods (case-insensitively).
 [[nodiscard]] CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
