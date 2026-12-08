@@ -38,6 +38,7 @@
 #include "shader_recompiler/shader_info.h"
 #include "video_core/buffer_cache/buffer_base.h"
 #include "video_core/buffer_cache/read_trap_tracker.h"
+#include "video_core/buffer_cache/uniform_stream_reuse.h"
 #include "video_core/buffer_cache/virtual_range_cache.h"
 #include "video_core/control/channel_state_cache.h"
 #include "video_core/delayed_destruction_ring.h"
@@ -81,6 +82,40 @@ struct Nx2UnlentListCopy {
     u32 page_offset{};
     u32 size{};
     u64 writes{};
+};
+
+template <typename Handle>
+struct Nx2UnlentReadCopy {
+    Handle src{};
+    BufferCopy region{}; ///< src_offset in src buffer; dst_offset relative to staging start
+};
+
+template <typename AsyncBuffer>
+struct Nx2PendingReadTick {
+    std::atomic<u64> tick{0}; ///< 0 = pending on GPURender, ~0 = cancelled, else submitted tick
+    AsyncBuffer staging{};
+};
+
+template <typename Handle, typename AsyncBuffer>
+struct Nx2UnlentReadDownload {
+    boost::container::small_vector<Nx2UnlentReadCopy<Handle>, 4> copies;
+    u64 total_size_bytes{};
+    std::shared_ptr<Nx2PendingReadTick<AsyncBuffer>> pending;
+    bool early{};
+
+    Nx2UnlentReadDownload() = default;
+    Nx2UnlentReadDownload(Nx2UnlentReadDownload&&) noexcept = default;
+    Nx2UnlentReadDownload& operator=(Nx2UnlentReadDownload&&) noexcept = default;
+    Nx2UnlentReadDownload(const Nx2UnlentReadDownload&) = delete;
+    Nx2UnlentReadDownload& operator=(const Nx2UnlentReadDownload&) = delete;
+
+    ~Nx2UnlentReadDownload() {
+        // If GPURender stops before playing a posted read download, wake any waiter.
+        if (pending && pending->tick.load(std::memory_order_relaxed) == 0) {
+            pending->tick.store(~u64{0}, std::memory_order_release);
+            pending->tick.notify_all();
+        }
+    }
 };
 
 using VideoCore::Surface::PixelFormat;
@@ -164,6 +199,14 @@ public:
     BufferCacheChannelInfo(const BufferCacheChannelInfo& state) = delete;
     BufferCacheChannelInfo& operator=(const BufferCacheChannelInfo&) = delete;
 
+    struct GpuBindMemo {
+        const Tegra::MemoryManager* memory{};
+        u64 map_serial{};
+        GPUVAddr gpu_page{};
+        DAddr device_page{};
+    };
+    static constexpr size_t GpuPageTlbSize = 64;
+    std::array<GpuBindMemo, GpuPageTlbSize> gpu_page_tlb{};
     Binding index_buffer;
     std::array<Binding, NUM_VERTEX_BUFFERS> vertex_buffers;
     std::array<std::array<Binding, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> uniform_buffers;
@@ -273,6 +316,11 @@ public:
     ~BufferCache();
 
     void TickFrame();
+    /// Lightweight per-frame tick on GPUBack when GPURender composited unlent: updates per-frame
+    /// tracking state without freeing buffers or touching the Vulkan scheduler.
+    void TickFrameLight();
+    /// Whether TickFrame() must run parked on this frame (high memory, pending downloads/deaths).
+    [[nodiscard]] bool NeedsFullFrameTick() const noexcept;
 
     bool BindMultiRangeStorage(const Binding& binding, bool is_written,
                                std::span<const MultiRangeSegment> pool,
@@ -289,7 +337,7 @@ public:
     /// when the memory is going away). `engine_write`: the GPU's own engines wrote it (inline
     /// constant buffer data, MemoryManager::FlushCaching), not the guest CPU.
     void WriteMemory(DAddr device_addr, u64 size, bool keep_page_gpu_data = true,
-                     bool engine_write = false);
+                     bool engine_write = false, bool already_claimed = false);
 
     void CachedWriteMemory(DAddr device_addr, u64 size);
 
@@ -415,6 +463,11 @@ public:
     bool BindGraphicsStorageBuffer(size_t stage, size_t ssbo_index, u32 cbuf_index, u32 cbuf_offset,
                                    bool is_written, u32 indirect_offset = ~0U);
 
+    [[nodiscard]] GPUVAddr GraphicsStorageBufferGpuAddr(size_t stage,
+                                                        size_t ssbo_index) const noexcept {
+        return channel_state->storage_buffers[stage][ssbo_index].gpu_addr;
+    }
+
     void UnbindGraphicsTextureBuffers(size_t stage);
 
     void BindGraphicsTextureBuffer(size_t stage, size_t tbo_index, GPUVAddr gpu_addr, u32 size,
@@ -512,6 +565,21 @@ public:
     /// dispatch and publishes their staging buffers and ticks under nx2_list_mutex.
     template <typename Handle>
     bool Nx2PlayUnlentListCopies(std::span<const Nx2UnlentListCopy<Handle>> copies, u64 tick);
+    [[nodiscard]] bool HasReadChecks() const {
+        return ReadChecks();
+    }
+    /// GPUBack: prepares a buffer-only DownloadMemoryForRead without touching the scheduler, so
+    /// GPURender can record the staging copy and submit without parking GPUBack.
+    template <typename Handle>
+    Nx2UnlentReadDownload<Handle, Async_Buffer> PrepareUnlentReadDownload(DAddr device_addr,
+                                                                          u64 size);
+    /// GPUBack: prepares queued early downloads after an unlent dispatch without lending.
+    template <typename Handle>
+    Nx2UnlentReadDownload<Handle, Async_Buffer> PrepareUnlentEarlyDownload();
+    /// GPURender: allocates staging, records copies and submits/queues on the scheduler without
+    /// touching buffer_cache.mutex.
+    template <typename Handle>
+    void PlayUnlentReadDownload(const Nx2UnlentReadDownload<Handle, Async_Buffer>& download);
     enum class Nx2ListRead { Unknown, Copied, Synced, NeedsSync, Pending };
     /// Front thread: Synced when guest memory holds the page `device_addr` lies in (flushed and
     /// written by no GPU work since), else Copied with `out` filled from the copy of its last
@@ -652,8 +720,14 @@ public:
     bool any_buffer_uploaded = false;
     /// Indirectly read banks of native programs already uploaded this frame.
     std::unordered_set<DAddr> native_indirect_uniforms_this_frame;
+    DAddr last_native_indirect_addr{~DAddr{0}};
 
 private:
+    void ResetNativeUniformUploadHistory() {
+        native_indirect_uniforms_this_frame.clear();
+        last_native_indirect_addr = ~DAddr{0};
+    }
+
     template <typename Mask, typename Func>
     static void ForEachEnabledBit(Mask enabled_mask, Func&& func) {
         for (u32 index = 0; enabled_mask != 0; ++index, enabled_mask >>= 1) {
@@ -920,6 +994,10 @@ private:
 
     /// Records the early downloads of the pages written since their last one (`mutex` held).
     void RecordEarlyDownloads();
+    template <typename Handle>
+    Nx2UnlentReadDownload<Handle, Async_Buffer> PrepareUnlentDownloadRanges(
+        std::span<const std::pair<DAddr, u64>> ranges, bool early,
+        std::span<const std::pair<DAddr, u64>> extra = {});
 
     void DeleteBuffer(BufferId buffer_id, bool do_not_mark = false);
 
@@ -956,6 +1034,7 @@ private:
 
     void InlineMemoryImplementation(DAddr dest_address, size_t copy_size,
                                     std::span<const u8> inlined_buffer);
+    void InlineMemoryFromGuest(DAddr dest_address, size_t copy_size, bool already_claimed);
 
     Tegra::MaxwellDeviceMemoryManager& device_memory;
 
@@ -993,7 +1072,8 @@ private:
     std::array<TouchMemo, NUM_VERTEX_BUFFERS> vertex_touches{};
     std::array<std::array<TouchMemo, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES> uniform_touches{};
     void TouchBufferOnce(TouchMemo& memo, Buffer& buffer, BufferId buffer_id) noexcept;
-    /// FindBuffer's recent results by caching page.
+    void TouchBufferOnce(TouchMemo& memo, BufferId buffer_id) noexcept;
+    /// FindBuffer's recent results by caching page (Fibonacci-hashed to avoid alignment collisions).
     struct FindMemo {
         u64 page{~u64{0}};
         u64 deletions{}; ///< buffer_deletions then
@@ -1010,7 +1090,50 @@ private:
         GPUVAddr gpu_addr{};
         u32 size{};
     };
-    std::array<SingleRangeMemo, 64> single_ranges{};
+    std::array<SingleRangeMemo, 512> single_ranges{};
+    /// Ranges proven clean by UploadModifiedMemory at `dirty_serial` (no CPU or Untracked pages).
+    struct CleanUploadMemo {
+        u64 dirty_serial{};
+        DAddr device_addr{};
+        u32 size{};
+    };
+    std::array<CleanUploadMemo, 128> clean_upload_memos{};
+    /// Small 4-slot GPU page -> (device page, host ptr) cache for SSBO descriptor reads.
+    struct GpuPageHostMemo {
+        static constexpr size_t Slots = 4;
+        const Tegra::MemoryManager* memory{};
+        u64 host_serial{};
+        std::array<GPUVAddr, Slots> gpu_pages{~GPUVAddr{0}, ~GPUVAddr{0}, ~GPUVAddr{0},
+                                              ~GPUVAddr{0}};
+        std::array<DAddr, Slots> dev_pages{};
+        std::array<const u8*, Slots> host_ptrs{};
+        u32 cursor{};
+
+        [[nodiscard]] std::pair<DAddr, const u8*> Lookup(const Tegra::MemoryManager& mem,
+                                                         GPUVAddr gpu_page) noexcept {
+            const u64 serial = mem.HostPointerSerial();
+            if (memory != &mem || host_serial != serial) [[unlikely]] {
+                memory = &mem;
+                host_serial = serial;
+                gpu_pages.fill(~GPUVAddr{0});
+                cursor = 0;
+            }
+            for (size_t i = 0; i < Slots; ++i) {
+                if (gpu_pages[i] == gpu_page) [[likely]] {
+                    return {dev_pages[i], host_ptrs[i]};
+                }
+            }
+            const auto dev = mem.GpuToCpuAddress(gpu_page);
+            const DAddr dev_page = dev.value_or(0);
+            const u8* const ptr = dev ? mem.GetDevicePointer(*dev) : nullptr;
+            const size_t slot = cursor++ & (Slots - 1);
+            gpu_pages[slot] = gpu_page;
+            dev_pages[slot] = dev_page;
+            host_ptrs[slot] = ptr;
+            return {dev_page, ptr};
+        }
+    };
+    mutable GpuPageHostMemo ssbo_page_memo{};
     /// Counts DeleteBuffer calls: a buffer id older than this count may have been freed or reused.
     u64 buffer_deletions = 0;
     /// EDEN_NX2_BUFFER_TRACE: buffers created (with the buffers they joined) and collected, logged
@@ -1042,12 +1165,25 @@ private:
     [[nodiscard]] bool UniformRangeKept(size_t stage, u32 index, DAddr device_addr,
                                         u32 size) const noexcept;
     void NoteUniformWrite(DAddr device_addr, u64 size) {
-        UniformKeep& keep = uniform_keep;
-        if (keep.memory_writes.size() == keep.memory_writes.capacity()) {
-            keep.memory_writes_lost = true;
+        if (size == 0) {
             return;
         }
-        keep.memory_writes.emplace_back(device_addr, device_addr + size);
+        UniformKeep& keep = uniform_keep;
+        const DAddr write_end = device_addr + size;
+        // Clear overlapping kept slots immediately so mid-draw GPU writes (e.g. transform
+        // feedback or an earlier stage's SSBO before a later stage's UBO) invalidate before
+        // the next BindHostGraphicsUniformBuffer, without overflowing memory_writes.
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            u32 clean = keep.clean[stage];
+            for (u32 mask = clean; mask != 0; mask &= mask - 1) {
+                const u32 index = static_cast<u32>(std::countr_zero(mask));
+                const auto [begin, kept_size] = keep.ranges[stage][index];
+                if (device_addr < begin + kept_size && begin < write_end) {
+                    clean &= ~(1u << index);
+                }
+            }
+            keep.clean[stage] = clean;
+        }
     }
     /// EDEN_NX2_UBO_KEEP_VERIFY=1: binds what a keep would skip the original way and logs where
     /// guest memory changed.
@@ -1060,19 +1196,49 @@ private:
         std::array<u32, NUM_STAGES> clean{};
         std::array<std::array<std::pair<DAddr, u32>, NUM_GRAPHICS_UNIFORM_BUFFERS>, NUM_STAGES>
             ranges{};
-        /// CPU writes and GPU-modified marks since the previous draw began.
-        boost::container::static_vector<std::pair<DAddr, DAddr>, 8> memory_writes;
-        bool memory_writes_lost{}; ///< More writes than memory_writes holds
         u64 draw_deletions{}; ///< buffer_deletions when the previous draw began
         u64 sync_serial{};    ///< Nx2FastDraw::SyncSerial then
         u64 host_serial{};    ///< MemoryManager::HostPointerSerial then
         /// gpu_memory then: another one's HostPointerSerial can be the same number
         const Tegra::MemoryManager* gpu_memory{};
+        size_t channel_id{~size_t{0}};
         u64 kept{};
         u64 streamed_binds{};
         u64 verified{};
         u64 mismatches{};
     } uniform_keep;
+
+    struct EmptyUniformReuse {
+        void Reset() noexcept {}
+    };
+    template <class R>
+    struct UniformReuseType {
+        using type = EmptyUniformReuse;
+    };
+    template <class R>
+        requires VideoCommon::StreamUniformReusable<R>
+    struct UniformReuseType<R> {
+        using type = VideoCommon::UniformStreamReuse<typename R::StreamUniformRef>;
+    };
+    using UniformReuse = typename UniformReuseType<Runtime>::type;
+
+    UniformReuse& ActiveUniformReuse() {
+        if (active_uniform_reuse != nullptr &&
+            active_uniform_reuse_channel == current_channel_id) {
+            return *active_uniform_reuse;
+        }
+        auto& entry = channel_uniform_reuse[current_channel_id];
+        if (!entry) {
+            entry = std::make_unique<UniformReuse>();
+        }
+        active_uniform_reuse = entry.get();
+        active_uniform_reuse_channel = current_channel_id;
+        return *active_uniform_reuse;
+    }
+
+    std::unordered_map<size_t, std::unique_ptr<UniformReuse>> channel_uniform_reuse;
+    UniformReuse* active_uniform_reuse{};
+    size_t active_uniform_reuse_channel{~size_t{0}};
 
     boost::container::small_vector<BufferCopy, 4> upload_copies;
 
@@ -1203,7 +1369,7 @@ private:
         bool early{};
         Async_Buffer staging{};
         /// src_offset: the device address copied; dst_offset: where it is in `staging`.
-        boost::container::small_vector<BufferCopy, 4> copies;
+        boost::container::small_vector<BufferCopy, 16> copies;
         /// Replaced in guest memory since (ClearDownload): not compared.
         Common::RangeSet<DAddr> changed;
         /// Not in this download: an earlier one brings them, as the synchronous flush of its own
@@ -1255,8 +1421,9 @@ private:
     struct ReadDownload {
         u64 tick{}; ///< The submission with the copies
         Async_Buffer staging{};
+        std::shared_ptr<Nx2PendingReadTick<Async_Buffer>> pending;
         /// src_offset: the device address copied; dst_offset: where it is in `staging`.
-        boost::container::small_vector<BufferCopy, 4> copies;
+        boost::container::small_vector<BufferCopy, 16> copies;
         /// Still to write to guest memory: a newer value there (ClearDownload) takes its bytes
         /// out. A newer GPU write doesn't: until a download of its own lands, guest memory is to
         /// hold what a synchronous flush would have left.
@@ -1266,10 +1433,13 @@ private:
         Common::RangeSet<DAddr> clean_ranges;
         std::optional<Common::RangeSet<DAddr>> speculative_clean_ranges;
         std::unique_ptr<ReadCheck> check; ///< EDEN_NX2_READ_CHECK
+        DAddr min_addr{~DAddr{0}};
+        DAddr max_end{0};
         size_t first_extra_copy{};
         /// Recorded right after a GPU write, before any read (RecordEarlyDownloads)
         bool early{};
     };
+    bool ResolvePendingReadDownload(ReadDownload& download);
     /// Oldest first, and written to guest memory in that order: none lands over newer bytes.
     std::deque<ReadDownload> read_downloads;
     std::function<bool(DAddr, u64)> read_run_page_allowed;
@@ -1350,6 +1520,7 @@ private:
     u64 early_bytes_this_frame{};
     u32 pending_early_downloads{};
     u32 early_landing_checks{};
+    u32 early_dispatch_checks{};
 
     std::deque<Async_Buffer> async_buffers_death_ring;
 
@@ -1411,6 +1582,24 @@ private:
     std::vector<std::pair<u64, Nx2Staging>> nx2_retired_list_copies;
     boost::container::small_vector<std::pair<BufferId, DAddr>, 8> nx2_list_copy_requests;
     bool nx2_collect_list_copies{};
+
+    struct EmptyRootTablesCache {};
+    template <class R>
+    struct RootTablesCacheImpl {
+        using Type = EmptyRootTablesCache;
+    };
+    template <class R>
+        requires VideoCommon::StreamUniformReusable<R>
+    struct RootTablesCacheImpl<R> {
+        struct Type {
+            typename R::StreamUniformRef ref{};
+            const Tegra::Engines::Maxwell3D* engine{};
+            u64 serial{};
+            u64 tick{};
+            u32 size{};
+        };
+    };
+    [[no_unique_address]] typename RootTablesCacheImpl<Runtime>::Type root_tables_stream_cache{};
 };
 
 } // namespace VideoCommon

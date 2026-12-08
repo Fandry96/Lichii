@@ -4,6 +4,7 @@
 #pragma once
 
 #include <atomic>
+#include <bit>
 #include <chrono>
 #include <cstddef>
 #include <cstring>
@@ -34,10 +35,10 @@ class Nx2RenderFollower {
 public:
     static constexpr std::chrono::nanoseconds DefaultSpin = std::chrono::microseconds{30};
     static constexpr std::chrono::nanoseconds DefaultRenderSpin = std::chrono::microseconds{4};
-    static constexpr size_t DefaultBytes = size_t{4} << 20;
+    static constexpr size_t DefaultBytes = size_t{8} << 20;
     static constexpr size_t Align = 16;
 
-    enum class Kind : u8 { Pad, Packet, Lent, Stop };
+    enum class Kind : u8 { Pad, Packet, Lent, Stop, Wake };
 
     struct alignas(Align) Header {
         u32 bytes;
@@ -58,8 +59,11 @@ public:
     explicit Nx2RenderFollower(std::chrono::nanoseconds spin_ = DefaultSpin, bool ahead_ = false,
                                size_t bytes = DefaultBytes,
                                std::chrono::nanoseconds render_spin_ = DefaultRenderSpin)
-        : capacity{bytes}, slots{bytes / sizeof(Header) + 1}, engine_spin{spin_},
-          render_spin{render_spin_}, ahead{ahead_},
+        : capacity{bytes},
+          capacity_mask{std::has_single_bit(bytes) ? bytes - 1 : 0},
+          slots{std::bit_ceil(bytes / sizeof(Header) + 1)},
+          slot_mask{slots - 1},
+          engine_spin{spin_}, render_spin{render_spin_}, ahead{ahead_},
           ring{std::make_unique<Block[]>(bytes / Align)},
           positions{std::make_unique<u64[]>(slots)} {
         ASSERT(bytes % sizeof(Header) == 0 && bytes >= 2 * sizeof(Header));
@@ -91,6 +95,27 @@ public:
         return waited;
     }
 
+    /// Constructs a packet in-place in the ring buffer (avoiding stack-to-ring move copies of
+    /// inline small_vector payloads), populates it via `init(Packet&)`, then commits it.
+    template <typename Packet, typename Init>
+    bool Emplace(u64 position, Init&& init) {
+        static_assert(alignof(Packet) <= Align);
+        constexpr u32 bytes = static_cast<u32>(PacketBytes(sizeof(Packet)));
+        std::byte* at;
+        const bool waited = Reserve(bytes, at);
+        // Default-initialize (not value-initialize) so user-defined Packet() leaves inline
+        // small_vector storage untouched instead of zeroing >1 KiB per draw.
+        Packet* const slot = ::new (static_cast<void*>(at + sizeof(Header))) Packet;
+        try {
+            init(*slot);
+        } catch (...) {
+            std::destroy_at(slot);
+            throw;
+        }
+        Commit(at, bytes, Kind::Packet, &PlayPacket<Packet>, position);
+        return waited;
+    }
+
     /// Runs call(argument) on R once R played every earlier packet, E waiting meanwhile. An
     /// exception the call throws is rethrown here. Returns whether E parked.
     bool Lend(u64 position, void (*call)(void*), void* argument) {
@@ -117,16 +142,28 @@ public:
         Commit(at, bytes, Kind::Stop, nullptr, ~u64{0});
     }
 
+    /// Binds external wake atomics that outlive Stop() so any thread can wake GPURender safely.
+    void BindRenderWake(std::atomic<u32>* wake_var, std::atomic<bool>* sleep_var) noexcept {
+        r_wake_ptr = wake_var != nullptr ? wake_var : &r_wake;
+        r_sleeping_ptr = sleep_var != nullptr ? sleep_var : &r_sleeping;
+    }
+
     // R's side.
 
     /// Takes the next packet (waiting for one), plays it and retires it. Returns its kind.
-    Kind PlayNext() {
+    Kind PlayNext(std::atomic<bool>* wake_flag = nullptr, void (*before_sleep)(void*) = nullptr,
+                  void* before_sleep_arg = nullptr) {
         for (;;) {
+            if (wake_flag != nullptr && wake_flag->load(std::memory_order_acquire)) [[unlikely]] {
+                return Kind::Wake;
+            }
             if (sent.load(std::memory_order_acquire) == read_at) {
-                RenderWait();
+                if (RenderWait(wake_flag, before_sleep, before_sleep_arg)) {
+                    return Kind::Wake;
+                }
                 continue;
             }
-            std::byte* const at = Base() + read_at % capacity;
+            std::byte* const at = Base() + RingOffset(read_at);
             Header header;
             std::memcpy(&header, at, sizeof(header));
             if (header.kind == Kind::Pad) {
@@ -163,7 +200,7 @@ public:
     [[nodiscard]] u64 Floor() const {
         const u64 done = played.load(std::memory_order_acquire);
         const u64 count = sent_packets.load(std::memory_order_acquire);
-        return done < count ? positions[(done + 1) % slots] : ~u64{0};
+        return done < count ? positions[(done + 1) & slot_mask] : ~u64{0};
     }
 
     // Counters: E's are read on E or once it stopped, R's on R or once it stopped.
@@ -214,15 +251,24 @@ private:
         return ring[0].bytes;
     }
 
+    [[nodiscard]] size_t RingOffset(u64 index) const noexcept {
+        return capacity_mask != 0 ? static_cast<size_t>(index & capacity_mask)
+                                  : static_cast<size_t>(index % capacity);
+    }
+
     /// E: room for a packet of "bytes" at the write position, after a pad when the tail is short.
     bool Reserve(u32 bytes, std::byte*& at) {
         ASSERT(bytes <= capacity);
         bool waited = false;
-        const u64 offset = write % capacity;
+        const u64 offset = RingOffset(write);
         if (offset + bytes > capacity) {
             const u64 pad = capacity - offset;
-            waited |= RoomWait(
-                [&] { return write + pad - freed.load(std::memory_order_acquire) <= capacity; });
+            if (write + pad - freed_cache > capacity) {
+                waited |= RoomWait([&] {
+                    freed_cache = freed.load(std::memory_order_acquire);
+                    return write + pad - freed_cache <= capacity;
+                });
+            }
             const Header header{static_cast<u32>(pad), Kind::Pad, 0, 0, nullptr};
             std::memcpy(Base() + offset, &header, sizeof(header));
             write += pad;
@@ -235,9 +281,13 @@ private:
                           return played.load(std::memory_order_acquire) == pushed;
                       }) != Waited::No;
         }
-        waited |= RoomWait(
-            [&] { return write + bytes - freed.load(std::memory_order_acquire) <= capacity; });
-        at = Base() + write % capacity;
+        if (write + bytes - freed_cache > capacity) [[unlikely]] {
+            waited |= RoomWait([&] {
+                freed_cache = freed.load(std::memory_order_acquire);
+                return write + bytes - freed_cache <= capacity;
+            });
+        }
+        at = Base() + RingOffset(write);
         return waited;
     }
 
@@ -245,10 +295,12 @@ private:
         const u64 number = ++pushed;
         const Header header{bytes, kind, number, position, play};
         std::memcpy(at, &header, sizeof(header));
-        positions[number % slots] = position;
+        positions[number & slot_mask] = position;
         write += bytes;
-        const u64 depth = number - played.load(std::memory_order_relaxed);
-        max_depth = depth > max_depth ? depth : max_depth;
+        if ((number & 63) == 0) [[unlikely]] {
+            const u64 depth = number - played.load(std::memory_order_relaxed);
+            max_depth = depth > max_depth ? depth : max_depth;
+        }
         // The position before the count: Floor reads it after an acquire of the count.
         sent_packets.store(number, std::memory_order_release);
         sent.store(write, std::memory_order_seq_cst);
@@ -283,23 +335,35 @@ private:
         return Waited::Parked;
     }
 
-    void RenderWait() {
-        const auto ready = [&] { return sent.load(std::memory_order_acquire) != read_at; };
+    bool RenderWait(std::atomic<bool>* wake_flag, void (*before_sleep)(void*),
+                    void* before_sleep_arg) {
+        const auto ready = [&] {
+            return sent.load(std::memory_order_acquire) != read_at ||
+                   (wake_flag != nullptr && wake_flag->load(std::memory_order_acquire));
+        };
         if (Poll(ready, render_spin)) {
-            return;
+            return wake_flag != nullptr && wake_flag->load(std::memory_order_acquire) &&
+                   sent.load(std::memory_order_acquire) == read_at;
         }
-        r_sleeping.store(true, std::memory_order_seq_cst);
-        const u32 seen = r_wake.load(std::memory_order_seq_cst);
-        if (!ready()) {
-            r_wake.wait(seen, std::memory_order_seq_cst);
+        if (before_sleep != nullptr) {
+            before_sleep(before_sleep_arg);
         }
-        r_sleeping.store(false, std::memory_order_relaxed);
+        r_sleeping_ptr->store(true, std::memory_order_seq_cst);
+        const u32 seen = r_wake_ptr->load(std::memory_order_seq_cst);
+        const bool is_ready = sent.load(std::memory_order_seq_cst) != read_at ||
+                              (wake_flag != nullptr && wake_flag->load(std::memory_order_seq_cst));
+        if (!is_ready) {
+            r_wake_ptr->wait(seen, std::memory_order_seq_cst);
+        }
+        r_sleeping_ptr->store(false, std::memory_order_relaxed);
+        return wake_flag != nullptr && wake_flag->load(std::memory_order_acquire) &&
+               sent.load(std::memory_order_acquire) == read_at;
     }
 
     void WakeRender() {
-        if (r_sleeping.load(std::memory_order_seq_cst)) {
-            r_wake.fetch_add(1, std::memory_order_seq_cst);
-            r_wake.notify_one();
+        if (r_sleeping_ptr->load(std::memory_order_seq_cst)) {
+            r_wake_ptr->fetch_add(1, std::memory_order_seq_cst);
+            r_wake_ptr->notify_one();
         }
     }
 
@@ -343,7 +407,9 @@ private:
     }
 
     const size_t capacity;
+    const size_t capacity_mask;
     const size_t slots;
+    const size_t slot_mask;
     const std::chrono::nanoseconds engine_spin;
     const std::chrono::nanoseconds render_spin;
     const bool ahead;
@@ -353,6 +419,7 @@ private:
 
     // E's side.
     alignas(64) u64 write{};
+    u64 freed_cache{};
     u64 pushed{};
     u64 max_depth{};
     u64 room_waits{};
@@ -370,6 +437,8 @@ private:
 
     alignas(64) std::atomic<u32> r_wake{};
     std::atomic<bool> r_sleeping{};
+    std::atomic<u32>* r_wake_ptr{&r_wake};
+    std::atomic<bool>* r_sleeping_ptr{&r_sleeping};
     alignas(64) std::atomic<u32> e_wake{};
     std::atomic<bool> e_waiting{};
 };

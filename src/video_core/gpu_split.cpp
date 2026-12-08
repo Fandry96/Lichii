@@ -67,7 +67,7 @@ size_t StampSlot(u64 page) {
     return static_cast<size_t>((page ^ (page >> 16) ^ (page >> 32)) & (StampSlots - 1));
 }
 
-void Pause() {
+inline void Pause() {
 #if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
     _mm_pause();
 #elif defined(__x86_64__) || defined(__i386__)
@@ -410,7 +410,12 @@ void GpuSplit::MaybeStart(Core::System& system_) {
                 ? spin_time
                 : std::chrono::duration_cast<std::chrono::microseconds>(
                       Nx2RenderFollower::DefaultRenderSpin);
+        render_flush_requested.store(false, std::memory_order_relaxed);
+        render_sleeping.store(false, std::memory_order_relaxed);
+        last_quiet_seq = ~u64{0};
+        last_stamp_page = ~u64{0};
         render_follower.emplace(spin_time, ahead, Nx2RenderFollower::DefaultBytes, render_spin);
+        render_follower->BindRenderWake(&render_wake, &render_sleeping);
         render_thread = std::jthread([this] { RenderLoop(); });
         LOG_INFO(HW_GPU,
                  "GPU render follower: enabled, polls {} us (render {} us) before parking, "
@@ -443,6 +448,8 @@ void GpuSplit::Stop() {
         render_follower->Stop();
         render_thread.join();
         render_follower.reset();
+        last_quiet_seq = ~u64{0};
+        last_stamp_page = ~u64{0};
         two_positions = false;
         waits_e = false;
         render_owns = false;
@@ -484,8 +491,13 @@ void GpuSplit::Stop() {
         fenced_landed.store(0, std::memory_order_release);
     }
     semaphore_writes.clear();
+    semaphore_writes.reserve(1024);
     semaphore_writes_limit = 1024;
+    mirror_semaphore_writes.clear();
+    mirror_semaphore_writes_limit = 1024;
+    syncpoint_writes.fill({});
     last_any_write = 0;
+    last_shim_write = 0;
     last_unplaced_write = 0;
     last_mapping_change = 0;
     last_noted_write = 0;
@@ -603,7 +615,7 @@ void GpuSplit::Drain(DrainSite site) {
                 return;
             }
             if (!hook_asked) {
-                RequestIdleHook();
+                RequestBackQuiet();
                 hook_asked = true;
             }
             if (spins < 16384) {
@@ -647,9 +659,14 @@ void GpuSplit::NoteSemaphoreWrite(u64 device_address, u32 payload, bool known, b
         return;
     }
     if (semaphore_writes.size() >= semaphore_writes_limit) {
-        // The words of releases in memory hold their values.
-        boost::unordered::erase_if(semaphore_writes,
-                                   [this](const auto& entry) { return InMemory(entry.second); });
+        // The words of releases in memory hold their values. Snapshot both cross-thread cursors
+        // once instead of reloading two dirty cache lines on every entry.
+        const u64 front_pos = FrontPosition(std::memory_order_acquire);
+        const u64 landed = fenced_landed.load(std::memory_order_acquire);
+        boost::unordered::erase_if(semaphore_writes, [front_pos, landed](const auto& entry) {
+            const SemaphoreWrite& w = entry.second;
+            return w.position <= front_pos && (!w.fenced || landed > w.entry);
+        });
         semaphore_writes_limit = std::max<size_t>(1024, semaphore_writes.size() * 2);
     }
     // The release is in the last entry sent, or in an earlier one (a copy engine launch in a long
@@ -663,17 +680,27 @@ void GpuSplit::NoteSemaphoreWrite(u64 device_address, u32 payload, bool known, b
         .fenced = landing == Landing::Fenced,
     };
     const u64 word = device_address & ~u64{3};
-    if (const auto it = semaphore_writes.find(word); !write.fenced &&
-                                                     it != semaphore_writes.end() &&
-                                                     it->second.fenced && !InMemory(it->second)) {
-        // A fenced write sent before may land after this one: until it did, the word holds
-        // either.
-        write.entry = it->second.entry;
-        write.known = false;
-        write.at_least = false;
-        write.fenced = true;
+    if (!write.fenced) {
+        if (const auto mit = mirror_semaphore_writes.find(word);
+            mit != mirror_semaphore_writes.end() && mit->second.fenced && !InMemory(mit->second)) {
+            write.entry = mit->second.entry;
+            write.known = false;
+            write.at_least = false;
+            write.fenced = true;
+        }
     }
-    semaphore_writes.insert_or_assign(word, write);
+    auto [it, inserted] = semaphore_writes.try_emplace(word, write);
+    if (!inserted) {
+        if (!write.fenced && it->second.fenced && !InMemory(it->second)) {
+            // A fenced write sent before may land after this one: until it did, the word holds
+            // either.
+            write.entry = it->second.entry;
+            write.known = false;
+            write.at_least = false;
+            write.fenced = true;
+        }
+        it->second = write;
+    }
 }
 
 std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedSemaphoreWriteAt(
@@ -686,37 +713,153 @@ std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedSemaphoreWriteAt(
                                 it->second.fenced, it->second.position};
 }
 
-std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(const Tegra::MemoryManager& memory,
-                                                             GPUVAddr address, u64 device_address,
-                                                             AcquireUnsettled& why) {
+void GpuSplit::NoteMirrorSemaphoreWrite(u64 device_address, u32 payload, bool known,
+                                        Landing landing) {
+    if (device_address % sizeof(u32) != 0) {
+        const u64 word = device_address & ~u64{3};
+        NoteMirrorSemaphoreWrite(word, 0, false, landing);
+        NoteMirrorSemaphoreWrite(word + sizeof(u32), 0, false, landing);
+        return;
+    }
+    if (mirror_semaphore_writes.size() >= mirror_semaphore_writes_limit) {
+        const u64 front_pos = FrontPosition(std::memory_order_acquire);
+        const u64 landed = fenced_landed.load(std::memory_order_acquire);
+        boost::unordered::erase_if(mirror_semaphore_writes, [front_pos, landed](const auto& entry) {
+            const SemaphoreWrite& w = entry.second;
+            return w.position <= front_pos && (!w.fenced || landed > w.entry);
+        });
+        mirror_semaphore_writes_limit =
+            std::max<size_t>(1024, mirror_semaphore_writes.size() * 2);
+    }
+    SemaphoreWrite write{
+        .position = write_position,
+        .entry = EntryTag(last_entry_start),
+        .payload = payload,
+        .known = known,
+        .at_least = false,
+        .fenced = landing == Landing::Fenced,
+    };
+    const u64 word = device_address & ~u64{3};
+    if (!write.fenced) {
+        if (const auto sit = semaphore_writes.find(word);
+            sit != semaphore_writes.end() && sit->second.fenced && !InMemory(sit->second)) {
+            write.entry = sit->second.entry;
+            write.known = false;
+            write.fenced = true;
+        }
+    }
+    auto [it, inserted] = mirror_semaphore_writes.try_emplace(word, write);
+    if (!inserted) {
+        if (!write.fenced && it->second.fenced && !InMemory(it->second)) {
+            write.entry = it->second.entry;
+            write.known = false;
+            write.fenced = true;
+        }
+        it->second = write;
+    }
+}
+
+std::optional<GpuSplit::QueuedSemaphoreWrite> GpuSplit::QueuedMirrorSemaphoreWriteAt(
+    u64 device_address) const {
+    const auto it = mirror_semaphore_writes.find(device_address & ~u64{3});
+    if (it == mirror_semaphore_writes.end() || InMemory(it->second)) {
+        return std::nullopt;
+    }
+    return QueuedSemaphoreWrite{it->second.payload, it->second.known, it->second.at_least,
+                                it->second.fenced, it->second.position};
+}
+
+void GpuSplit::NoteSyncpointIncrement(u32 id, Landing landing) {
+    if (id >= NumTrackedSyncpoints) {
+        return;
+    }
+    SemaphoreWrite write{
+        .position = write_position,
+        .entry = EntryTag(last_entry_start),
+        .payload = 0,
+        .known = false,
+        .at_least = false,
+        .fenced = landing == Landing::Fenced,
+    };
+    SemaphoreWrite& slot = syncpoint_writes[id];
+    if (!write.fenced && slot.fenced && !InMemory(slot)) {
+        write.entry = slot.entry;
+        write.fenced = true;
+    }
+    slot = write;
+}
+
+bool GpuSplit::SyncpointIncrementLanded(u32 id) const {
+    return id < NumTrackedSyncpoints && InMemory(syncpoint_writes[id]);
+}
+
+std::optional<GpuSplit::SettledWord> GpuSplit::SettledWordAt(
+    const Tegra::MemoryManager& memory, GPUVAddr address, u64 device_address,
+    AcquireUnsettled& why, std::optional<u32>* cache_only_value) {
     // Unaligned, it reads part of two words, neither of which a note names (NoteSemaphoreWrite).
     if (device_address % sizeof(u32) != 0) {
         why = AcquireUnsettled::Unknown;
         return std::nullopt;
     }
-    auto& shadow = Tegra::Nx2MirrorShadow::Get();
-    // Mirrored releases into a diverted word change what acquires read there without a note.
-    if (memory.OverlapsSyncpointShim(address, sizeof(u32)) || shadow.Diverts(device_address)) {
-        why = AcquireUnsettled::Elsewhere;
-        return std::nullopt;
+    if (memory.OverlapsSyncpointShim(address, sizeof(u32))) {
+        const auto syncpoint_id = memory.SyncpointShimId(address);
+        if (!syncpoint_id || !InMemory(syncpoint_writes[*syncpoint_id])) {
+            why = AcquireUnsettled::Elsewhere;
+            return std::nullopt;
+        }
+        return SettledWord{memory.Read<u32>(address), std::nullopt};
     }
+    auto& shadow = Tegra::Nx2MirrorShadow::Get();
+    const bool diverted = shadow.Diverts(device_address);
     if (!UnnotedReleasesLanded()) {
         why = AcquireUnsettled::Unnoted;
         return std::nullopt;
     }
     FlushState();
-    // Shader stores are placed nowhere, and the back marks the pages they write GPU-written only
-    // as it runs them (NoteCacheWrite): each one sent may write the word.
-    const u64 others =
-        (std::max)(OtherWritesTarget(memory, address), (std::min)(last_any_write, write_position));
-    const auto queued = QueuedSemaphoreWriteAt(device_address);
+    const u64 other_target = OtherWritesTarget(memory, address);
+    // Dedicated NVN2 queue semaphore first-pages are written by host/engine releases and the CPU,
+    // not shader stores (Writes::Caches); if a shader ever does write one, Nx2MayBeGpuWritten
+    // catches it below.
+    const bool queue_semaphore_page = Tegra::Nx2InSemaphoreFirstPage(address);
+    const u64 any_target =
+        queue_semaphore_page ? other_target : (std::min)(last_any_write, write_position);
+    auto queued = QueuedSemaphoreWriteAt(device_address);
+    if (diverted) {
+        if (const auto mirrored = QueuedMirrorSemaphoreWriteAt(device_address)) {
+            if (!queued) {
+                queued = mirrored;
+            } else {
+                const bool mirror_newer = mirrored->position >= queued->position;
+                const auto& earlier = mirror_newer ? *queued : *mirrored;
+                auto merged = mirror_newer ? *mirrored : *queued;
+                if (!merged.fenced && earlier.fenced) {
+                    merged.known = false;
+                    merged.fenced = true;
+                }
+                queued = merged;
+            }
+        }
+    }
     if (queued && (!queued->known || queued->at_least)) {
         why = AcquireUnsettled::Unknown;
         return std::nullopt;
     }
     // Read after Ran: the back marks the pages its stores wrote before it stores its position.
-    if ((queued ? queued->position < others : !Ran(others)) ||
-        Tegra::Nx2MayBeGpuWritten(device_address, sizeof(u32))) {
+    const bool other_unsettled = queued ? queued->position < other_target : !Ran(other_target);
+    const bool any_unsettled = queued ? queued->position < any_target : !Ran(any_target);
+    const bool gpu_written = Tegra::Nx2MayBeGpuWritten(device_address, sizeof(u32));
+    if (other_unsettled || any_unsettled || gpu_written) {
+        if (cache_only_value != nullptr && !other_unsettled && !gpu_written && any_unsettled &&
+            (!queued || !queued->fenced)) {
+            if (queued) {
+                *cache_only_value = queued->payload;
+            } else {
+                const u32 guest = memory.Read<u32>(address);
+                if (!Tegra::Nx2ListIndirect::IsPlaceholder(guest)) {
+                    *cache_only_value = shadow.Read(device_address, guest).value_or(guest);
+                }
+            }
+        }
         why = AcquireUnsettled::Writes;
         return std::nullopt;
     }
@@ -830,15 +973,28 @@ void GpuSplit::NoteWriteAt(const Tegra::MemoryManager& memory, GPUVAddr address,
     });
 }
 
-void GpuSplit::NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address) {
-    const auto device = address % sizeof(u32) == 0 ? memory.GpuToCpuAddress(address) : std::nullopt;
-    if (!device) {
-        // Unaligned, it writes two words, and the note names one; unmapped, nothing.
-        NoteWrite(memory, address, sizeof(u32));
+void GpuSplit::NoteSemaphoreRelease(const Tegra::MemoryManager& memory, GPUVAddr address,
+                                    u64 size) {
+    if (size == 0 || address % sizeof(u32) != 0 || size % sizeof(u32) != 0) {
+        // Unaligned, it writes across words, and the note names aligned words.
+        NoteWrite(memory, address, size);
         return;
     }
-    const u64 granule = *device >> WriteGranuleBits;
-    NoteSetWrite(semaphore_sets[SemaphoreSlot(granule)], granule, write_position);
+    const auto device = memory.GpuToCpuAddress(address);
+    if (!device) {
+        NoteWrite(memory, address, size);
+        return;
+    }
+    constexpr u64 PageSize = 4096;
+    const u64 page_offset = address & (PageSize - 1);
+    if (page_offset + size > PageSize) {
+        NoteWrite(memory, address, size);
+        return;
+    }
+    const u64 last = (*device + size - 1) >> WriteGranuleBits;
+    for (u64 granule = *device >> WriteGranuleBits; granule <= last; ++granule) {
+        NoteSetWrite(semaphore_sets[SemaphoreSlot(granule)], granule, write_position);
+    }
     last_noted_write = std::max(last_noted_write, write_position);
 }
 
@@ -888,10 +1044,11 @@ void GpuSplit::NoteCoarseDeviceWriteAt(DAddr address, u64 size, u64 position) {
 }
 
 u64 GpuSplit::WritesTarget(const Tegra::MemoryManager& memory, GPUVAddr address, u64 size) const {
+    const u64 any_or_shim = std::max(last_any_write, last_shim_write);
     if (size > MaxNotedBytes || address + size < address) {
-        return std::max(last_any_write, last_noted_write);
+        return std::max(any_or_shim, last_noted_write);
     }
-    u64 target = last_any_write;
+    u64 target = any_or_shim;
     ForEachDeviceRange(memory, address, size, [this, &target](DAddr device, u64 bytes) {
         target = std::max(target, DeviceWritesTarget(device, bytes));
     });
@@ -1057,8 +1214,11 @@ bool GpuSplit::WaitForSyncedWriters() {
 }
 
 bool GpuSplit::WaitFor(u64 target, DrainSite site) {
-    FlushState();
     const bool on_engine = UsesEngine(site);
+    if (!on_engine && consumed_cache >= target) {
+        return false;
+    }
+    FlushState();
     const auto reached = [&](u64 position) {
         return on_engine ? ReachedOnEngine(position, std::memory_order_acquire)
                          : consumed_cache >= position;
@@ -1184,8 +1344,18 @@ void GpuSplit::FlushStateSlow() {
     u64* const entry = Reserve(size);
     entry[0] = static_cast<u64>(Kind::State) | (state_breaks ? HasBreak : 0) |
                (u64{state_break & 0xffff} << 8) | (u64{count} << 32);
-    std::memcpy(entry + 1, state_flags.data(), sizeof(state_flags));
-    std::memcpy(entry + 1 + StateFlagWords, state_writes.data(), size_t{count} * sizeof(u64));
+    for (size_t i = 0; i < StateFlagWords; ++i) {
+        entry[1 + i] = state_flags[i];
+        state_flags[i] = 0;
+    }
+    if (count <= 16) [[likely]] {
+        u64* const dst = entry + 1 + StateFlagWords;
+        for (u32 i = 0; i < count; ++i) {
+            dst[i] = state_writes[i];
+        }
+    } else {
+        std::memcpy(entry + 1 + StateFlagWords, state_writes.data(), size_t{count} * sizeof(u64));
+    }
     Commit(size);
     if (state_anywhere) {
         // A deferred draw the block may issue writes guest memory through the GPU caches only,
@@ -1195,7 +1365,6 @@ void GpuSplit::FlushStateSlow() {
     }
     state_breaks = false;
     state_anywhere = false;
-    state_flags.fill(0);
 }
 
 void GpuSplit::FlushCbDataSlow() {
@@ -1211,7 +1380,14 @@ void GpuSplit::FlushCbDataSlow() {
     entry[0] = static_cast<u64>(Kind::CbData) | (u64{slot_mask} << 16) | (u64{count} << 32);
     std::memcpy(entry + 1, cb_slot_last.data(), sizeof(cb_slot_last));
     entry[size - 1] = 0;
-    std::memcpy(entry + 3, cb_words.data(), size_t{count} * sizeof(u32));
+    if (count <= 32) [[likely]] {
+        auto* const dst = reinterpret_cast<u32*>(entry + 3);
+        for (u32 i = 0; i < count; ++i) {
+            dst[i] = cb_words[i];
+        }
+    } else {
+        std::memcpy(entry + 3, cb_words.data(), size_t{count} * sizeof(u32));
+    }
     Commit(size);
     if (anywhere) {
         NoteCacheWrite();
@@ -1264,6 +1440,40 @@ void GpuSplit::DeferFunction(std::function<void()>&& func, Writes writes) {
         0, writes);
 }
 
+#if defined(_MSC_VER)
+__declspec(noinline)
+#elif defined(__GNUC__) || defined(__clang__)
+__attribute__((noinline))
+#endif
+static size_t ExecuteConstBufferWordsRun(Core::System& system, Tegra::Engines::Maxwell3D* maxwell3d,
+                                         const u64* entry, size_t words, u32 method, u32 argument) {
+    using Tegra::Engines::Maxwell3D;
+    constexpr u32 cb_data = MAXWELL3D_REG_INDEX(const_buffer.buffer);
+    std::array<u32, 64> methods;
+    std::array<u32, 64> arguments;
+    methods[0] = method;
+    arguments[0] = argument;
+    u32 count = 1;
+    while (count < methods.size() && count < words) {
+        const u64 next = entry[count];
+        const u32 next_method = static_cast<u32>((next >> 8) & 0xffff);
+        if ((next & 0xf) != 2 /* Kind::Method */ || (next & (1ULL << 5) /* HasSegment */) != 0 ||
+            next_method - cb_data >= 16) {
+            break;
+        }
+        methods[count] = next_method;
+        arguments[count] = static_cast<u32>(next >> 32);
+        ++count;
+    }
+    maxwell3d->ConsumeSink(system);
+    if (count == 1) {
+        maxwell3d->CallMethodBackExecutable(system, method, argument, true);
+    } else {
+        maxwell3d->CallConstBufferWords(system, methods.data(), arguments.data(), count);
+    }
+    return count;
+}
+
 size_t GpuSplit::Execute(const u64* entry, size_t words) {
     const u64 head = entry[0];
     switch (static_cast<Kind>(head & 0xf)) {
@@ -1296,32 +1506,8 @@ size_t GpuSplit::Execute(const u64* entry, size_t words) {
             auto* const maxwell3d = static_cast<Maxwell3D*>(engine);
             constexpr u32 cb_data = MAXWELL3D_REG_INDEX(const_buffer.buffer);
             if (method - cb_data < 16 && (head & HasSegment) == 0) {
-                // Single constant buffer words in a row (macros write them one by one) go up in
-                // one write. They are executable: each entry would only consume the sink first.
-                std::array<u32, 64> methods;
-                std::array<u32, 64> arguments;
-                methods[0] = method;
-                arguments[0] = argument;
-                u32 count = 1;
-                while (count < methods.size() && count < words) {
-                    const u64 next = entry[count];
-                    const u32 next_method = static_cast<u32>((next >> 8) & 0xffff);
-                    if (static_cast<Kind>(next & 0xf) != Kind::Method || (next & HasSegment) != 0 ||
-                        next_method - cb_data >= 16) {
-                        break;
-                    }
-                    methods[count] = next_method;
-                    arguments[count] = static_cast<u32>(next >> 32);
-                    ++count;
-                }
-                maxwell3d->ConsumeSink(*system);
-                if (count == 1) {
-                    maxwell3d->CallMethod(*system, method, argument, true);
-                } else {
-                    maxwell3d->CallConstBufferWords(*system, methods.data(), arguments.data(),
-                                                    count);
-                }
-                return count;
+                return ExecuteConstBufferWordsRun(*system, maxwell3d, entry, words, method,
+                                                  argument);
             }
             if ((head & Direct) != 0) {
                 maxwell3d->ConsumeSink(*system);
@@ -1333,7 +1519,7 @@ size_t GpuSplit::Execute(const u64* entry, size_t words) {
                 if ((head & HasSegment) != 0) {
                     maxwell3d->current_dma_segment = entry[1];
                 }
-                maxwell3d->CallMethod(*system, method, argument, (head & IsLast) != 0);
+                maxwell3d->CallMethodBackExecutable(*system, method, argument, (head & IsLast) != 0);
             }
             return (head & HasSegment) != 0 ? 2 : 1;
         }
@@ -1361,6 +1547,16 @@ size_t GpuSplit::Execute(const u64* entry, size_t words) {
         const u32 amount = static_cast<u32>(head >> 32);
         const size_t data = (head & HasSegment) != 0 ? 3 : 2;
         auto* const engine = back_engine;
+        if (engine->fast_maxwell3d) {
+            auto* const maxwell3d = static_cast<Tegra::Engines::Maxwell3D*>(engine);
+            maxwell3d->ConsumeSink(*system);
+            if ((head & HasSegment) != 0) {
+                maxwell3d->current_dma_segment = entry[2];
+            }
+            maxwell3d->CallMultiMethod(*system, method, reinterpret_cast<const u32*>(entry + data),
+                                       amount, static_cast<u32>(entry[1]));
+            return data + (amount + 1) / 2;
+        }
         if (!engine->reports_fast_draw_breaks) {
             Nx2FastDraw::Break(Nx2FastDraw::Reason::OtherEngine);
         }
@@ -1391,6 +1587,27 @@ size_t GpuSplit::Execute(const u64* entry, size_t words) {
             ->WriteConstBufferBlock(*system, slot_mask, slot_last,
                                     reinterpret_cast<const u32*>(entry + 3), count);
         return 3 + (count + 1) / 2;
+    }
+    case Kind::CbBind: {
+        const u32 stage = static_cast<u32>((head >> 8) & 0xff);
+        const u32 value = static_cast<u32>(head >> 32);
+        static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
+            ->BindConstBufferFast(*system, stage, value);
+        return 1;
+    }
+    case Kind::AddInstances: {
+        using Tegra::Engines::Maxwell3D;
+        const u32 count = static_cast<u32>(head >> 32);
+        auto* const maxwell3d = static_cast<Maxwell3D*>(back_engine);
+        maxwell3d->ConsumeSink(*system);
+        maxwell3d->draw_manager.AddDeferredInstances(*maxwell3d, count);
+        constexpr u32 draw_begin = MAXWELL3D_REG_INDEX(draw.begin);
+        maxwell3d->dirty.flags[maxwell3d->dirty.tables[0][draw_begin]] = true;
+        maxwell3d->dirty.flags[maxwell3d->dirty.tables[1][draw_begin]] = true;
+        if (maxwell3d->render_view_writes) {
+            VideoCommon::Nx2RenderView::NoteWrite(*maxwell3d->render_view_writes, draw_begin);
+        }
+        return 1;
     }
     case Kind::Call: {
         if ((head & FastDrawNeutral) == 0) {
@@ -1518,18 +1735,38 @@ void GpuSplit::RenderLoop() {
     Common::SetCurrentThreadName("GPURender");
     Common::SetCurrentThreadPriority(Common::ThreadPriority::High);
     Common::SetCurrentThreadToPerformanceCores();
+    if (Settings::values.pin_gpu_threads.GetValue()) {
+        Common::PinCurrentThread(Common::PinnedRole::GpuRender);
+    }
     system->RegisterHostThread();
     on_render_thread = true;
+    render_flush_active.store(true, std::memory_order_release);
+    const auto run_flush = [](void* self_ptr) {
+        auto* const self = static_cast<GpuSplit*>(self_ptr);
+        self->render_flush_requested.store(false, std::memory_order_seq_cst);
+        if (self->render_flush_hook != nullptr) {
+            self->render_flush_hook(self->render_flush_argument);
+        }
+    };
     const bool profile = Nx2Profile::Enabled();
     const auto cpu_start = profile ? Common::CurrentThreadCpuTimeNs() : std::nullopt;
     u64 packets{};
     Nx2Profile::Report("GPU render thread");
     for (;;) {
+        if (render_flush_requested.load(std::memory_order_relaxed) &&
+            render_flush_hook != nullptr) [[unlikely]] {
+            run_flush(this);
+        }
         const auto kind = [&] {
             const Nx2Profile::Scope scope{Nx2Profile::Zone::SplitWait};
-            return render_follower->PlayNext();
+            return render_follower->PlayNext(&render_flush_requested, run_flush, this);
         }();
+        if (kind == Nx2RenderFollower::Kind::Wake) {
+            run_flush(this);
+            continue;
+        }
         if (kind == Nx2RenderFollower::Kind::Stop) {
+            run_flush(this);
             break;
         }
         if (two_positions) {
@@ -1538,6 +1775,7 @@ void GpuSplit::RenderLoop() {
         ++packets;
         Nx2Profile::Report("GPU render thread");
     }
+    render_flush_active.store(false, std::memory_order_seq_cst);
     const double joined = packets != 0 ? 100.0 * static_cast<double>(render_joins) /
                                              static_cast<double>(packets)
                                        : 0.0;
@@ -1906,6 +2144,8 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
     system->RegisterHostThread();
     u64 read_position = 0;
     const bool idle_trace = BackIdleTrace::Enabled();
+    const bool has_render_follower = render_follower.has_value();
+    bool is_quiet = back_quiet.load(std::memory_order_relaxed);
     u64 idle_since = 0;
     while (!stop_token.stop_requested()) {
         Nx2Profile::Report("GPU back thread", true);
@@ -1920,9 +2160,10 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
             const auto spin_start = g_acquire_counting ? std::chrono::steady_clock::now()
                                                        : std::chrono::steady_clock::time_point{};
             // The front usually sends more within microseconds: spin briefly before sleeping.
-            for (u32 spins = 0; spins < 8192 && available == read_position &&
-                                !hook_requested.load(std::memory_order_relaxed);
-                 ++spins) {
+            for (u32 spins = 0; spins < 8192 && available == read_position; ++spins) {
+                if ((spins & 31) == 0 && hook_requested.load(std::memory_order_relaxed)) {
+                    break;
+                }
                 Pause();
                 available = published.load(std::memory_order_acquire);
             }
@@ -1937,7 +2178,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 hook_requested.store(false, std::memory_order_seq_cst);
                 // The front may already see everything consumed: Drain() waits for back_quiet
                 // too, so the deferred submit can't overlap whatever the front does next.
-                if (!back_quiet.load(std::memory_order_relaxed)) {
+                if (!is_quiet) {
                     if (!Posts(PostedOp::IdleHook)) {
                         WaitRender();
                     }
@@ -1945,6 +2186,7 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                         idle_hook(idle_argument);
                     }
                     back_quiet.store(true, std::memory_order_seq_cst);
+                    is_quiet = true;
                     NotifyFront();
                 }
                 available = published.load(std::memory_order_acquire);
@@ -1971,19 +2213,66 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
         }
         u64 last_store = read_position;
         // Before any entry runs, so a front that sees these entries consumed also sees this.
-        if (back_quiet.load(std::memory_order_relaxed)) {
+        if (is_quiet) {
             back_quiet.store(false, std::memory_order_seq_cst);
+            is_quiet = false;
         }
-        if (RenderPending()) {
+        if (has_render_follower && render_follower->Pending()) {
             ++render_overlap_entries;
         }
+        u32 batch_entries = 0;
+        u64 notified_wait_target = ~u64{0};
         while (read_position != available) {
             const size_t index = read_position & RingMask;
             back_entry_start = read_position;
-            const size_t size =
-                Execute(&ring[index], std::min<u64>(available - read_position, RingWords - index));
+            const u64* const entry = &ring[index];
+            const u64 head = entry[0];
+            size_t size;
+            switch (static_cast<Kind>(head & 0xf)) {
+            case Kind::Wrap:
+                size = 0;
+                break;
+            case Kind::Engine:
+                back_engine = reinterpret_cast<Tegra::Engines::EngineInterface*>(entry[1]);
+                size = 2;
+                break;
+            case Kind::State: {
+                const u32 count = static_cast<u32>(head >> 32);
+                const u32 last_break = (head & HasBreak) != 0
+                                           ? static_cast<u32>((head >> 8) & 0xffff)
+                                           : Tegra::Engines::Maxwell3D::NoBreak;
+                static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
+                    ->WriteStateRegisters(
+                        *system, std::span<const u64, StateFlagWords>{entry + 1, StateFlagWords},
+                        std::span<const u64>{entry + 1 + StateFlagWords, count}, last_break);
+                size = 1 + StateFlagWords + count;
+                break;
+            }
+            case Kind::CbData: {
+                const u16 slot_mask = static_cast<u16>((head >> 16) & 0xffff);
+                const u32 count = static_cast<u32>(head >> 32);
+                std::array<u8, 16> slot_last;
+                std::memcpy(slot_last.data(), entry + 1, sizeof(slot_last));
+                static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
+                    ->WriteConstBufferBlock(*system, slot_mask, slot_last,
+                                            reinterpret_cast<const u32*>(entry + 3), count);
+                size = 3 + (count + 1) / 2;
+                break;
+            }
+            case Kind::CbBind: {
+                const u32 stage = static_cast<u32>((head >> 8) & 0xff);
+                const u32 value = static_cast<u32>(head >> 32);
+                static_cast<Tegra::Engines::Maxwell3D*>(back_engine)
+                    ->BindConstBufferFast(*system, stage, value);
+                size = 1;
+                break;
+            }
+            default:
+                size = Execute(entry, std::min<u64>(available - read_position, RingWords - index));
+                break;
+            }
             read_position += size != 0 ? size : RingWords - index;
-            if (hook_requested.load(std::memory_order_relaxed) &&
+            if ((++batch_entries & 15) == 0 && hook_requested.load(std::memory_order_relaxed) &&
                 idle_hook != nullptr) [[unlikely]] {
                 if (!Posts(PostedOp::IdleHook)) {
                     WaitRender();
@@ -1991,11 +2280,15 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 hook_requested.store(false, std::memory_order_seq_cst);
                 idle_hook(idle_argument);
             }
-            // Hand ring space back now and then while working through a long batch, and at once
-            // when the front waits for this position (WaitForWriters).
-            if ((read_position - last_store >= 4096 ||
-                 read_position >= wait_target.load(std::memory_order_relaxed)) &&
+            // Hand ring space back now and then while working through a long batch, and once
+            // when the front waits for a target position (WaitForWriters).
+            const u64 wt = wait_target.load(std::memory_order_relaxed);
+            const bool hit_wait_target = wt != notified_wait_target && read_position >= wt;
+            if ((read_position - last_store >= 4096 || hit_wait_target) &&
                 read_position != available) {
+                if (hit_wait_target) {
+                    notified_wait_target = wt;
+                }
                 SealFencedEntries(read_position);
                 consumed.store(read_position, std::memory_order_seq_cst);
                 if (two_positions) {
@@ -2004,6 +2297,13 @@ void GpuSplit::BackLoop(std::stop_token stop_token) {
                 last_store = read_position;
                 NotifyFront();
             }
+        }
+        if (hook_requested.load(std::memory_order_relaxed) && idle_hook != nullptr) [[unlikely]] {
+            if (!Posts(PostedOp::IdleHook)) {
+                WaitRender();
+            }
+            hook_requested.store(false, std::memory_order_seq_cst);
+            idle_hook(idle_argument);
         }
         // No join: the front's waits read "played" with EDEN_NX2_RENDER_PLAYED=1 (FrontPosition),
         // and it takes the scheduler only once the back is quiet (above, after its join).
