@@ -227,10 +227,22 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
         tmp.path, "01007EF00011E000", "1122334455667788", "Pack B", six_word_pack, disabled);
     CHECK(allowed_when_disabled.ok);
 
-    // Replacing an existing 1020-word pack using different casing on a case-insensitive filesystem
-    // must exclude the same directory by filesystem identity instead of double-counting 2040 words.
-    const auto replaced_same_pack = InstallSelectedCheats(
+    // Replacing an existing 1020-word pack in place must exclude the target directory on all OSes.
+    const auto replaced_exact_pack = InstallSelectedCheats(
+        tmp.path, "01007EF00011E000", "1122334455667788", "Pack A", four_big,
+        std::vector<std::string>{"Pack B"});
+    CHECK(replaced_exact_pack.ok);
+
+    // Replacing using different casing ("pack a" vs "Pack A"): on case-insensitive volumes
+    // (Windows/macOS), both resolve to the same directory and must succeed (1020 words); on
+    // case-sensitive volumes (Linux ext4), they are distinct directories (2040 words > 1024).
+    std::error_code eq_ec;
+    const bool case_insensitive_fs =
+        std::filesystem::equivalent(tmp.path / "01007EF00011E000" / "Pack A",
+                                    tmp.path / "01007EF00011E000" / "pack a", eq_ec) &&
+        !eq_ec;
+    const auto replaced_different_case = InstallSelectedCheats(
         tmp.path, "01007EF00011E000", "1122334455667788", "pack a", four_big,
         std::vector<std::string>{"Pack B"});
-    CHECK(replaced_same_pack.ok);
+    CHECK(replaced_different_case.ok == case_insensitive_fs);
 }
