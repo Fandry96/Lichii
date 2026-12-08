@@ -1011,6 +1011,40 @@ jobs:
             throw "build/release/bin holds FlyHigh model files, which must not ship: $($unshippable.FullName -join ', ')"
           }
 
+      - name: Build Windows per-user NSIS installer
+        if: startsWith(matrix.platform, 'windows') && !inputs.nsight_aftermath && !inputs.pgo_train
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $makensis = (Get-Command makensis -ErrorAction SilentlyContinue)?.Source
+          if (-not $makensis -and (Test-Path 'C:\Program Files (x86)\NSIS\makensis.exe')) {
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+          if (-not $makensis) {
+            choco install -y nsis --no-progress
+            $makensis = 'C:\Program Files (x86)\NSIS\makensis.exe'
+          }
+          $installerDir = Join-Path (Get-Location) 'build/release/installer'
+          New-Item -ItemType Directory -Force $installerDir | Out-Null
+          $manifestPath = Join-Path $installerDir 'install-manifest.txt'
+          $binDir = (Resolve-Path 'build/release/bin').Path
+          python tools/windows/build_installer_manifest.py --source-dir $binDir --output $manifestPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $variant = if ('${{ matrix.pgo }}' -eq 'true') { 'pgo' } else { 'standard' }
+          $outExe = Join-Path $installerDir "lichii-${{ github.sha }}-${{ matrix.platform }}-setup.exe"
+          & $makensis `
+            "-DPRODUCT_VERSION=build-${{ github.run_number }}" `
+            "-DARCH=x86_64" `
+            "-DVARIANT=$variant" `
+            "-DBINARY_SOURCE_DIR=$binDir" `
+            "-DMANIFEST_FILE=$manifestPath" `
+            "-DOUT_FILE=$outExe" `
+            dist/installer.nsi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path $outExe -PathType Leaf)) {
+            throw "NSIS did not produce $outExe"
+          }
+
       # A self-contained app bundle: macdeployqt copies Qt and every other Homebrew library both
       # programs load into the bundle, then the leftover Homebrew and build-tree search paths are
       # removed so a machine with Homebrew still uses the bundled copies. Ad-hoc signed, not
@@ -1146,6 +1180,16 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
+      - name: Upload Windows installer
+        if: startsWith(matrix.platform, 'windows') && !inputs.nsight_aftermath && !inputs.pgo_train
+        uses: actions/upload-artifact@v7
+        with:
+          name: lichii-installer-${{ matrix.platform }}-${{ github.sha }}
+          path: build/release/installer/lichii-${{ github.sha }}-${{ matrix.platform }}-setup.exe
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
       - name: Upload Windows symbols
         if: startsWith(matrix.platform, 'windows')
         uses: actions/upload-artifact@v7
@@ -1226,6 +1270,10 @@ jobs:
               for file in "$artifact"*.zip "$artifact"*.dmg; do
                 [[ -e "$file" ]] && cp "$file" "dist/$(strip_sha "$(basename "$file")")"
               done
+            elif compgen -G "$artifact*-setup.exe" > /dev/null; then
+              for file in "$artifact"*-setup.exe; do
+                [[ -e "$file" ]] && cp "$file" "dist/$(strip_sha "$(basename "$file")")"
+              done
             else
               (cd "$artifact" && zip -qr "${GITHUB_WORKSPACE}/dist/$(strip_sha "$name").zip" .)
             fi
@@ -1261,6 +1309,12 @@ jobs:
             appimage=$(link AppImage "$1.AppImage")
             tar=$(link tar.gz "$1.tar.gz")
             echo "${appimage}${appimage:+${tar:+ · }}${tar}"
+          }
+          windows_pkg() {
+            local zip installer
+            zip=$(link "$2" "$1.zip")
+            installer=$(link "$3" "$1-setup.exe")
+            echo "${zip}${zip:+${installer:+ · }}${installer}"
           }
           has_pgo=$(compgen -G 'dist/*-pgo.*' || true)
           row() {
@@ -1299,10 +1353,10 @@ jobs:
 
           ## Windows
 
-          Windows packages are in-place zip files: extract and run \`lichii.exe\`, or \`eden-cli.exe\` from a terminal.
+          Windows packages ship as a portable zip (extract and run \`lichii.exe\`, or \`eden-cli.exe\` from a terminal) and a per-user installer (\`-setup.exe\`, installs under \`%LOCALAPPDATA%\\Lichii\` without requiring administrator privileges).
 
           $({
-            row "amd64 / x86_64" "$(link zip lichii-windows-x86_64.zip)" "$(link "PGO zip" lichii-windows-x86_64-pgo.zip)" "Both built with clang-cl and ThinLTO; the PGO zip adds a profile trained on Ocarina of Time"
+            row "amd64 / x86_64" "$(windows_pkg lichii-windows-x86_64 zip installer)" "$(windows_pkg lichii-windows-x86_64-pgo "PGO zip" "PGO installer")" "Both built with clang-cl and ThinLTO; the PGO build adds a profile trained on Ocarina of Time"
           } | table)
 
           ## macOS
