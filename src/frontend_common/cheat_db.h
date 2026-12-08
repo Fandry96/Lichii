@@ -49,6 +49,8 @@ struct InstallResult {
     std::filesystem::path installed_file;
     std::string pack_name;
     std::size_t cheat_count{};
+    std::size_t opcode_count{};
+    std::size_t combined_opcode_count{};
     std::string error;
 };
 
@@ -59,12 +61,15 @@ struct InstallResult {
 /// uppercase prefix used by Atmosphère / Lichii cheat filenames (<build_id>.txt).
 [[nodiscard]] std::optional<std::string> NormalizeBuildId(std::string_view raw);
 
-/// Sanitizes a user-supplied pack folder name so it is safe on Windows, macOS, and Linux
-/// and cannot escape the game's load directory.
+/// Sanitizes a user-supplied pack folder name so it is safe on Windows, macOS, and Linux,
+/// never splits a UTF-8 codepoint, and cannot escape the game's load directory.
 [[nodiscard]] std::string SanitizePackName(std::string_view raw);
 
-/// Builds `<base_url>/<TITLE_ID>.json` after verifying the base URL uses HTTPS
-/// (or HTTP strictly for localhost / 127.0.0.1 mirrors).
+/// Returns true iff `url` uses HTTPS with a non-empty host, or HTTP strictly for
+/// `localhost` or `127.0.0.1` (with an optional `:port`).
+[[nodiscard]] bool IsAllowedCatalogUrl(std::string_view url);
+
+/// Builds `<base_url>/<TITLE_ID>.json` after verifying `base_url` passes `IsAllowedCatalogUrl`.
 [[nodiscard]] std::optional<std::string> BuildCatalogUrl(std::string_view base_url,
                                                          std::string_view title_id);
 
@@ -79,13 +84,24 @@ struct InstallResult {
 /// Formats selected cheats into an Atmosphère/Lichii text cheat buffer (master codes first).
 [[nodiscard]] std::string FormatCheatFile(std::span<const CheatItem> selected_cheats);
 
+/// Resolves the validated destination path
+/// `<load_root>/<TITLE_ID>/<sanitized_pack>/cheats/<BUILD_ID>.txt` if all inputs are valid.
+[[nodiscard]] std::optional<std::filesystem::path> ResolveCheatFilePath(
+    const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
+    std::string_view pack_name);
+
+/// Counts total enabled cheat VM opcode words from other enabled packs for the same title+build.
+[[nodiscard]] std::size_t CountOtherEnabledPackOpcodes(
+    const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
+    std::string_view exclude_pack_name, std::span<const std::string> disabled_addons = {});
+
 /// Atomically installs selected cheats into
 /// `<load_root>/<TITLE_ID>/<sanitized_pack>/cheats/<BUILD_ID>.txt` after validating that
-/// Lichii's TextCheatParser accepts the generated file.
-[[nodiscard]] InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
-                                                  std::string_view title_id,
-                                                  std::string_view build_id,
-                                                  std::string_view pack_name,
-                                                  std::span<const CheatItem> selected_cheats);
+/// Lichii's TextCheatParser accepts the file and that the combined enabled opcode count stays
+/// within DmntCheatVm::MaximumProgramOpcodeCount.
+[[nodiscard]] InstallResult InstallSelectedCheats(
+    const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
+    std::string_view pack_name, std::span<const CheatItem> selected_cheats,
+    std::span<const std::string> disabled_addons = {});
 
 } // namespace FrontendCommon::CheatDb

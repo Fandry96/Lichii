@@ -42,8 +42,9 @@ private:
     void CancelActiveFetch();
     void ImportLocalJson();
     void ApplyParsedCatalog(FrontendCommon::CheatDb::ParseResult parsed,
-                            const QString& source_label);
+                            const QString& source_label, bool cancel_active_fetch = false);
     void PopulateBuildSelector();
+    void UpdateBuildMatchLabel();
     void ResetBuildSelection();
     void PopulateCheatList();
     void UpdateCheatPreview();

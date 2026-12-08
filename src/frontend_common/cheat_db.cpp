@@ -6,14 +6,22 @@
 #include <cctype>
 #include <filesystem>
 #include <fstream>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_set>
 #include <vector>
+
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 #include <nlohmann/json.hpp>
 
+#include "common/fs/path_util.h"
 #include "core/memory/cheat_engine.h"
+#include "core/memory/dmnt_cheat_vm.h"
 #include "frontend_common/cheat_db.h"
 
 namespace FrontendCommon::CheatDb {
@@ -26,6 +34,15 @@ namespace {
 
 [[nodiscard]] char ToUpperAscii(unsigned char ch) noexcept {
     return static_cast<char>(std::toupper(ch));
+}
+
+[[nodiscard]] std::string ToLowerAscii(std::string_view input) {
+    std::string out;
+    out.reserve(input.size());
+    for (const char ch : input) {
+        out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(ch))));
+    }
+    return out;
 }
 
 [[nodiscard]] std::string TrimWhitespace(std::string_view input) {
@@ -78,6 +95,27 @@ namespace {
 
 [[nodiscard]] bool IsAllZeros(std::string_view hex) noexcept {
     return std::ranges::all_of(hex, [](char ch) { return ch == '0'; });
+}
+
+[[nodiscard]] std::filesystem::path PathFromUtf8(std::string_view utf8) {
+    return std::filesystem::path(std::u8string_view(
+        reinterpret_cast<const char8_t*>(utf8.data()), utf8.size()));
+}
+
+[[nodiscard]] std::size_t Utf8SequenceLength(unsigned char lead) noexcept {
+    if ((lead & 0x80U) == 0) {
+        return 1;
+    }
+    if ((lead & 0xE0U) == 0xC0U) {
+        return 2;
+    }
+    if ((lead & 0xF0U) == 0xE0U) {
+        return 3;
+    }
+    if ((lead & 0xF8U) == 0xF0U) {
+        return 4;
+    }
+    return 0;
 }
 
 [[nodiscard]] std::string ExtractAttribution(const nlohmann::json& value) {
@@ -164,6 +202,65 @@ namespace {
     return c_it != norm_cand.end();
 }
 
+[[nodiscard]] std::size_t CountEnabledOpcodes(
+    std::span<const Core::Memory::CheatEntry> entries) noexcept {
+    std::size_t total = 0;
+    for (const auto& entry : entries) {
+        if (entry.enabled) {
+            total += entry.definition.num_opcodes;
+        }
+    }
+    return total;
+}
+
+[[nodiscard]] bool IsValidPort(std::string_view port_str) noexcept {
+    if (port_str.empty() || port_str.size() > 5) {
+        return false;
+    }
+    unsigned int val = 0;
+    for (const char ch : port_str) {
+        if (ch < '0' || ch > '9') {
+            return false;
+        }
+        val = val * 10U + static_cast<unsigned int>(ch - '0');
+    }
+    return val >= 1U && val <= 65535U;
+}
+
+[[nodiscard]] bool AtomicReplaceFile(const std::filesystem::path& temp_file,
+                                     const std::filesystem::path& target_file,
+                                     std::string& error_out) {
+#ifdef _WIN32
+    if (!MoveFileExW(temp_file.c_str(), target_file.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        error_out = "Failed to replace cheat file (Win32 error " +
+                    std::to_string(GetLastError()) + ").";
+        return false;
+    }
+    return true;
+#else
+    std::error_code ec;
+    std::filesystem::rename(temp_file, target_file, ec);
+    if (ec) {
+        error_out = "Failed to finalize cheat file: " + ec.message();
+        return false;
+    }
+    return true;
+#endif
+}
+
+[[nodiscard]] std::size_t CountOpcodesInFile(const std::filesystem::path& file_path) {
+    std::ifstream in(file_path, std::ios::binary);
+    if (!in) {
+        return 0;
+    }
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    const std::string text = ss.str();
+    const auto parsed = Core::Memory::TextCheatParser{}.Parse(text);
+    return CountEnabledOpcodes(parsed);
+}
+
 } // namespace
 
 std::optional<std::string> NormalizeTitleId(std::string_view raw) {
@@ -212,14 +309,44 @@ std::string SanitizePackName(std::string_view raw) {
     cleaned.reserve(std::min(raw.size(), kMaxPackNameLength));
     bool prev_space = false;
 
-    for (const char ch : raw) {
-        const auto uch = static_cast<unsigned char>(ch);
+    for (std::size_t i = 0; i < raw.size();) {
+        const auto uch = static_cast<unsigned char>(raw[i]);
+        const std::size_t seq_len = Utf8SequenceLength(uch);
+        if (seq_len == 0 || i + seq_len > raw.size()) {
+            ++i;
+            continue;
+        }
+        if (seq_len > 1) {
+            bool valid_cont = true;
+            for (std::size_t k = 1; k < seq_len; ++k) {
+                if ((static_cast<unsigned char>(raw[i + k]) & 0xC0U) != 0x80U) {
+                    valid_cont = false;
+                    break;
+                }
+            }
+            if (!valid_cont) {
+                ++i;
+                continue;
+            }
+            if (cleaned.size() + seq_len > kMaxPackNameLength) {
+                break;
+            }
+            cleaned.append(raw.substr(i, seq_len));
+            prev_space = false;
+            i += seq_len;
+            continue;
+        }
+
+        const char ch = raw[i++];
         if (uch < 0x20 || uch == 0x7F) {
             continue;
         }
         if (ch == '/' || ch == '\\' || ch == ':' || ch == '*' || ch == '?' || ch == '"' ||
             ch == '<' || ch == '>' || ch == '|') {
             if (!cleaned.empty() && !prev_space) {
+                if (cleaned.size() + 1 > kMaxPackNameLength) {
+                    break;
+                }
                 cleaned.push_back(' ');
                 prev_space = true;
             }
@@ -227,16 +354,19 @@ std::string SanitizePackName(std::string_view raw) {
         }
         if (std::isspace(uch) != 0) {
             if (!cleaned.empty() && !prev_space) {
+                if (cleaned.size() + 1 > kMaxPackNameLength) {
+                    break;
+                }
                 cleaned.push_back(' ');
                 prev_space = true;
             }
             continue;
         }
-        cleaned.push_back(ch);
-        prev_space = false;
-        if (cleaned.size() >= kMaxPackNameLength) {
+        if (cleaned.size() + 1 > kMaxPackNameLength) {
             break;
         }
+        cleaned.push_back(ch);
+        prev_space = false;
     }
 
     // Trim trailing spaces and dots (disallowed on Windows directory names).
@@ -256,6 +386,67 @@ std::string SanitizePackName(std::string_view raw) {
     return cleaned;
 }
 
+bool IsAllowedCatalogUrl(std::string_view raw_url) {
+    const std::string trimmed = TrimWhitespace(raw_url);
+    if (trimmed.empty()) {
+        return false;
+    }
+    for (const char ch : trimmed) {
+        const auto uch = static_cast<unsigned char>(ch);
+        if (uch <= 0x20 || uch == 0x7F) {
+            return false;
+        }
+    }
+
+    const auto scheme_sep = trimmed.find("://");
+    if (scheme_sep == std::string::npos) {
+        return false;
+    }
+    const std::string scheme = ToLowerAscii(std::string_view{trimmed}.substr(0, scheme_sep));
+    const std::string_view rest = std::string_view{trimmed}.substr(scheme_sep + 3);
+    if (rest.empty()) {
+        return false;
+    }
+
+    const auto authority_end = rest.find_first_of("/?#");
+    const std::string_view authority =
+        authority_end == std::string_view::npos ? rest : rest.substr(0, authority_end);
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        return false;
+    }
+
+    std::string_view host = authority;
+    if (!host.empty() && host.front() == '[') {
+        const auto close_bracket = host.find(']');
+        if (close_bracket == std::string_view::npos) {
+            return false;
+        }
+        const std::string_view trailing = host.substr(close_bracket + 1);
+        if (!trailing.empty() && (trailing.front() != ':' || !IsValidPort(trailing.substr(1)))) {
+            return false;
+        }
+        host = host.substr(1, close_bracket - 1);
+    } else if (const auto colon = host.rfind(':'); colon != std::string_view::npos) {
+        if (!IsValidPort(host.substr(colon + 1))) {
+            return false;
+        }
+        host = host.substr(0, colon);
+    }
+
+    if (host.empty()) {
+        return false;
+    }
+
+    if (scheme == "https") {
+        return true;
+    }
+    if (scheme == "http") {
+        const std::string lower_host = ToLowerAscii(host);
+        return lower_host == "localhost" || lower_host == "127.0.0.1";
+    }
+    return false;
+}
+
 std::optional<std::string> BuildCatalogUrl(std::string_view base_url, std::string_view title_id) {
     const auto norm_tid = NormalizeTitleId(title_id);
     if (!norm_tid) {
@@ -263,20 +454,7 @@ std::optional<std::string> BuildCatalogUrl(std::string_view base_url, std::strin
     }
 
     std::string base = TrimWhitespace(base_url);
-    if (base.empty()) {
-        return std::nullopt;
-    }
-    for (const char ch : base) {
-        const auto uch = static_cast<unsigned char>(ch);
-        if (uch <= 0x20 || uch == 0x7F) {
-            return std::nullopt;
-        }
-    }
-
-    const bool is_https = base.starts_with("https://") && base.size() > 8;
-    const bool is_local_http =
-        base.starts_with("http://127.0.0.1") || base.starts_with("http://localhost");
-    if (!is_https && !is_local_http) {
+    if (!IsAllowedCatalogUrl(base)) {
         return std::nullopt;
     }
 
@@ -354,11 +532,13 @@ ParseResult ParseTitleCatalogJson(std::string_view json_text, std::string_view e
                 continue;
             }
 
-            // Verify that Lichii's TextCheatParser accepts this cheat block.
+            // Require exactly one parser entry of the expected kind per catalog row.
             const auto parsed = parser.Parse(formatted);
             const bool valid =
-                is_master ? (!parsed.empty() && parsed[0].definition.num_opcodes > 0)
-                          : (parsed.size() >= 2 && parsed[1].definition.num_opcodes > 0);
+                is_master
+                    ? (parsed.size() == 1 && parsed[0].definition.num_opcodes > 0)
+                    : (parsed.size() == 2 && parsed[0].definition.num_opcodes == 0 &&
+                       parsed[1].definition.num_opcodes > 0);
             if (!valid) {
                 ++result.skipped_invalid_cheats;
                 continue;
@@ -431,10 +611,114 @@ std::string FormatCheatFile(std::span<const CheatItem> selected_cheats) {
     return out;
 }
 
+std::optional<std::filesystem::path> ResolveCheatFilePath(
+    const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
+    std::string_view pack_name) {
+    if (load_root.empty()) {
+        return std::nullopt;
+    }
+    const auto norm_tid = NormalizeTitleId(title_id);
+    const auto norm_bid = NormalizeBuildId(build_id);
+    if (!norm_tid || !norm_bid) {
+        return std::nullopt;
+    }
+
+    const std::string safe_pack = SanitizePackName(pack_name);
+    const std::filesystem::path title_dir = load_root / PathFromUtf8(*norm_tid);
+    const std::filesystem::path target_file =
+        title_dir / PathFromUtf8(safe_pack) / "cheats" / PathFromUtf8(*norm_bid + ".txt");
+    if (!IsPathInsideRoot(target_file, title_dir)) {
+        return std::nullopt;
+    }
+    return target_file;
+}
+
+std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
+                                         std::string_view title_id, std::string_view build_id,
+                                         std::string_view exclude_pack_name,
+                                         std::span<const std::string> disabled_addons) {
+    const auto norm_tid = NormalizeTitleId(title_id);
+    const auto norm_bid = NormalizeBuildId(build_id);
+    if (load_root.empty() || !norm_tid || !norm_bid) {
+        return 0;
+    }
+
+    const std::filesystem::path title_dir = load_root / PathFromUtf8(*norm_tid);
+    std::error_code ec;
+    if (!std::filesystem::is_directory(title_dir, ec)) {
+        return 0;
+    }
+
+    std::unordered_set<std::string> disabled_set;
+    disabled_set.reserve(disabled_addons.size());
+    for (const auto& name : disabled_addons) {
+        disabled_set.insert(name);
+    }
+
+    const std::string excluded = SanitizePackName(exclude_pack_name);
+    const std::string upper_txt = *norm_bid + ".txt";
+    const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
+
+    std::size_t total_opcodes = 0;
+    std::error_code iter_ec;
+    for (const auto& entry : std::filesystem::directory_iterator(title_dir, iter_ec)) {
+        if (iter_ec) {
+            break;
+        }
+        const std::string entry_name = Common::FS::PathToUTF8String(entry.path().filename());
+        if (disabled_set.contains(entry_name)) {
+            continue;
+        }
+        std::error_code entry_ec;
+        if (entry.is_directory(entry_ec)) {
+            if (entry_name == excluded) {
+                continue;
+            }
+            std::error_code sub_iter_ec;
+            for (const auto& sub : std::filesystem::directory_iterator(entry.path(), sub_iter_ec)) {
+                if (sub_iter_ec) {
+                    break;
+                }
+                std::error_code sub_ec;
+                if (!sub.is_directory(sub_ec)) {
+                    continue;
+                }
+                const std::string sub_name =
+                    ToLowerAscii(Common::FS::PathToUTF8String(sub.path().filename()));
+                if (sub_name != "cheats") {
+                    continue;
+                }
+                const auto upper_path = sub.path() / PathFromUtf8(upper_txt);
+                const auto lower_path = sub.path() / PathFromUtf8(lower_txt);
+                std::error_code upper_ec;
+                const bool has_upper = std::filesystem::is_regular_file(upper_path, upper_ec);
+                if (has_upper) {
+                    total_opcodes += CountOpcodesInFile(upper_path);
+                }
+                std::error_code lower_ec;
+                const bool has_lower = std::filesystem::is_regular_file(lower_path, lower_ec);
+                if (has_lower) {
+                    std::error_code eq_ec;
+                    const bool same =
+                        has_upper && std::filesystem::equivalent(upper_path, lower_path, eq_ec);
+                    if (!same) {
+                        total_opcodes += CountOpcodesInFile(lower_path);
+                    }
+                }
+                break;
+            }
+        } else if (entry.is_regular_file(entry_ec) && entry_name.starts_with("cheat_")) {
+            total_opcodes += CountOpcodesInFile(entry.path());
+        }
+    }
+    return total_opcodes;
+}
+
 InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
                                     std::string_view title_id, std::string_view build_id,
                                     std::string_view pack_name,
-                                    std::span<const CheatItem> selected_cheats) {
+                                    std::span<const CheatItem> selected_cheats,
+                                    std::span<const std::string> disabled_addons) {
     InstallResult result;
     if (load_root.empty()) {
         result.error = "Load directory is not configured.";
@@ -456,6 +740,12 @@ InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
     }
 
     const std::string safe_pack = SanitizePackName(pack_name);
+    const auto target_opt = ResolveCheatFilePath(load_root, *norm_tid, *norm_bid, safe_pack);
+    if (!target_opt) {
+        result.error = "Refusing to write outside the game's load directory.";
+        return result;
+    }
+
     const std::string content = FormatCheatFile(selected_cheats);
     if (content.empty()) {
         result.error = "Selected cheats contain no valid cheat code.";
@@ -464,22 +754,38 @@ InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
 
     const Core::Memory::TextCheatParser parser;
     const auto parsed = parser.Parse(content);
-    const bool has_any_opcode = std::ranges::any_of(
-        parsed, [](const Core::Memory::CheatEntry& entry) { return entry.definition.num_opcodes > 0; });
-    if (!has_any_opcode) {
+    const std::size_t selected_opcodes = CountEnabledOpcodes(parsed);
+    if (selected_opcodes == 0) {
         result.error = "Generated cheat file failed CheatEngine validation.";
         return result;
     }
 
-    const std::filesystem::path title_dir = load_root / *norm_tid;
-    const std::filesystem::path cheats_dir = title_dir / safe_pack / "cheats";
-    const std::filesystem::path target_file = cheats_dir / (*norm_bid + ".txt");
-    const std::filesystem::path temp_file = cheats_dir / (*norm_bid + ".txt.tmp");
-
-    if (!IsPathInsideRoot(target_file, title_dir)) {
-        result.error = "Refusing to write outside the game's load directory.";
+    constexpr std::size_t kMaxVmOpcodes = Core::Memory::DmntCheatVm::MaximumProgramOpcodeCount;
+    if (selected_opcodes > kMaxVmOpcodes) {
+        result.error = "Selected cheats require " + std::to_string(selected_opcodes) +
+                       " VM opcode words, exceeding the maximum of " +
+                       std::to_string(kMaxVmOpcodes) +
+                       ". Deselect some cheats and try again.";
         return result;
     }
+
+    const std::size_t other_opcodes =
+        CountOtherEnabledPackOpcodes(load_root, *norm_tid, *norm_bid, safe_pack, disabled_addons);
+    const std::size_t combined_opcodes = selected_opcodes + other_opcodes;
+    if (combined_opcodes > kMaxVmOpcodes) {
+        result.error = "Combined enabled cheats for this build would require " +
+                       std::to_string(combined_opcodes) + " VM opcode words (" +
+                       std::to_string(selected_opcodes) + " selected + " +
+                       std::to_string(other_opcodes) +
+                       " from other enabled packs), exceeding the VM limit of " +
+                       std::to_string(kMaxVmOpcodes) +
+                       ". Disable another cheat pack or select fewer cheats.";
+        return result;
+    }
+
+    const std::filesystem::path target_file = *target_opt;
+    const std::filesystem::path cheats_dir = target_file.parent_path();
+    const std::filesystem::path temp_file = cheats_dir / PathFromUtf8(*norm_bid + ".txt.tmp");
 
     std::error_code ec;
     std::filesystem::create_directories(cheats_dir, ec);
@@ -504,24 +810,20 @@ InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
         }
     }
 
-    std::filesystem::rename(temp_file, target_file, ec);
-    if (ec) {
-        // On Windows, rename over an existing file can fail on some filesystems; replace cleanly.
+    std::string replace_error;
+    if (!AtomicReplaceFile(temp_file, target_file, replace_error)) {
         std::error_code rm_ec;
-        std::filesystem::remove(target_file, rm_ec);
-        ec.clear();
-        std::filesystem::rename(temp_file, target_file, ec);
-        if (ec) {
-            std::filesystem::remove(temp_file, rm_ec);
-            result.error = "Failed to finalize cheat file: " + ec.message();
-            return result;
-        }
+        std::filesystem::remove(temp_file, rm_ec);
+        result.error = std::move(replace_error);
+        return result;
     }
 
     result.ok = true;
     result.installed_file = target_file;
     result.pack_name = safe_pack;
     result.cheat_count = selected_cheats.size();
+    result.opcode_count = selected_opcodes;
+    result.combined_opcode_count = combined_opcodes;
     return result;
 }
 

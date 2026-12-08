@@ -3,6 +3,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
+#include <span>
 #include <vector>
 
 #include <fmt/format.h>
@@ -30,6 +32,7 @@
 #include <QVBoxLayout>
 
 #include "common/fs/path_util.h"
+#include "common/settings.h"
 #include "lichii/cheats/cheat_browser_dialog.h"
 
 namespace {
@@ -113,6 +116,7 @@ void CheatBrowserDialog::BuildUi() {
     build_selector = new QComboBox(this);
     build_selector->setMinimumWidth(200);
     connect(build_selector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        UpdateBuildMatchLabel();
         ResetBuildSelection();
         PopulateCheatList();
     });
@@ -149,7 +153,34 @@ void CheatBrowserDialog::BuildUi() {
         if (item) {
             const auto idx = static_cast<std::size_t>(item->data(kCheatIndexRole).toULongLong());
             if (idx < checked_states.size()) {
-                checked_states[idx] = (item->checkState() == Qt::Checked);
+                const bool is_checked = (item->checkState() == Qt::Checked);
+                checked_states[idx] = is_checked;
+                // Keep master codes mutually exclusive since TextCheatParser rejects multiple
+                // master blocks with opcodes in a single cheat file.
+                const int build_idx = build_selector->currentIndex();
+                if (is_checked && build_idx >= 0 &&
+                    static_cast<std::size_t>(build_idx) < catalog.builds.size()) {
+                    const auto& build = catalog.builds[static_cast<std::size_t>(build_idx)];
+                    if (idx < build.cheats.size() && build.cheats[idx].is_master) {
+                        const QSignalBlocker blocker(cheat_list);
+                        for (std::size_t j = 0; j < build.cheats.size() && j < checked_states.size();
+                             ++j) {
+                            if (j != idx && build.cheats[j].is_master && checked_states[j]) {
+                                checked_states[j] = false;
+                            }
+                        }
+                        for (int row = 0; row < cheat_list->count(); ++row) {
+                            QListWidgetItem* other = cheat_list->item(row);
+                            const auto other_idx = static_cast<std::size_t>(
+                                other->data(kCheatIndexRole).toULongLong());
+                            if (other_idx != idx && other_idx < checked_states.size() &&
+                                !checked_states[other_idx] &&
+                                other->checkState() == Qt::Checked) {
+                                other->setCheckState(Qt::Unchecked);
+                            }
+                        }
+                    }
+                }
             }
         }
         UpdateInstallState();
@@ -225,11 +256,24 @@ void CheatBrowserDialog::FetchCatalog() {
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Lichii-CheatBrowser/1.0"));
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
-                         QNetworkRequest::NoLessSafeRedirectPolicy);
+                         QNetworkRequest::UserVerifiedRedirectPolicy);
 
     QNetworkReply* reply = network->get(request);
     active_reply = reply;
     timeout_timer->start(kFetchTimeoutMs);
+
+    connect(reply, &QNetworkReply::redirected, this, [this, reply](const QUrl& target_url) {
+        if (reply != active_reply) {
+            return;
+        }
+        const QUrl resolved = reply->url().resolved(target_url);
+        if (FrontendCommon::CheatDb::IsAllowedCatalogUrl(resolved.toString().toStdString())) {
+            emit reply->redirectAllowed();
+        } else {
+            reply->abort();
+            SetStatus(tr("Blocked redirect to disallowed URL: %1").arg(resolved.toString()), true);
+        }
+    });
 
     connect(reply, &QNetworkReply::readyRead, this, [this, reply] {
         if (reply != active_reply) {
@@ -300,22 +344,33 @@ void CheatBrowserDialog::ImportLocalJson() {
         SetStatus(tr("Failed to open %1.").arg(path), true);
         return;
     }
-    if (file.size() > static_cast<qint64>(FrontendCommon::CheatDb::kMaxCatalogBytes)) {
+    const QByteArray bytes =
+        file.read(static_cast<qint64>(FrontendCommon::CheatDb::kMaxCatalogBytes) + 1);
+    if (file.error() != QFileDevice::NoError) {
+        SetStatus(tr("Failed reading %1: %2").arg(path, file.errorString()), true);
+        return;
+    }
+    if (static_cast<std::size_t>(bytes.size()) > FrontendCommon::CheatDb::kMaxCatalogBytes) {
         SetStatus(tr("Selected JSON file exceeds the 4 MiB safety limit."), true);
         return;
     }
-    const QByteArray bytes = file.readAll();
     const std::string_view payload(bytes.constData(), static_cast<std::size_t>(bytes.size()));
     ApplyParsedCatalog(
         FrontendCommon::CheatDb::ParseTitleCatalogJson(payload, title_id_hex.toStdString()),
-        QFileInfo(path).fileName());
+        QFileInfo(path).fileName(), true);
 }
 
 void CheatBrowserDialog::ApplyParsedCatalog(FrontendCommon::CheatDb::ParseResult parsed,
-                                            const QString& source_label) {
+                                            const QString& source_label,
+                                            bool cancel_active_fetch) {
     if (!parsed.ok) {
         SetStatus(QString::fromStdString(parsed.error), true);
         return;
+    }
+
+    if (cancel_active_fetch) {
+        CancelActiveFetch();
+        fetch_button->setEnabled(true);
     }
 
     catalog = std::move(parsed.catalog);
@@ -365,24 +420,37 @@ void CheatBrowserDialog::PopulateBuildSelector() {
 
     if (matched_index >= 0) {
         build_selector->setCurrentIndex(matched_index);
+    } else if (!catalog.builds.empty()) {
+        build_selector->setCurrentIndex(0);
+    }
+
+    UpdateBuildMatchLabel();
+    ResetBuildSelection();
+    PopulateCheatList();
+}
+
+void CheatBrowserDialog::UpdateBuildMatchLabel() {
+    const int build_idx = build_selector->currentIndex();
+    if (catalog.builds.empty() || build_idx < 0 ||
+        static_cast<std::size_t>(build_idx) >= catalog.builds.size()) {
+        match_status_label->setText(tr("No builds loaded."));
+        return;
+    }
+
+    const auto& selected_build = catalog.builds[static_cast<std::size_t>(build_idx)];
+    if (detected_build_id && *detected_build_id == selected_build.build_id) {
         match_status_label->setText(
             tr("<span style='color:#2e9d5b;'>Exact match for your game's Build ID.</span>"));
-    } else if (catalog.builds.empty()) {
-        match_status_label->setText(tr("No builds loaded."));
     } else if (detected_build_id) {
-        build_selector->setCurrentIndex(0);
         match_status_label->setText(
-            tr("<span style='color:#c77d19;'>No exact match for Build ID %1 — showing other "
-               "game versions (cheats may not work on your version).</span>")
-                .arg(QString::fromStdString(*detected_build_id)));
+            tr("<span style='color:#c77d19;'>Selected build %1 differs from your game's Build ID "
+               "%2 (cheats may not work on your version).</span>")
+                .arg(QString::fromStdString(selected_build.build_id),
+                     QString::fromStdString(*detected_build_id)));
     } else {
-        build_selector->setCurrentIndex(0);
         match_status_label->setText(
             tr("Build ID could not be detected automatically; choose your game's Build ID."));
     }
-
-    ResetBuildSelection();
-    PopulateCheatList();
 }
 
 void CheatBrowserDialog::ResetBuildSelection() {
@@ -393,8 +461,19 @@ void CheatBrowserDialog::ResetBuildSelection() {
     }
     const auto& build = catalog.builds[static_cast<std::size_t>(build_idx)];
     checked_states.resize(build.cheats.size(), false);
+    // Preselect only when a single master code exists so conflicting masters are never auto-checked.
+    std::size_t master_count = 0;
+    std::size_t first_master = 0;
     for (std::size_t i = 0; i < build.cheats.size(); ++i) {
-        checked_states[i] = build.cheats[i].is_master;
+        if (build.cheats[i].is_master) {
+            if (master_count == 0) {
+                first_master = i;
+            }
+            ++master_count;
+        }
+    }
+    if (master_count == 1) {
+        checked_states[first_master] = true;
     }
 }
 
@@ -457,14 +536,38 @@ void CheatBrowserDialog::UpdateCheatPreview() {
 
 void CheatBrowserDialog::SetAllVisibleChecked(bool checked) {
     const QSignalBlocker blocker(cheat_list);
-    const Qt::CheckState state = checked ? Qt::Checked : Qt::Unchecked;
+    const int build_idx = build_selector->currentIndex();
+    const auto* build = (build_idx >= 0 && static_cast<std::size_t>(build_idx) < catalog.builds.size())
+                            ? &catalog.builds[static_cast<std::size_t>(build_idx)]
+                            : nullptr;
+
+    bool master_already_checked = false;
+    if (checked && build != nullptr) {
+        for (std::size_t i = 0; i < build->cheats.size() && i < checked_states.size(); ++i) {
+            if (build->cheats[i].is_master && checked_states[i]) {
+                master_already_checked = true;
+                break;
+            }
+        }
+    }
+
     for (int i = 0; i < cheat_list->count(); ++i) {
         QListWidgetItem* item = cheat_list->item(i);
-        item->setCheckState(state);
         const auto idx = static_cast<std::size_t>(item->data(kCheatIndexRole).toULongLong());
-        if (idx < checked_states.size()) {
-            checked_states[idx] = checked;
+        if (idx >= checked_states.size()) {
+            continue;
         }
+        bool next_state = checked;
+        if (checked && build != nullptr && idx < build->cheats.size() &&
+            build->cheats[idx].is_master) {
+            if (master_already_checked && !checked_states[idx]) {
+                next_state = false;
+            } else {
+                master_already_checked = true;
+            }
+        }
+        item->setCheckState(next_state ? Qt::Checked : Qt::Unchecked);
+        checked_states[idx] = next_state;
     }
     UpdateInstallState();
 }
@@ -502,9 +605,33 @@ void CheatBrowserDialog::InstallSelected() {
     }
 
     const auto load_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir);
+    const std::string pack_name = pack_name_edit->text().toStdString();
+    if (const auto existing = FrontendCommon::CheatDb::ResolveCheatFilePath(
+            load_dir, title_id_hex.toStdString(), build.build_id, pack_name)) {
+        std::error_code ec;
+        if (std::filesystem::exists(*existing, ec)) {
+            const QString existing_path =
+                QString::fromStdString(Common::FS::PathToUTF8String(*existing));
+            const auto reply = QMessageBox::question(
+                this, tr("Replace Existing Cheat File?"),
+                tr("A cheat file already exists at:\n%1\n\nReplacing it will remove any "
+                   "unselected cheats currently stored in that file. Continue?")
+                    .arg(existing_path),
+                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+            if (reply != QMessageBox::Yes) {
+                return;
+            }
+        }
+    }
+
+    const auto disabled_it = Settings::values.disabled_addons.find(title_id);
+    const std::span<const std::string> disabled =
+        disabled_it != Settings::values.disabled_addons.end()
+            ? std::span<const std::string>{disabled_it->second}
+            : std::span<const std::string>{};
+
     const auto install = FrontendCommon::CheatDb::InstallSelectedCheats(
-        load_dir, title_id_hex.toStdString(), build.build_id,
-        pack_name_edit->text().toStdString(), selected);
+        load_dir, title_id_hex.toStdString(), build.build_id, pack_name, selected, disabled);
 
     if (!install.ok) {
         QMessageBox::critical(this, tr("Cheat Install Failed"),

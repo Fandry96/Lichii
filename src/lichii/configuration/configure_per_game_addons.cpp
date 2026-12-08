@@ -262,7 +262,12 @@ void ConfigurePerGameAddons::OpenCheatBrowser() {
     }
 
     QString build_id;
-    if (file != nullptr) {
+    const bool has_pending_update_change = std::any_of(
+        update_items.cbegin(), update_items.cend(), [](const QStandardItem* item) {
+            return item != nullptr &&
+                   item->checkState() != item->data(LOADED_CHECK_STATE).toInt();
+        });
+    if (!has_pending_update_change && file != nullptr) {
         if (const auto loader = Loader::GetLoader(system, file, title_id)) {
             if (const auto hex = loader->ReadMainBuildIdHex(system); hex && !hex->empty()) {
                 build_id = QString::fromStdString(*hex);

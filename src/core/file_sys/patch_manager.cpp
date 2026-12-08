@@ -1672,10 +1672,34 @@ std::vector<Core::Memory::CheatEntry> PatchManager::CreateCheatList(const BuildI
     for (const auto& subdir : patch_dirs) {
         if (std::find(disabled.cbegin(), disabled.cend(), subdir->GetName()) == disabled.cend()) {
             if (auto cheats_dir = FindSubdirectoryCaseless(subdir, "cheats"); cheats_dir != nullptr) {
+                const auto upper_name = fmt::format(
+                    "{}.txt", Common::HexToString(build_id_, true).substr(0, sizeof(u64) * 2));
+                const auto lower_name = fmt::format(
+                    "{}.txt", Common::HexToString(build_id_, false).substr(0, sizeof(u64) * 2));
+                const auto upper_file = cheats_dir->GetFile(upper_name);
+                const auto lower_file = cheats_dir->GetFile(lower_name);
                 if (auto const res = ReadCheatFileFromFolder(title_id, build_id_, cheats_dir, true))
                     std::copy(res->begin(), res->end(), std::back_inserter(out));
-                if (auto const res = ReadCheatFileFromFolder(title_id, build_id_, cheats_dir, false))
-                    std::copy(res->begin(), res->end(), std::back_inserter(out));
+                bool same_file = upper_name == lower_name;
+                if (!same_file && upper_file != nullptr && lower_file != nullptr) {
+                    same_file = upper_file == lower_file;
+                    if (!same_file && !upper_file->GetFullPath().empty() &&
+                        !lower_file->GetFullPath().empty()) {
+                        std::error_code eq_ec;
+                        const auto upper_full = upper_file->GetFullPath();
+                        const auto lower_full = lower_file->GetFullPath();
+                        const std::filesystem::path upper_path{std::u8string_view(
+                            reinterpret_cast<const char8_t*>(upper_full.data()), upper_full.size())};
+                        const std::filesystem::path lower_path{std::u8string_view(
+                            reinterpret_cast<const char8_t*>(lower_full.data()), lower_full.size())};
+                        same_file = std::filesystem::equivalent(upper_path, lower_path, eq_ec);
+                    }
+                }
+                if (!same_file) {
+                    if (auto const res =
+                            ReadCheatFileFromFolder(title_id, build_id_, cheats_dir, false))
+                        std::copy(res->begin(), res->end(), std::back_inserter(out));
+                }
             }
         }
     }
