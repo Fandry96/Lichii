@@ -67,18 +67,32 @@ TEST_CASE("CheatDb sanitizes pack folder names against traversal and reserved na
     CHECK(SanitizePackName("nul.txt") == "Online Cheats");
     CHECK(SanitizePackName("   ") == "Online Cheats");
     CHECK(SanitizePackName(std::string(120, 'A')).size() == kMaxPackNameLength);
+
+    // UTF-8 multi-byte character at boundary must not be split into invalid UTF-8.
+    const std::string utf8_boundary = std::string(63, 'A') + "\xC3\xA9"; // 63 ASCII + 'é' (2 bytes)
+    const std::string sanitized_utf8 = SanitizePackName(utf8_boundary);
+    CHECK(sanitized_utf8 == std::string(63, 'A'));
 }
 
-TEST_CASE("CheatDb builds HTTPS-safe catalog URLs", "[frontend_common][cheat_db]") {
+TEST_CASE("CheatDb builds HTTPS-safe catalog URLs and validates redirect targets",
+          "[frontend_common][cheat_db]") {
     CHECK(BuildCatalogUrl(kDefaultDatabaseBaseUrl, "01007ef00011e000") ==
           std::optional<std::string>{
               "https://raw.githubusercontent.com/HamletDuFromage/switch-cheats-db/master/cheats/"
               "01007EF00011E000.json"});
     CHECK(BuildCatalogUrl("http://127.0.0.1:8080/cheats/", "01007ef00011e000") ==
           std::optional<std::string>{"http://127.0.0.1:8080/cheats/01007EF00011E000.json"});
+    CHECK(BuildCatalogUrl("http://localhost:9000/cheats", "01007ef00011e000") ==
+          std::optional<std::string>{"http://localhost:9000/cheats/01007EF00011E000.json"});
+    CHECK_FALSE(BuildCatalogUrl("http://localhost.evil.com/cheats", "01007ef00011e000").has_value());
+    CHECK_FALSE(BuildCatalogUrl("http://127.0.0.1.evil.com/cheats", "01007ef00011e000").has_value());
     CHECK_FALSE(BuildCatalogUrl("http://example.com/cheats", "01007ef00011e000").has_value());
     CHECK_FALSE(BuildCatalogUrl("file:///etc/passwd", "01007ef00011e000").has_value());
     CHECK_FALSE(BuildCatalogUrl("https://example.com/has space", "01007ef00011e000").has_value());
+    CHECK(IsAllowedCatalogUrl("https://example.com/file.json"));
+    CHECK(IsAllowedCatalogUrl("http://localhost:8080/file.json"));
+    CHECK_FALSE(IsAllowedCatalogUrl("http://localhost.evil.com/file.json"));
+    CHECK_FALSE(IsAllowedCatalogUrl("http://user@localhost/file.json"));
 }
 
 TEST_CASE("CheatDb parses Switch cheat JSON, matches Build ID, and skips invalid entries",
@@ -92,6 +106,7 @@ TEST_CASE("CheatDb parses Switch cheat JSON, matches Build ID, and skips invalid
             "[Infinite Health]": "[Infinite Health]\n04000000 00001234 00000063\n",
             "[Headerless Speed]": "04000000 00005678 00000002",
             "[Broken Entry]": "not valid opcodes at all",
+            "[Multi Section]": "[Multi Section]\n04000000 00000010 00000001\n[Smuggled]\n04000000 00000020 00000002\n",
             "[NonString]": 42
         },
         "1122334455667788": {
@@ -106,7 +121,7 @@ TEST_CASE("CheatDb parses Switch cheat JSON, matches Build ID, and skips invalid
     REQUIRE(parsed.ok);
     CHECK(parsed.catalog.title_id == "01007EF00011E000");
     CHECK(parsed.catalog.attribution == "source: Community DB");
-    CHECK(parsed.skipped_invalid_cheats == 2);
+    CHECK(parsed.skipped_invalid_cheats == 3);
     REQUIRE(parsed.catalog.builds.size() == 2);
 
     const auto* matched = FindMatchingBuild(
@@ -167,4 +182,48 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
         tmp.path, "01007EF00011E000", "ABCDEF0123456789", "../My Pack/Cheats", updated);
     REQUIRE(reinstalled.ok);
     CHECK(reinstalled.cheat_count == 1);
+    CHECK(reinstalled.opcode_count == 3);
+
+    // Reject a selection whose combined VM opcodes exceed MaximumProgramOpcodeCount (1024 words).
+    // Each line "04000000 00001234 00000001" is 3 opcode words; 85 lines = 255 words per cheat.
+    std::string big_body;
+    for (int line = 0; line < 85; ++line) {
+        big_body += "04000000 00001234 00000001\n";
+    }
+    std::vector<CheatItem> too_large;
+    for (int idx = 0; idx < 5; ++idx) {
+        too_large.push_back(CheatItem{
+            .name = "Big_" + std::to_string(idx),
+            .code = "[Big_" + std::to_string(idx) + "]\n" + big_body,
+            .is_master = false,
+        });
+    }
+    const auto rejected_single = InstallSelectedCheats(
+        tmp.path, "01007EF00011E000", "ABCDEF0123456789", "Huge Pack", too_large);
+    CHECK_FALSE(rejected_single.ok);
+
+    // Four 255-word cheats = 1020 words fits on its own, but combined with existing 3-word pack
+    // (1023) fits, whereas adding a 6-word pack pushes total to 1026 > 1024 and is rejected.
+    std::vector<CheatItem> four_big(too_large.begin(), too_large.begin() + 4);
+    const auto pack_a = InstallSelectedCheats(
+        tmp.path, "01007EF00011E000", "1122334455667788", "Pack A", four_big);
+    REQUIRE(pack_a.ok);
+    CHECK(pack_a.opcode_count == 1020);
+
+    const std::vector<CheatItem> six_word_pack = {
+        CheatItem{
+            .name = "OverflowPack",
+            .code = "[OverflowPack]\n04000000 00001234 00000001\n04000000 00001238 00000002\n",
+            .is_master = false,
+        },
+    };
+    const auto rejected_combined = InstallSelectedCheats(
+        tmp.path, "01007EF00011E000", "1122334455667788", "Pack B", six_word_pack);
+    CHECK_FALSE(rejected_combined.ok);
+
+    // If Pack A is disabled, Pack B installs cleanly.
+    const std::vector<std::string> disabled{"Pack A"};
+    const auto allowed_when_disabled = InstallSelectedCheats(
+        tmp.path, "01007EF00011E000", "1122334455667788", "Pack B", six_word_pack, disabled);
+    CHECK(allowed_when_disabled.ok);
 }
