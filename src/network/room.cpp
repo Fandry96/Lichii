@@ -800,7 +800,8 @@ void Room::RoomImpl::BroadcastRoomInformation() {
             packet.Write(member.user_data.avatar_url);
         }
     }
-    WriteRoomModManifestTail(packet, room_information.preferred_game.id, room_information.mod_list);
+    WriteRoomModManifestTail(packet, room_information.preferred_game.id, room_information.mod_list,
+                             room_information.mod_list_truncated);
 
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
@@ -1056,7 +1057,8 @@ bool Room::Create(const std::string& name, const std::string& description,
                   const u32 max_connections, const std::string& host_username,
                   const GameInfo preferred_game,
                   std::unique_ptr<VerifyUser::Backend> verify_backend,
-                  const Room::BanList& ban_list, const std::vector<std::string>& mod_list) {
+                  const Room::BanList& ban_list, const std::vector<std::string>& mod_list,
+                  bool mod_list_truncated) {
     ENetAddress address;
     address.host = ENET_HOST_ANY;
     if (!server_address.empty()) {
@@ -1078,7 +1080,10 @@ bool Room::Create(const std::string& name, const std::string& description,
     room_impl->room_information.port = server_port;
     room_impl->room_information.preferred_game = preferred_game;
     room_impl->room_information.host_username = host_username;
-    room_impl->room_information.mod_list = Common::RoomModManifest::SanitizeModList(mod_list);
+    bool sanitized_truncated = false;
+    room_impl->room_information.mod_list =
+        Common::RoomModManifest::SanitizeModList(mod_list, &sanitized_truncated);
+    room_impl->room_information.mod_list_truncated = mod_list_truncated || sanitized_truncated;
     room_impl->password = password;
     room_impl->verify_backend = std::move(verify_backend);
     room_impl->username_ban_list = ban_list.first;

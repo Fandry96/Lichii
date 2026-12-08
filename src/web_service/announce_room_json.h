@@ -27,7 +27,8 @@ public:
     void SetRoomInformation(const std::string& name, const std::string& description, const u16 port,
                             const u32 max_player, const u32 net_version, const bool has_password,
                             const AnnounceMultiplayerRoom::GameInfo& preferred_game,
-                            const std::vector<std::string>& mod_list = {}) override;
+                            const std::vector<std::string>& mod_list = {},
+                            bool mod_list_truncated = false) override;
     void AddPlayer(const AnnounceMultiplayerRoom::Member& member) override;
     WebResult Update() override;
     WebResult Register() override;

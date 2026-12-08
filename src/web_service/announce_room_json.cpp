@@ -49,8 +49,14 @@ static void to_json(nlohmann::json& json, const Room& room) {
     json["maxPlayers"] = room.information.member_slots;
     json["netVersion"] = room.net_version;
     json["hasPassword"] = room.has_password;
-    if (!room.information.mod_list.empty()) {
-        json["mods"] = Common::RoomModManifest::SanitizeModList(room.information.mod_list);
+    bool sanitized_truncated = false;
+    const auto sanitized_mods =
+        Common::RoomModManifest::SanitizeModList(room.information.mod_list, &sanitized_truncated);
+    if (!sanitized_mods.empty()) {
+        json["mods"] = sanitized_mods;
+    }
+    if (room.information.mod_list_truncated || sanitized_truncated) {
+        json["modsTruncated"] = true;
     }
     if (room.members.size() > 0) {
         nlohmann::json member_json = room.members;
@@ -80,19 +86,30 @@ static void from_json(const nlohmann::json& json, Room& room) {
     } catch (const nlohmann::detail::out_of_range& e) {
         LOG_DEBUG(Network, "Out of range {}", e.what());
     }
+    bool json_truncated = false;
+    if (const auto trunc_it = json.find("modsTruncated");
+        trunc_it != json.end() && trunc_it->is_boolean()) {
+        json_truncated = trunc_it->get<bool>();
+    }
     if (const auto mods_it = json.find("mods"); mods_it != json.end() && mods_it->is_array()) {
+        constexpr std::size_t kMaxRawJsonMods = Common::RoomModManifest::kMaxRoomMods * 8;
         std::vector<std::string> raw_mods;
         for (const auto& item : *mods_it) {
             if (item.is_string()) {
-                raw_mods.push_back(item.get<std::string>());
-                if (raw_mods.size() >= Common::RoomModManifest::kMaxRoomMods) {
+                if (raw_mods.size() >= kMaxRawJsonMods) {
+                    json_truncated = true;
                     break;
                 }
+                raw_mods.push_back(item.get<std::string>());
             }
         }
-        room.information.mod_list = Common::RoomModManifest::SanitizeModList(raw_mods);
+        bool sanitized_truncated = false;
+        room.information.mod_list =
+            Common::RoomModManifest::SanitizeModList(raw_mods, &sanitized_truncated);
+        room.information.mod_list_truncated = json_truncated || sanitized_truncated;
     } else {
         room.information.mod_list.clear();
+        room.information.mod_list_truncated = json_truncated;
     }
 }
 
@@ -104,7 +121,8 @@ void RoomJson::SetRoomInformation(const std::string& name, const std::string& de
                                   const u16 port, const u32 max_player, const u32 net_version,
                                   const bool has_password,
                                   const AnnounceMultiplayerRoom::GameInfo& preferred_game,
-                                  const std::vector<std::string>& mod_list) {
+                                  const std::vector<std::string>& mod_list,
+                                  bool mod_list_truncated) {
     room.information.name = name;
     room.information.description = description;
     room.information.port = port;
@@ -112,7 +130,10 @@ void RoomJson::SetRoomInformation(const std::string& name, const std::string& de
     room.net_version = net_version;
     room.has_password = has_password;
     room.information.preferred_game = preferred_game;
-    room.information.mod_list = Common::RoomModManifest::SanitizeModList(mod_list);
+    bool sanitized_truncated = false;
+    room.information.mod_list =
+        Common::RoomModManifest::SanitizeModList(mod_list, &sanitized_truncated);
+    room.information.mod_list_truncated = mod_list_truncated || sanitized_truncated;
 }
 void RoomJson::AddPlayer(const AnnounceMultiplayerRoom::Member& member) {
     room.members.push_back(member);
