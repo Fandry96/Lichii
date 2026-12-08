@@ -220,27 +220,27 @@ public:
     /// Samples only already-installed sources so HID timing threads never enumerate SDL backends.
     void ForceUpdate() override {
         if (kind == AnyKind::Motion) {
+            std::vector<std::shared_ptr<Common::Input::InputDevice>> motion_devices;
+            {
+                std::scoped_lock lock{state_mutex};
+                motion_devices.reserve(sources.size());
+                for (const auto& entry : sources) {
+                    if (entry.device) {
+                        motion_devices.push_back(entry.device);
+                    }
+                }
+            }
+            for (const auto& dev : motion_devices) {
+                dev->ForceUpdate();
+            }
+
             std::optional<Common::Input::CallbackStatus> status;
             u64 seq = 0;
             {
                 std::scoped_lock lock{state_mutex};
                 bool any_button_held = false;
-                for (auto& entry : sources) {
-                    if (!entry.device) {
-                        continue;
-                    }
-                    if (const auto live = entry.device->ReadButton(); live.has_value()) {
-                        entry.pressed = live->inverted ? !live->value : live->value;
-                        if (entry.pressed) {
-                            any_button_held = true;
-                            status = Common::Input::CallbackStatus{
-                                .type = Common::Input::InputType::Button,
-                                .button_status = *live,
-                            };
-                            seq = ++emit_sequence;
-                            break;
-                        }
-                    } else if (entry.pressed) {
+                for (const auto& entry : sources) {
+                    if (entry.pressed) {
                         any_button_held = true;
                         status = Common::Input::CallbackStatus{
                             .type = Common::Input::InputType::Button,
@@ -287,41 +287,29 @@ public:
         }
 
         // AnyKind::Button
+        std::vector<std::shared_ptr<Common::Input::InputDevice>> button_devices;
+        {
+            std::scoped_lock lock{state_mutex};
+            button_devices.reserve(sources.size());
+            for (const auto& entry : sources) {
+                if (entry.device) {
+                    button_devices.push_back(entry.device);
+                }
+            }
+        }
+        for (const auto& dev : button_devices) {
+            dev->ForceUpdate();
+        }
+
         Common::Input::CallbackStatus status{};
         u64 seq = 0;
         {
             std::scoped_lock lock{state_mutex};
-            SampleLiveButtonsLocked();
             status = BuildButtonOrTriggerCallbackLocked();
             RecordButtonEmissionLocked(status);
             seq = ++emit_sequence;
         }
         EmitOrdered(seq, status);
-    }
-
-    std::optional<Common::Input::ButtonStatus> ReadButton() const override {
-        if (kind != AnyKind::Button) {
-            return std::nullopt;
-        }
-        std::scoped_lock lock{state_mutex};
-        bool pressed = false;
-        for (const auto& entry : sources) {
-            if (entry.device) {
-                if (const auto live = entry.device->ReadButton(); live.has_value()) {
-                    const bool live_pressed = live->inverted ? !live->value : live->value;
-                    if (live_pressed) {
-                        pressed = true;
-                        break;
-                    }
-                    continue;
-                }
-            }
-            if (entry.pressed) {
-                pressed = true;
-                break;
-            }
-        }
-        return MakeButtonStatus(pressed);
     }
 
 private:
@@ -359,16 +347,6 @@ private:
             .type = Common::Input::InputType::Button,
             .button_status = MakeButtonStatus(pressed),
         };
-    }
-
-    void SampleLiveButtonsLocked() {
-        for (auto& entry : sources) {
-            if (entry.device) {
-                if (const auto live = entry.device->ReadButton(); live.has_value()) {
-                    entry.pressed = live->inverted ? !live->value : live->value;
-                }
-            }
-        }
     }
 
     bool AnyButtonPressedLocked() const {
@@ -569,7 +547,6 @@ private:
             }
 
             if (kind == AnyKind::Button) {
-                SampleLiveButtonsLocked();
                 const auto next_status = BuildButtonOrTriggerCallbackLocked();
                 const bool next_pressed = AnyButtonPressedLocked();
                 const bool next_has_trigger =

@@ -58,14 +58,6 @@ public:
         }
     }
 
-    std::optional<Common::Input::ButtonStatus> ReadButton() const override {
-        std::scoped_lock lock{button_mutex};
-        if (!has_button) {
-            return std::nullopt;
-        }
-        return last_button;
-    }
-
     std::string id;
     mutable std::mutex button_mutex;
     Common::Input::ButtonStatus last_button{};
@@ -263,7 +255,6 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
         press("pad1_a", true);
         REQUIRE(observed.size() == 1);
         CHECK(observed.back() == true);
-        CHECK(btn->ReadButton().value().value == true);
 
         // Pad 2 press while pad 1 held -> still true, no duplicate edge
         press("pad2_a", true);
@@ -272,13 +263,11 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
         // Pad 1 release while pad 2 still held -> stays true
         press("pad1_a", false);
         CHECK(observed.size() == 1);
-        CHECK(btn->ReadButton().value().value == true);
 
         // Pad 2 release -> transitions to false
         press("pad2_a", false);
         REQUIRE(observed.size() == 2);
         CHECK(observed.back() == false);
-        CHECK(btn->ReadButton().value().value == false);
 
         // Fallback (keyboard) press and release also work
         press("kb_a", true);
@@ -424,7 +413,12 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
             {"color", "1"},
         });
         REQUIRE(color_probe);
-        CHECK_FALSE(color_probe->ReadButton().has_value());
+        int probe_events = 0;
+        color_probe->SetCallback({.on_change = [&](const Common::Input::CallbackStatus&) {
+            ++probe_events;
+        }});
+        color_probe->ForceUpdate();
+        CHECK(probe_events == 0);
 
         // Output forwarding reaches connected controllers
         auto out = Common::Input::CreateOutputDevice(Common::ParamPackage{
@@ -473,7 +467,8 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
 
         // Must not have emitted a spurious release; pad3 is now attached too.
         CHECK(edges == std::vector<bool>{true});
-        CHECK(btn->ReadButton().value().value == true);
+        btn->ForceUpdate();
+        CHECK(edges.back() == true);
         CHECK(mock_in->HasLive("pad3_a"));
     }
 
