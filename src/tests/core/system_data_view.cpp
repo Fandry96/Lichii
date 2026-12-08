@@ -1216,14 +1216,32 @@ TEST_CASE("Isolated time-zone mount falls back to UTC or GMT within the isolated
     REQUIRE(isolated.GetTimeZoneRule(rule, rule_size, utc).IsSuccess());
     CHECK(std::ranges::equal(rule, utc_rule));
 
-    // Auto mode also succeeds when the host zone is absent from the isolated archive.
+    // Auto mode also falls back within the isolated archive regardless of the host zone name.
     Settings::values.time_zone_index.SetValue(Settings::TimeZone::Auto);
+    const std::string host_auto = Settings::GetTimeZoneString(Settings::TimeZone::Auto);
+    const std::string_view auto_fallback_name = host_auto == "UTC" ? "GMT" : "UTC";
+    const auto& auto_fallback_rule = host_auto == "UTC" ? gmt_rule : utc_rule;
+    const LocationName auto_expected = host_auto == "UTC" ? gmt : utc;
+    const auto auto_zoneinfo = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(auto_fallback_rule, std::string{auto_fallback_name}),
+        },
+        std::vector<VirtualDir>{}, "zoneinfo");
+    const std::string auto_list = std::string{auto_fallback_name} + "\n";
+    const auto auto_archive = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(std::vector<u8>{'a', 'u', 't', 'o'}, "version.txt"),
+            std::make_shared<VectorVfsFile>(std::vector<u8>(auto_list.begin(), auto_list.end()),
+                                            "binaryList.txt"),
+        },
+        std::vector<VirtualDir>{auto_zoneinfo});
     REQUIRE(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
-                {SystemDataAsset::TimeZoneBinary, utc_and_gmt},
+                {SystemDataAsset::TimeZoneBinary, auto_archive},
             })).IsSuccess());
-    CHECK(isolated.GetConfiguredLocation() == utc);
+    CHECK(isolated.GetConfiguredLocation() == auto_expected);
 
     // If neither configured zone nor UTC/GMT exists in the isolated archive, Mount still fails.
+    Settings::values.time_zone_index.SetValue(Settings::TimeZone::Japan);
     auto missing_fallback = TimeZoneRomFS("no-utc-or-gmt", gmt_rule);
     REQUIRE(missing_fallback->GetSubdirectory("zoneinfo")->DeleteFile("GMT"));
     CHECK(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
@@ -1281,12 +1299,12 @@ TEST_CASE("Scratch applets use System's scratch ProfileManager without touching 
         Kernel::KThread bootstrap{kernel};
         REQUIRE(Kernel::KThread::InitializeDummyThread(scratch, &bootstrap, nullptr).IsSuccess());
         kernel.SetCurrentEmuThread(&bootstrap);
-        REQUIRE(scratch.InitializeForGpuReplay(window, 0) == Core::SystemResultStatus::Success);
         SCOPE_EXIT {
-            scratch.ShutdownMainProcess();
             kernel.SetCurrentEmuThread(nullptr);
             kernel.UnregisterKernelObject(&bootstrap);
         };
+        REQUIRE(scratch.InitializeForGpuReplay(window, 0) == Core::SystemResultStatus::Success);
+        SCOPE_EXIT { scratch.ShutdownMainProcess(); };
 
         auto* process = Kernel::KProcess::Create(kernel);
         REQUIRE(process);
@@ -1318,10 +1336,8 @@ TEST_CASE("Scratch applets use System's scratch ProfileManager without touching 
         auto& memory = process->GetMemory();
 
         Kernel::KServerSession session{kernel};
-        std::optional<std::jthread> server_thread;
         Service::ServerManager server{scratch};
-        server_thread.emplace(
-            kernel.RunOnHostCoreProcess("scratch-applet-test", [&] { server.LoopProcess(); }));
+        server.SkipLoop();
 
         auto applet =
             std::make_shared<Applet>(scratch, std::make_unique<Service::Process>(scratch), false);
@@ -1419,7 +1435,7 @@ TEST_CASE("Scratch applets use System's scratch ProfileManager without touching 
         legacy_default_id = profiles.GetUser(0).value_or(Common::InvalidUUID);
         REQUIRE(legacy_default_id.IsValid());
         REQUIRE(profiles.CreateNewUser(legacy_id, "LegacyOnly").IsSuccess());
-        profiles.WriteUserSaveFile();
+        REQUIRE(profiles.WriteUserSaveFile());
         REQUIRE(std::filesystem::exists(avators / "profiles.dat"));
     }
     run_scratch_checks(legacy_id, legacy_default_id, 1);

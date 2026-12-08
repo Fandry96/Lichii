@@ -344,19 +344,20 @@ void AppletManager::SetWindowSystem(WindowSystem* window_system) {
     if (!params.preselected_user_parameters.empty()) {
         applet->preselected_user_launch_parameter = params.preselected_user_parameters;
     } else if (!native_home) {
-        LaunchParameterAccountPreselectedUser lp{};
+        if (const auto uuid = m_system.GetProfileManager().GetCurrentUser();
+            uuid.has_value() && uuid->IsValid()) {
+            LaunchParameterAccountPreselectedUser lp{};
+            lp.magic = LaunchParameterAccountPreselectedUserMagic;
+            lp.is_account_selected = 1;
+            lp.current_user = *uuid;
 
-        lp.magic = LaunchParameterAccountPreselectedUserMagic;
-        lp.is_account_selected = 1;
+            std::vector<u8> buffer(sizeof(LaunchParameterAccountPreselectedUser));
+            std::memcpy(buffer.data(), &lp, buffer.size());
 
-        const auto uuid = m_system.GetProfileManager().GetCurrentUser();
-        ASSERT(uuid.has_value() && uuid->IsValid());
-        lp.current_user = *uuid;
-
-        std::vector<u8> buffer(sizeof(LaunchParameterAccountPreselectedUser));
-        std::memcpy(buffer.data(), &lp, buffer.size());
-
-        applet->preselected_user_launch_parameter.push_back(std::move(buffer));
+            applet->preselected_user_launch_parameter.push_back(std::move(buffer));
+        } else {
+            ASSERT(m_system.GetProfileManager().IsScratch());
+        }
     }
 
     // Starting from frontend, some applets require input data.
