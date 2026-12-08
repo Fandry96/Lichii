@@ -250,7 +250,7 @@ public:
         return dynamic_features;
     }
 
-    void TickFrame();
+    void TickFrame(bool allow_evict = true);
 
     [[nodiscard]] ComputePipeline* CurrentComputePipeline(u64& native_key);
     /// EDEN_NX2_RENDER_UNLEND_DISPATCH, on the back: CurrentComputePipeline when it is a plain

@@ -195,6 +195,7 @@ struct AstcPushConstants {
     u32 native_tiling;
     std::array<u32, 2> level_extent; // texels of the decoded level; offset 32 like the shader
 };
+static_assert(sizeof(AstcPushConstants) == 40);
 
 constexpr std::array<VkDescriptorSetLayoutBinding, 2> BC_ENCODER_DESCRIPTOR_SET_BINDINGS{{
     {
@@ -754,8 +755,9 @@ void ASTCDecoderPass::AssembleInto(const VideoCommon::ImageInfo& info, u32 skip,
         const VkImageMemoryBarrier image_barrier{
             .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
             .pNext = nullptr,
-            .srcAccessMask = static_cast<VkAccessFlags>(is_initialized ? VK_ACCESS_SHADER_WRITE_BIT
-                                                                       : VK_ACCESS_NONE),
+            .srcAccessMask = static_cast<VkAccessFlags>(
+                is_initialized ? (VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT)
+                               : VK_ACCESS_NONE),
             .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
             .oldLayout = is_initialized ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_UNDEFINED,
             .newLayout = VK_IMAGE_LAYOUT_GENERAL,
@@ -960,6 +962,59 @@ void BcEncoderPass::Encode(VkImageView source, u32 width, u32 height, u32 layers
     });
 }
 
+void BcEncoderPass::EncodeLevels(std::span<const vk::ImageView> level_views, u32 base_width,
+                                 u32 base_height, u32 levels, u32 layers, bool bc3,
+                                 VkBuffer buffer, VkDeviceSize buffer_offset,
+                                 VkDeviceSize buffer_size, std::span<const u64> level_offsets,
+                                 std::span<const u64> layer_bytes, u32 base_layer) {
+    if (levels == 0) {
+        return;
+    }
+    constexpr u32 MaxBatchedLevels = 16;
+    if (levels > MaxBatchedLevels) {
+        for (u32 level = 0; level < levels; ++level) {
+            Encode(*level_views[level], (std::max)(base_width >> level, 1U),
+                   (std::max)(base_height >> level, 1U), layers, bc3, buffer, buffer_offset,
+                   buffer_size, level_offsets[level] + layer_bytes[level] * base_layer);
+        }
+        return;
+    }
+    scheduler.RequestOutsideRenderPassOperationContext();
+    compute_pass_descriptor_queue.Acquire(scheduler, size_t{2} * levels);
+    std::array<BcEncoderPushConstants, MaxBatchedLevels> level_uniforms{};
+    for (u32 level = 0; level < levels; ++level) {
+        const u32 w = (std::max)(base_width >> level, 1U);
+        const u32 h = (std::max)(base_height >> level, 1U);
+        const VkDeviceSize out_offset = level_offsets[level] + layer_bytes[level] * base_layer;
+        compute_pass_descriptor_queue.AddImage(*level_views[level]);
+        compute_pass_descriptor_queue.AddBuffer(buffer, buffer_offset, buffer_size);
+        level_uniforms[level] = BcEncoderPushConstants{
+            .blocks_x = Common::DivCeil(w, 4U),
+            .blocks_y = Common::DivCeil(h, 4U),
+            .width = w,
+            .height = h,
+            .bc3 = bc3 ? 1U : 0U,
+            .out_offset = static_cast<u32>(out_offset / 8),
+        };
+    }
+    const DescriptorUpdateEntry* const base_data{compute_pass_descriptor_queue.UpdateData()};
+    const VkPipeline vk_pipeline = *pipeline;
+    scheduler.Record(
+        [this, vk_pipeline, level_uniforms, levels, layers, base_data](vk::CommandBuffer cmdbuf) {
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, vk_pipeline);
+            for (u32 level = 0; level < levels; ++level) {
+                const VkDescriptorSet set = descriptor_allocator.Commit();
+                device.GetLogical().UpdateDescriptorSet(set, *descriptor_template,
+                                                        base_data + size_t{2} * level);
+                cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *layout, 0, set, {});
+                const auto& uniforms = level_uniforms[level];
+                cmdbuf.PushConstants(*layout, VK_SHADER_STAGE_COMPUTE_BIT, uniforms);
+                cmdbuf.Dispatch(Common::DivCeil(uniforms.blocks_x, 8U),
+                                Common::DivCeil(uniforms.blocks_y, 8U), layers);
+            }
+        });
+}
+
 AstcBcPass::AstcBcPass(const Device& device_, Scheduler& scheduler_,
                       DescriptorPool& descriptor_pool_,
                       ComputePassDescriptorQueue& descriptor_queue_)
@@ -1039,7 +1094,8 @@ void TranscodeAstcBatches(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                           VkBuffer output, VkDeviceSize output_offset, VkDeviceSize output_size,
                           std::span<const u64> level_offsets, std::span<const u64> layer_bytes,
                           bool decode_in_use) {
-    const u32 levels = static_cast<u32>(level_views.size());
+    const u32 levels = static_cast<u32>(level_offsets.size());
+    ASSERT(level_views.size() >= levels);
     const u32 layers = static_cast<u32>(info.resources.layers);
     const u64 layer_stride = info.layer_stride;
     for (u32 base = 0; base < layers; base += batch) {
@@ -1066,18 +1122,14 @@ void TranscodeAstcBatches(ASTCDecoderPass& decoder, BcEncoderPass& encoder,
                 // waits for that (initialized).
                 .initialized = decode_in_use || base != 0,
                 .level_view = [level_views](s32 level) { return *level_views[level]; },
-                // Only the last batch submits. `map` carries this tick: a later batch reading it
+                // Flush only on the last batch. `map` carries this tick: a later batch reading it
                 // after a submit could find it freed, or refilled with the next upload.
                 .wait = base + count >= layers,
                 .levels = levels,
             },
             batch_map, swizzles);
-        for (u32 level = 0; level < levels; ++level) {
-            encoder.Encode(*level_views[level], (std::max)(info.size.width >> level, 1U),
-                           (std::max)(info.size.height >> level, 1U), count, bc3, output,
-                           output_offset, output_size,
-                           level_offsets[level] + layer_bytes[level] * base);
-        }
+        encoder.EncodeLevels(level_views, info.size.width, info.size.height, levels, count, bc3,
+                             output, output_offset, output_size, level_offsets, layer_bytes, base);
     }
 }
 

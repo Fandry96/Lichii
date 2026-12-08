@@ -645,11 +645,7 @@ private:
         if (device && (reduction || maximum)) {
             base = WordAt(split, memory, address, *device, landing == GpuSplit::Landing::Fenced);
         }
-        if (four_words) {
-            memory.NoteWrite(split, address, size);
-        } else {
-            memory.NoteSemaphoreRelease(split, address);
-        }
+        memory.NoteSemaphoreRelease(split, address, size);
         if (!device) {
             return;
         }
