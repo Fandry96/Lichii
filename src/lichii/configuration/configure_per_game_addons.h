@@ -63,6 +63,7 @@ public slots:
 
     void InstallModFolder();
     void InstallModZip();
+    void OpenCheatBrowser();
 
     void AddonDeleteRequested(QList<QModelIndex> selected);
 
