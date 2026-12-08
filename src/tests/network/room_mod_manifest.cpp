@@ -66,11 +66,15 @@ TEST_CASE("RoomModManifest sanitizes, deduplicates, truncates, and bounds mod li
         asc.push_back(name);
     }
     desc.assign(asc.rbegin(), asc.rend());
-    const auto bounded_asc = SanitizeModList(asc);
-    const auto bounded_desc = SanitizeModList(desc);
+    bool asc_truncated = false;
+    bool desc_truncated = false;
+    const auto bounded_asc = SanitizeModList(asc, &asc_truncated);
+    const auto bounded_desc = SanitizeModList(desc, &desc_truncated);
     CHECK(bounded_asc.size() == kMaxRoomMods);
     CHECK(bounded_asc == bounded_desc);
     CHECK(bounded_asc.front() == "Mod_00");
+    CHECK(asc_truncated);
+    CHECK(desc_truncated);
 }
 
 TEST_CASE("RoomModManifest computes match, missing, and extra compatibility diffs",
@@ -99,9 +103,29 @@ TEST_CASE("RoomModManifest computes match, missing, and extra compatibility diff
         const std::vector<std::string> local_mods{"60FPS", "Custom Music"};
         const auto diff = CompareMods(room_mods, local_mods);
         CHECK(diff.status == CompatibilityStatus::Mismatch);
+        CHECK_FALSE(diff.truncated);
         CHECK(diff.matched == std::vector<std::string>{"60FPS"});
         CHECK(diff.missing == std::vector<std::string>{"HD Pack", "Netplay Fix"});
         CHECK(diff.extra == std::vector<std::string>{"Custom Music"});
+    }
+
+    SECTION("Truncated manifests never falsely report Compatible") {
+        const std::vector<std::string> identical{"60FPS", "HD Textures"};
+        const auto room_trunc = CompareMods(identical, identical, true, false);
+        CHECK(room_trunc.status == CompatibilityStatus::Incomplete);
+        CHECK(room_trunc.truncated);
+        CHECK(room_trunc.matched.size() == 2);
+
+        const auto local_trunc = CompareMods(identical, identical, false, true);
+        CHECK(local_trunc.status == CompatibilityStatus::Incomplete);
+        CHECK(local_trunc.truncated);
+
+        // If a mismatch is already visible within the truncated prefix, still report Mismatch + truncated.
+        const std::vector<std::string> room_a{"60FPS", "A"};
+        const std::vector<std::string> local_b{"60FPS", "B"};
+        const auto trunc_mismatch = CompareMods(room_a, local_b, true, false);
+        CHECK(trunc_mismatch.status == CompatibilityStatus::Mismatch);
+        CHECK(trunc_mismatch.truncated);
     }
 }
 
@@ -130,6 +154,27 @@ TEST_CASE("RoomModManifest collects active non-disabled game mods from LoadDir",
     const auto active_without_redirect = CollectActiveGameMods(tmp.path, title_id, disabled, false);
     CHECK(active_without_redirect == std::vector<std::string>{"60FPS", "cheat_quick.txt",
                                                               "Ext Pack", "HD Pack", "Lite Pack"});
+
+    // Inherited parent-title mods (multi-program titles) are merged and overflow sets out_truncated.
+    constexpr u64 parent_id = 0x01007EF00011D000ULL;
+    const auto parent_dir = tmp.path / "01007EF00011D000";
+    CreateDummyFile(parent_dir / "Parent Shared Mod" / "romfs" / "shared.bin");
+    CreateDummyFile(parent_dir / "60FPS" / "exefs" / "dup.pchtxt");
+    bool truncated = false;
+    const auto with_parent =
+        CollectActiveGameMods(tmp.path, title_id, disabled, false, parent_id, &truncated);
+    CHECK_FALSE(truncated);
+    CHECK(with_parent == std::vector<std::string>{"60FPS", "cheat_quick.txt", "Ext Pack",
+                                                  "HD Pack", "Lite Pack", "Parent Shared Mod"});
+
+    // Overflow (> kMaxRoomMods) sets out_truncated so callers never falsely claim full match.
+    for (std::size_t i = 0; i < kMaxRoomMods; ++i) {
+        CreateDummyFile(game_dir / ("Overflow_" + std::to_string(i)) / "romfs" / "f.bin");
+    }
+    const auto overflowed =
+        CollectActiveGameMods(tmp.path, title_id, disabled, false, parent_id, &truncated);
+    CHECK(overflowed.size() == kMaxRoomMods);
+    CHECK(truncated);
 }
 
 TEST_CASE("RoomModPacket preserves backward compatibility for legacy and modern packets",
@@ -174,9 +219,36 @@ TEST_CASE("RoomModPacket preserves backward compatibility for legacy and modern 
 
         u64 game_id = 0;
         std::vector<std::string> decoded;
-        Network::ReadRoomModManifestTail(packet, game_id, decoded);
+        bool truncated = true;
+        Network::ReadRoomModManifestTail(packet, game_id, decoded, &truncated);
         CHECK(game_id == 0x01007EF00011E000ULL);
         CHECK(decoded == std::vector<std::string>{"60FPS", "Netplay Fix"});
+        CHECK_FALSE(truncated);
+    }
+
+    SECTION("Truncated flag round-trips cleanly and defaults to false for older trailers") {
+        Network::Packet packet;
+        const std::vector<std::string> input{"60FPS"};
+        Network::WriteRoomModManifestTail(packet, 0x01007EF00011E000ULL, input, true);
+
+        u64 game_id = 0;
+        std::vector<std::string> decoded;
+        bool truncated = false;
+        Network::ReadRoomModManifestTail(packet, game_id, decoded, &truncated);
+        CHECK(game_id == 0x01007EF00011E000ULL);
+        CHECK(decoded == std::vector<std::string>{"60FPS"});
+        CHECK(truncated);
+
+        // Older peer trailer without trailing truncation byte decodes with truncated == false.
+        Network::Packet legacy_tail;
+        legacy_tail.Write(kPacketMagic);
+        legacy_tail.Write(static_cast<u64>(0x01007EF00011E000ULL));
+        legacy_tail.Write(static_cast<u32>(1));
+        legacy_tail.Write(std::string{"60FPS"});
+        truncated = true;
+        Network::ReadRoomModManifestTail(legacy_tail, game_id, decoded, &truncated);
+        CHECK(decoded == std::vector<std::string>{"60FPS"});
+        CHECK_FALSE(truncated);
     }
 
     SECTION("Oversized mod count in malformed packet is rejected safely") {

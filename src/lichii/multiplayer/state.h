@@ -53,6 +53,10 @@ public:
         return status_icon;
     }
 
+    Core::System& GetSystem() const {
+        return system;
+    }
+
     void retranslateUi();
 
     /**
