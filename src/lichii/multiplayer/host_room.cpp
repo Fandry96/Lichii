@@ -205,10 +205,12 @@ void HostRoomWindow::Host() {
                                     parent_it->second.end());
                 }
             }
+            const auto sdmc_load_dir =
+                Common::FS::GetEdenPath(Common::FS::EdenPath::SDMCDir) / "atmosphere" / "contents";
             advertised_mods = Common::RoomModManifest::CollectActiveGameMods(
                 Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game.id, disabled,
                 Settings::values.online_service_redirect.GetValue(), parent_id,
-                &advertised_mods_truncated);
+                &advertised_mods_truncated, sdmc_load_dir, true);
         }
         if (auto room = Network::GetRoom().lock()) {
             const bool created =
