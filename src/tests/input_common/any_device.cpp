@@ -14,6 +14,7 @@
 #include "common/param_package.h"
 #include "common/scope_exit.h"
 #include "common/settings_input.h"
+#include "hid_core/frontend/input_converter.h"
 #include "input_common/helpers/any_device.h"
 #include "input_common/main.h"
 
@@ -42,12 +43,28 @@ public:
         has_stick = true;
     }
 
+    void SetInitialButton(const Common::Input::ButtonStatus& button) {
+        std::scoped_lock lock{button_mutex};
+        last_button = button;
+        has_button = true;
+        emit_button_on_force_update = true;
+    }
+
+    void SetEmitButtonOnForceUpdate(bool enabled) {
+        std::scoped_lock lock{button_mutex};
+        emit_button_on_force_update = enabled;
+    }
+
     void ForceUpdate() override {
         std::optional<Common::Input::StickStatus> stick_copy;
+        std::optional<Common::Input::ButtonStatus> button_copy;
         {
             std::scoped_lock lock{button_mutex};
             if (has_stick) {
                 stick_copy = last_stick;
+            }
+            if (has_button && emit_button_on_force_update) {
+                button_copy = last_button;
             }
         }
         if (stick_copy) {
@@ -56,12 +73,19 @@ public:
                 .stick_status = *stick_copy,
             });
         }
+        if (button_copy) {
+            TriggerOnChange(Common::Input::CallbackStatus{
+                .type = Common::Input::InputType::Button,
+                .button_status = *button_copy,
+            });
+        }
     }
 
     std::string id;
     mutable std::mutex button_mutex;
     Common::Input::ButtonStatus last_button{};
     bool has_button{false};
+    bool emit_button_on_force_update{false};
     Common::Input::StickStatus last_stick{};
     bool has_stick{false};
 };
@@ -77,6 +101,12 @@ public:
             if (const auto it = initial_sticks.find(id); it != initial_sticks.end()) {
                 dev->SetInitialStick(it->second);
             }
+            if (const auto it = initial_buttons.find(id); it != initial_buttons.end()) {
+                dev->SetInitialButton(it->second);
+            }
+            if (params.Get("emit_btn_force", 0) != 0) {
+                dev->SetEmitButtonOnForceUpdate(true);
+            }
             live[id] = dev.get();
         }
         return dev;
@@ -85,6 +115,11 @@ public:
     void SetInitialStick(const std::string& id, const Common::Input::StickStatus& stick) {
         std::scoped_lock lock{mutex};
         initial_sticks[id] = stick;
+    }
+
+    void SetInitialButton(const std::string& id, const Common::Input::ButtonStatus& button) {
+        std::scoped_lock lock{mutex};
+        initial_buttons[id] = button;
     }
 
     void Emit(const std::string& id, const Common::Input::CallbackStatus& status) {
@@ -113,12 +148,15 @@ private:
     mutable std::mutex mutex;
     std::unordered_map<std::string, MockInputDevice*> live;
     std::unordered_map<std::string, Common::Input::StickStatus> initial_sticks;
+    std::unordered_map<std::string, Common::Input::ButtonStatus> initial_buttons;
 };
 
 class MockOutputDevice final : public Common::Input::OutputDevice {
 public:
-    MockOutputDevice(bool vibration_enabled_, int& led_calls_, int& vib_calls_)
-        : vibration_enabled{vibration_enabled_}, led_calls{led_calls_}, vib_calls{vib_calls_} {}
+    MockOutputDevice(bool vibration_enabled_, bool vibration_streamed_, int& led_calls_,
+                     int& vib_calls_)
+        : vibration_enabled{vibration_enabled_}, vibration_streamed{vibration_streamed_},
+          led_calls{led_calls_}, vib_calls{vib_calls_} {}
 
     Common::Input::DriverResult SetLED(const Common::Input::LedStatus&) override {
         ++led_calls;
@@ -134,8 +172,13 @@ public:
         return vibration_enabled;
     }
 
+    bool IsVibrationStreamed() override {
+        return vibration_streamed;
+    }
+
 private:
     bool vibration_enabled;
+    bool vibration_streamed;
     int& led_calls;
     int& vib_calls;
 };
@@ -145,7 +188,8 @@ public:
     std::unique_ptr<Common::Input::OutputDevice> Create(
         const Common::ParamPackage& params) override {
         const bool vib = params.Get("vib", true);
-        return std::make_unique<MockOutputDevice>(vib, led_calls, vib_calls);
+        const bool streamed = params.Get("streamed", false);
+        return std::make_unique<MockOutputDevice>(vib, streamed, led_calls, vib_calls);
     }
 
     int led_calls{0};
@@ -782,6 +826,145 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
         sub->Cancel();
         sub->Invoke();
         CHECK(calls == 1);
+    }
+
+    SECTION("Samples held buttons on hot-plug, deduplicates ForceUpdate motion, arbitrates dual gyros, converts trigger flags, and reports streamed vibration") {
+        // 1. Newly hot-plugged controller with an already-held button is sampled immediately
+        auto btn = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::A)},
+        });
+        REQUIRE(btn);
+        std::vector<bool> btn_edges;
+        btn->SetCallback({.on_change = [&](const Common::Input::CallbackStatus& status) {
+            btn_edges.push_back(status.button_status.value);
+        }});
+        mock_in->SetInitialButton("pad3_a", Common::Input::ButtonStatus{.value = true});
+        active_controllers.push_back(
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad3"}, {"vib", "1"}});
+        provider->NotifyRefresh(true);
+        REQUIRE(btn_edges == std::vector<bool>{true});
+
+        // Releasing pad3 after removing pad1 (index shift) still delivers via stable source_id
+        active_controllers = {
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad2"}, {"vib", "0"}},
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad3"}, {"vib", "1"}},
+        };
+        provider->NotifyRefresh(true);
+        CHECK(btn_edges == std::vector<bool>{true});
+        mock_in->Emit("pad3_a", Common::Input::CallbackStatus{
+                                    .type = Common::Input::InputType::Button,
+                                    .button_status = {.value = false},
+                                });
+        REQUIRE(btn_edges == std::vector<bool>{true, false});
+
+        // 2. Keyboard motion ForceUpdate does not double-emit when child emits its own callback
+        const std::string live_kb_motion =
+            Common::ParamPackage{{"engine", MockEngine},
+                                 {"id", "kb_motion_live"},
+                                 {"emit_btn_force", "1"}}
+                .Serialize();
+        auto motion = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"motion", std::to_string(Settings::NativeMotion::MotionLeft)},
+            {"fallback", live_kb_motion},
+        });
+        REQUIRE(motion);
+        int kb_motion_events = 0;
+        motion->SetCallback({.on_change = [&](const Common::Input::CallbackStatus& status) {
+            if (status.type == Common::Input::InputType::Button && status.button_status.value) {
+                ++kb_motion_events;
+            }
+        }});
+        mock_in->Emit("kb_motion_live", Common::Input::CallbackStatus{
+                                            .type = Common::Input::InputType::Button,
+                                            .button_status = {.value = true},
+                                        });
+        CHECK(kb_motion_events == 1);
+        motion->ForceUpdate();
+        CHECK(kb_motion_events == 2);
+        mock_in->Emit("kb_motion_live", Common::Input::CallbackStatus{
+                                            .type = Common::Input::InputType::Button,
+                                            .button_status = {.value = false},
+                                        });
+
+        // 3. Dual physical gyro streams arbitrate to a single active source
+        std::vector<float> forwarded_gyro_x;
+        motion->SetCallback({.on_change = [&](const Common::Input::CallbackStatus& status) {
+            if (status.type == Common::Input::InputType::Motion) {
+                forwarded_gyro_x.push_back(status.motion_status.gyro.x.raw_value);
+            }
+        }});
+        Common::Input::CallbackStatus pad2_moving{.type = Common::Input::InputType::Motion};
+        pad2_moving.motion_status.gyro.x.raw_value = 0.6f;
+        mock_in->Emit("pad2_motion", pad2_moving);
+
+        Common::Input::CallbackStatus pad3_idle{.type = Common::Input::InputType::Motion};
+        pad3_idle.motion_status.gyro.x.raw_value = 0.0f;
+        mock_in->Emit("pad3_motion", pad3_idle);
+        REQUIRE(forwarded_gyro_x == std::vector<float>{0.6f});
+
+        // Once pad2 settles to idle, active movement on pad3 takes over cleanly
+        Common::Input::CallbackStatus pad2_idle{.type = Common::Input::InputType::Motion};
+        pad2_idle.motion_status.gyro.x.raw_value = 0.0f;
+        mock_in->Emit("pad2_motion", pad2_idle);
+        Common::Input::CallbackStatus pad3_moving{.type = Common::Input::InputType::Motion};
+        pad3_moving.motion_status.gyro.x.raw_value = 0.8f;
+        mock_in->Emit("pad3_motion", pad3_moving);
+        REQUIRE(forwarded_gyro_x == std::vector<float>{0.6f, 0.0f, 0.8f});
+
+        // Disconnecting the active physical gyro (pad3) resets neutral even with pad2 attached
+        active_controllers = {
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad2"}, {"vib", "0"}},
+        };
+        provider->NotifyRefresh(true);
+        REQUIRE(forwarded_gyro_x == std::vector<float>{0.6f, 0.0f, 0.8f, 0.0f});
+
+        // 4. Core::HID::TransformToButton preserves toggle/turbo/inverted on Trigger status
+        auto zl_flags = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::ZL)},
+            {"toggle", "1"},
+            {"turbo", "1"},
+            {"inverted", "1"},
+        });
+        REQUIRE(zl_flags);
+        Common::Input::CallbackStatus trig_cb{};
+        zl_flags->SetCallback({.on_change = [&](const Common::Input::CallbackStatus& status) {
+            trig_cb = status;
+        }});
+        Common::Input::CallbackStatus raw_trig{.type = Common::Input::InputType::Trigger};
+        raw_trig.trigger_status.analog.raw_value = 0.4f;
+        raw_trig.trigger_status.analog.properties.range = 1.0f;
+        raw_trig.trigger_status.pressed.value = false;
+        mock_in->Emit("pad2_zl", raw_trig);
+        REQUIRE(trig_cb.type == Common::Input::InputType::Trigger);
+        const auto converted = Core::HID::TransformToButton(trig_cb);
+        CHECK(converted.toggle == true);
+        CHECK(converted.turbo == true);
+        CHECK(converted.inverted == true);
+        CHECK(converted.value == true); // inverted from false once
+
+        // 5. AnyOutputDevice::IsVibrationStreamed requires all enabled targets to be streamed
+        auto out = Common::Input::CreateOutputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+        });
+        REQUIRE(out);
+        CHECK_FALSE(out->IsVibrationStreamed()); // pad2 has vib=0
+
+        active_controllers = {
+            Common::ParamPackage{
+                {"engine", MockEngine}, {"guid", "pad_s1"}, {"vib", "1"}, {"streamed", "1"}},
+            Common::ParamPackage{
+                {"engine", MockEngine}, {"guid", "pad_novib"}, {"vib", "0"}, {"streamed", "0"}},
+        };
+        provider->NotifyRefresh(true);
+        CHECK(out->IsVibrationStreamed());
+
+        active_controllers.push_back(Common::ParamPackage{
+            {"engine", MockEngine}, {"guid", "pad_ns"}, {"vib", "1"}, {"streamed", "0"}});
+        provider->NotifyRefresh(true);
+        CHECK_FALSE(out->IsVibrationStreamed());
     }
 }
 

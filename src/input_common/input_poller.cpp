@@ -51,7 +51,10 @@ public:
             .button_status = GetStatus(),
         };
 
-        last_button_value = status.button_status.value;
+        {
+            std::scoped_lock lock{button_mutex};
+            last_button_value = status.button_status.value;
+        }
         TriggerOnChange(status);
     }
 
@@ -61,8 +64,15 @@ public:
             .button_status = GetStatus(),
         };
 
-        if (status.button_status.value != last_button_value) {
-            last_button_value = status.button_status.value;
+        bool changed = false;
+        {
+            std::scoped_lock lock{button_mutex};
+            if (status.button_status.value != last_button_value) {
+                last_button_value = status.button_status.value;
+                changed = true;
+            }
+        }
+        if (changed) {
             TriggerOnChange(status);
         }
     }
@@ -74,6 +84,7 @@ private:
     const bool toggle;
     const bool inverted;
     int callback_key;
+    std::mutex button_mutex;
     bool last_button_value;
     InputEngine* input_engine;
 };
@@ -114,7 +125,10 @@ public:
             .button_status = GetStatus(),
         };
 
-        last_button_value = status.button_status.value;
+        {
+            std::scoped_lock lock{button_mutex};
+            last_button_value = status.button_status.value;
+        }
         TriggerOnChange(status);
     }
 
@@ -124,8 +138,15 @@ public:
             .button_status = GetStatus(),
         };
 
-        if (status.button_status.value != last_button_value) {
-            last_button_value = status.button_status.value;
+        bool changed = false;
+        {
+            std::scoped_lock lock{button_mutex};
+            if (status.button_status.value != last_button_value) {
+                last_button_value = status.button_status.value;
+                changed = true;
+            }
+        }
+        if (changed) {
             TriggerOnChange(status);
         }
     }
@@ -138,6 +159,7 @@ private:
     const bool toggle;
     const bool inverted;
     int callback_key;
+    std::mutex button_mutex;
     bool last_button_value;
     InputEngine* input_engine;
 };
@@ -690,9 +712,12 @@ public:
             .motion_status = GetStatus(),
         };
 
-        last_axis_x_value = status.motion_status.gyro.x.raw_value;
-        last_axis_y_value = status.motion_status.gyro.y.raw_value;
-        last_axis_z_value = status.motion_status.gyro.z.raw_value;
+        {
+            std::scoped_lock lock{axis_mutex};
+            last_axis_x_value = status.motion_status.gyro.x.raw_value;
+            last_axis_y_value = status.motion_status.gyro.y.raw_value;
+            last_axis_z_value = status.motion_status.gyro.z.raw_value;
+        }
         TriggerOnChange(status);
     }
 
@@ -702,12 +727,19 @@ public:
             .motion_status = GetStatus(),
         };
 
-        if (status.motion_status.gyro.x.raw_value != last_axis_x_value ||
-            status.motion_status.gyro.y.raw_value != last_axis_y_value ||
-            status.motion_status.gyro.z.raw_value != last_axis_z_value) {
-            last_axis_x_value = status.motion_status.gyro.x.raw_value;
-            last_axis_y_value = status.motion_status.gyro.y.raw_value;
-            last_axis_z_value = status.motion_status.gyro.z.raw_value;
+        bool changed = false;
+        {
+            std::scoped_lock lock{axis_mutex};
+            if (status.motion_status.gyro.x.raw_value != last_axis_x_value ||
+                status.motion_status.gyro.y.raw_value != last_axis_y_value ||
+                status.motion_status.gyro.z.raw_value != last_axis_z_value) {
+                last_axis_x_value = status.motion_status.gyro.x.raw_value;
+                last_axis_y_value = status.motion_status.gyro.y.raw_value;
+                last_axis_z_value = status.motion_status.gyro.z.raw_value;
+                changed = true;
+            }
+        }
+        if (changed) {
             TriggerOnChange(status);
         }
     }
@@ -723,6 +755,7 @@ private:
     int callback_key_x;
     int callback_key_y;
     int callback_key_z;
+    std::mutex axis_mutex;
     float last_axis_x_value;
     float last_axis_y_value;
     float last_axis_z_value;

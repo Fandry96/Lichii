@@ -95,6 +95,15 @@ float TriggerTravelScore(const Common::Input::TriggerStatus& trigger) {
     return std::clamp(value, 0.0f, 1.0f);
 }
 
+constexpr float kMotionActiveThreshold = 0.05f;
+
+float MotionGyroMagnitude(const Common::Input::MotionStatus& motion) {
+    const float gx = std::isnormal(motion.gyro.x.raw_value) ? motion.gyro.x.raw_value : 0.0f;
+    const float gy = std::isnormal(motion.gyro.y.raw_value) ? motion.gyro.y.raw_value : 0.0f;
+    const float gz = std::isnormal(motion.gyro.z.raw_value) ? motion.gyro.z.raw_value : 0.0f;
+    return std::sqrt(gx * gx + gy * gy + gz * gz);
+}
+
 /// Mirror HID's SanitizeStick offset + offset-scale normalization so Any picks the same stick
 /// that HID considers active outside the deadzone, without mutating the forwarded sample.
 float StickActiveScore(const Common::Input::StickStatus& stick,
@@ -221,8 +230,10 @@ public:
     void ForceUpdate() override {
         if (kind == AnyKind::Motion) {
             std::vector<std::shared_ptr<Common::Input::InputDevice>> motion_devices;
+            u64 keyboard_emit_before = 0;
             {
                 std::scoped_lock lock{state_mutex};
+                keyboard_emit_before = keyboard_motion_emit_count;
                 motion_devices.reserve(sources.size());
                 for (const auto& entry : sources) {
                     if (entry.device) {
@@ -242,15 +253,17 @@ public:
                 for (const auto& entry : sources) {
                     if (entry.pressed) {
                         any_button_held = true;
-                        status = Common::Input::CallbackStatus{
-                            .type = Common::Input::InputType::Button,
-                            .button_status = {.value = true},
-                        };
-                        seq = ++emit_sequence;
                         break;
                     }
                 }
                 keyboard_motion_active = any_button_held;
+                if (any_button_held && keyboard_motion_emit_count == keyboard_emit_before) {
+                    status = Common::Input::CallbackStatus{
+                        .type = Common::Input::InputType::Button,
+                        .button_status = {.value = true},
+                    };
+                    seq = ++emit_sequence;
+                }
             }
             if (status) {
                 EmitOrdered(seq, *status);
@@ -314,6 +327,7 @@ public:
 
 private:
     struct SourceEntry {
+        u64 source_id{0};
         std::string param_key;
         std::shared_ptr<Common::Input::InputDevice> device;
         bool pressed{};
@@ -492,11 +506,14 @@ private:
         }
 
         std::unordered_map<std::size_t, std::shared_ptr<Common::Input::InputDevice>> created;
+        std::vector<std::shared_ptr<Common::Input::InputDevice>> newly_created_buttons;
         std::vector<std::shared_ptr<Common::Input::InputDevice>> newly_created_sticks;
         for (auto& [idx, param] : to_create) {
             if (auto dev = Common::Input::CreateInputDevice(param)) {
                 std::shared_ptr<Common::Input::InputDevice> shared_dev{std::move(dev)};
-                if (kind == AnyKind::Stick) {
+                if (kind == AnyKind::Button) {
+                    newly_created_buttons.push_back(shared_dev);
+                } else if (kind == AnyKind::Stick) {
                     newly_created_sticks.push_back(shared_dev);
                 }
                 created.emplace(idx, std::move(shared_dev));
@@ -504,6 +521,7 @@ private:
         }
 
         std::vector<SourceEntry> removed_sources;
+        std::vector<std::pair<u64, std::shared_ptr<Common::Input::InputDevice>>> newly_installed;
         std::optional<Common::Input::CallbackStatus> status_to_emit;
         u64 seq = 0;
         {
@@ -522,8 +540,11 @@ private:
                     next_sources.push_back(std::move(it->second.back()));
                     it->second.pop_back();
                 } else if (auto cit = created.find(i); cit != created.end() && cit->second) {
+                    const u64 sid = ++next_source_id;
+                    auto dev = std::move(cit->second);
+                    newly_installed.emplace_back(sid, dev);
                     next_sources.push_back(
-                        SourceEntry{.param_key = key, .device = std::move(cit->second)});
+                        SourceEntry{.source_id = sid, .param_key = key, .device = std::move(dev)});
                 }
             }
             for (auto& [_, leftovers] : reusable) {
@@ -533,20 +554,10 @@ private:
             }
 
             initialized = true;
-            const u64 next_generation = ++generation;
             current_signature = signature;
             sources.swap(next_sources);
 
-            for (std::size_t i = 0; i < sources.size(); ++i) {
-                sources[i].device->SetCallback({
-                    .on_change = [this, i, next_generation](
-                                     const Common::Input::CallbackStatus& status) {
-                        OnSourceChange(next_generation, i, status);
-                    },
-                });
-            }
-
-            if (kind == AnyKind::Button) {
+            if (kind == AnyKind::Button && newly_created_buttons.empty()) {
                 const auto next_status = BuildButtonOrTriggerCallbackLocked();
                 const bool next_pressed = AnyButtonPressedLocked();
                 const bool next_has_trigger =
@@ -569,13 +580,25 @@ private:
                 keyboard_motion_active = std::any_of(
                     sources.begin(), sources.end(),
                     [](const SourceEntry& entry) { return entry.pressed; });
+                const bool active_still_present =
+                    active_motion_source_id != 0 &&
+                    std::any_of(sources.begin(), sources.end(), [this](const SourceEntry& entry) {
+                        return entry.source_id == active_motion_source_id;
+                    });
+                const bool active_motion_removed =
+                    active_motion_source_id != 0 && !active_still_present;
+                if (active_motion_removed) {
+                    active_motion_source_id = 0;
+                    active_motion_is_moving = false;
+                }
                 const bool removed_physical_motion = std::any_of(
                     removed_sources.begin(), removed_sources.end(),
                     [](const SourceEntry& entry) { return entry.has_motion; });
                 const bool surviving_physical_motion = std::any_of(
                     sources.begin(), sources.end(),
                     [](const SourceEntry& entry) { return entry.has_motion; });
-                if (removed_physical_motion && !surviving_physical_motion &&
+                if ((active_motion_removed ||
+                     (removed_physical_motion && !surviving_physical_motion)) &&
                     !keyboard_motion_active) {
                     status_to_emit = Common::Input::CallbackStatus{
                         .type = Common::Input::InputType::Motion,
@@ -587,6 +610,45 @@ private:
         }
 
         DetachAndDestroy(std::move(removed_sources));
+
+        for (const auto& [sid, dev] : newly_installed) {
+            dev->SetCallback({
+                .on_change = [this, sid](const Common::Input::CallbackStatus& status) {
+                    OnSourceChange(sid, status);
+                },
+            });
+        }
+
+        // Sample newly attached buttons from live hardware state, then reconcile removals.
+        if (kind == AnyKind::Button && !newly_created_buttons.empty()) {
+            for (const auto& dev : newly_created_buttons) {
+                dev->ForceUpdate();
+            }
+            std::optional<Common::Input::CallbackStatus> reconciled;
+            u64 btn_seq = 0;
+            {
+                std::scoped_lock lock{state_mutex};
+                const auto next_status = BuildButtonOrTriggerCallbackLocked();
+                const bool next_pressed = AnyButtonPressedLocked();
+                const bool next_has_trigger =
+                    next_status.type == Common::Input::InputType::Trigger;
+                const float next_travel =
+                    next_has_trigger ? TriggerTravelScore(next_status.trigger_status) : 0.0f;
+                const bool trigger_changed =
+                    (next_has_trigger != last_emitted_had_trigger) ||
+                    (std::abs(next_travel - last_emitted_trigger_travel) > 1e-4f);
+
+                if (next_pressed != last_button_pressed || trigger_changed) {
+                    RecordButtonEmissionLocked(next_status);
+                    reconciled = next_status;
+                    btn_seq = ++emit_sequence;
+                }
+            }
+            if (reconciled) {
+                EmitOrdered(btn_seq, *reconciled);
+            }
+            return;
+        }
 
         // Sample newly attached sticks from live hardware state before publishing the aggregate.
         if (kind == AnyKind::Stick && !newly_created_sticks.empty()) {
@@ -609,17 +671,20 @@ private:
         }
     }
 
-    void OnSourceChange(u64 source_generation, std::size_t source_index,
-                        const Common::Input::CallbackStatus& status) {
+    void OnSourceChange(u64 source_id, const Common::Input::CallbackStatus& status) {
         std::optional<Common::Input::CallbackStatus> to_emit;
         u64 seq = 0;
         {
             std::scoped_lock lock{state_mutex};
-            if (source_generation != generation || source_index >= sources.size()) {
+            const auto it = std::find_if(sources.begin(), sources.end(),
+                                         [source_id](const SourceEntry& candidate) {
+                                             return candidate.source_id == source_id;
+                                         });
+            if (it == sources.end()) {
                 return;
             }
 
-            auto& entry = sources[source_index];
+            auto& entry = *it;
             entry.update_seq = ++sequence_counter;
 
             switch (kind) {
@@ -666,11 +731,26 @@ private:
                     keyboard_motion_active = std::any_of(
                         sources.begin(), sources.end(),
                         [](const SourceEntry& s) { return s.pressed; });
+                    if (entry.pressed) {
+                        ++keyboard_motion_emit_count;
+                    }
                     to_emit = status;
                     seq = ++emit_sequence;
                 } else if (status.type == Common::Input::InputType::Motion) {
                     entry.has_motion = true;
                     if (keyboard_motion_active) {
+                        return;
+                    }
+                    const bool is_moving =
+                        MotionGyroMagnitude(status.motion_status) > kMotionActiveThreshold;
+                    if (active_motion_source_id == 0 ||
+                        active_motion_source_id == entry.source_id) {
+                        active_motion_source_id = entry.source_id;
+                        active_motion_is_moving = is_moving;
+                    } else if (is_moving && !active_motion_is_moving) {
+                        active_motion_source_id = entry.source_id;
+                        active_motion_is_moving = true;
+                    } else {
                         return;
                     }
                     to_emit = status;
@@ -700,13 +780,16 @@ private:
     std::vector<SourceEntry> sources;
     std::string current_signature;
     bool initialized{false};
-    u64 generation{0};
+    u64 next_source_id{0};
     u64 sequence_counter{0};
     u64 emit_sequence{0};
     bool last_button_pressed{false};
     bool last_emitted_had_trigger{false};
     float last_emitted_trigger_travel{0.0f};
     bool keyboard_motion_active{false};
+    u64 keyboard_motion_emit_count{0};
+    u64 active_motion_source_id{0};
+    bool active_motion_is_moving{false};
 
     std::mutex emit_mutex;
     u64 emitted_sequence{0};
@@ -756,6 +839,22 @@ public:
         return std::any_of(devices.begin(), devices.end(), [](const auto& device) {
             return device && device->IsVibrationEnabled();
         });
+    }
+
+    bool IsVibrationStreamed() override {
+        std::scoped_lock lock{output_mutex};
+        RefreshFromSnapshotLocked();
+        bool has_enabled_target = false;
+        for (const auto& device : devices) {
+            if (!device || !device->IsVibrationEnabled()) {
+                continue;
+            }
+            has_enabled_target = true;
+            if (!device->IsVibrationStreamed()) {
+                return false;
+            }
+        }
+        return has_enabled_target;
     }
 
 private:
