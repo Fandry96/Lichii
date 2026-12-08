@@ -89,7 +89,6 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
 
     auto* more = new Menu(this);
     more->AddSharedMenu(actions.tools, Icon(u"wrench", Color::MenuInk, 16));
-    more->AddSharedMenu(actions.multiplayer, Icon(u"users", Color::MenuInk, 16));
     more->AddSharedMenu(actions.help, Icon(u"question", Color::MenuInk, 16));
     if constexpr (HiddenMenuBar) {
         more->addSeparator();
@@ -117,7 +116,7 @@ Launcher::Launcher(QMainWindow* window, GameList* games_, GameListPlaceholder* p
                                      .toString(QKeySequence::NativeText)
                                      .replace(QLatin1Char('+'), QLatin1Char(' ')));
     });
-    auto* top = new TopBar(search, add, actions.settings, more, this);
+    auto* top = new TopBar(search, actions.multiplayer, add, actions.settings, more, this);
     auto* column = new QVBoxLayout(this);
     column->setContentsMargins(0, 0, 0, 0);
     column->setSpacing(0);

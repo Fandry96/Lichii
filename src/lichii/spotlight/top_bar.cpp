@@ -11,6 +11,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPointer>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWindow>
@@ -154,7 +155,7 @@ public:
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override {
-        if (event->type() == QEvent::MouseButtonPress) {
+        if (event->type() == QEvent::MouseButtonPress && button && button->isVisible()) {
             const auto* press = static_cast<QMouseEvent*>(event);
             if (button->rect().contains(button->mapFromGlobal(press->globalPosition().toPoint()))) {
                 static_cast<QWidget*>(watched)->setAttribute(Qt::WA_NoMouseReplay);
@@ -164,7 +165,7 @@ protected:
     }
 
 private:
-    QWidget* button;
+    QPointer<QWidget> button;
 };
 
 /// "Emulation ▾": a pill with a caret, accent-ringed while its menu is open.
@@ -559,8 +560,8 @@ void WindowDragBar::mouseDoubleClickEvent(QMouseEvent* event) {
     QWidget::mouseDoubleClickEvent(event);
 }
 
-TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu* more,
-               QWidget* parent)
+TopBar::TopBar(GameListSearchField* search, QMenu* multiplayer, QMenu* add, QAction* settings,
+               QMenu* more, QWidget* parent)
     : WindowDragBar(parent), row(new QHBoxLayout), compact_row(new QHBoxLayout),
       platforms(new SegmentedControl({tr("All"), tr("Switch 2"), tr("Switch 1")},
                                      SegmentedControl::Kind::Light, 40, this)),
@@ -596,6 +597,30 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
         emit PlatformChanged(static_cast<Lichii::LibraryPlatform>(index));
     });
     row->addWidget(platforms);
+
+    const auto link_menu = [this](QAbstractButton* button, QMenu* menu, bool align_left = false) {
+        menu->installEventFilter(new MenuButtonPress(button, menu));
+        connect(button, &QAbstractButton::pressed, this, [button, menu, align_left] {
+            button->setDown(false);
+            const int x = align_left ? 0 : button->width() - menu->sizeHint().width();
+            menu->popup(button->mapToGlobal(QPoint(x, button->height() + 5)));
+        });
+    };
+
+    if (multiplayer != nullptr) {
+        multiplayer_button = new PillButton(tr("Multiplayer"), QStringLiteral("users"),
+                                            PillButton::Kind::Control, 40, this);
+        multiplayer_button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        multiplayer_button->setToolTip(tr("Multiplayer rooms and public lobby"));
+        multiplayer_button->setAccessibleName(tr("Multiplayer"));
+        row->addWidget(multiplayer_button);
+        connect(multiplayer_button, &QAbstractButton::pressed, multiplayer_button,
+                [button = multiplayer_button] { button->SetKind(PillButton::Kind::Light); });
+        connect(multiplayer, &QMenu::aboutToHide, multiplayer_button,
+                [button = multiplayer_button] { button->SetKind(PillButton::Kind::Control); });
+        link_menu(multiplayer_button, multiplayer, true);
+    }
+
     row->addStretch();
     row->addWidget(search);
 
@@ -606,14 +631,6 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
         row->addWidget(button);
         return button;
     };
-    const auto link_menu = [this](CircleButton* button, QMenu* menu) {
-        menu->installEventFilter(new MenuButtonPress(button, menu));
-        connect(button, &QAbstractButton::pressed, this, [button, menu] {
-            button->setDown(false);
-            menu->popup(button->mapToGlobal(
-                QPoint(button->width() - menu->sizeHint().width(), button->height() + 5)));
-        });
-    };
     link_menu(add_button(QStringLiteral("plus"), tr("Add or load games")), add);
     auto* configure = add_button(QStringLiteral("gear-six"), tr("Settings"));
     configure->setEnabled(settings->isEnabled());
@@ -623,7 +640,10 @@ TopBar::TopBar(GameListSearchField* search, QMenu* add, QAction* settings, QMenu
     link_menu(add_button(QStringLiteral("dots-three"), tr("More menus")), more);
     AddWindowControls(row);
     wide_minimum = row->minimumSize().width();
-    const int filters_width = platforms->sizeHint().width() + search_field->minimumWidth();
+    const int multiplayer_width =
+        multiplayer_button != nullptr ? multiplayer_button->sizeHint().width() + row->spacing() : 0;
+    const int filters_width =
+        platforms->sizeHint().width() + multiplayer_width + search_field->minimumWidth();
     compact_minimum = std::max(wide_minimum - filters_width - 2 * row->spacing(),
                                filters_width + row->spacing() + row->contentsMargins().left() +
                                    row->contentsMargins().right());
@@ -639,10 +659,18 @@ void TopBar::resizeEvent(QResizeEvent* event) {
         compact = needs_compact;
         if (compact) {
             compact_row->addWidget(platforms);
+            if (multiplayer_button != nullptr) {
+                compact_row->addWidget(multiplayer_button);
+            }
             compact_row->addWidget(search_field, 1);
         } else {
             row->insertWidget(3, platforms);
-            row->insertWidget(5, search_field);
+            if (multiplayer_button != nullptr) {
+                row->insertWidget(4, multiplayer_button);
+                row->insertWidget(6, search_field);
+            } else {
+                row->insertWidget(5, search_field);
+            }
         }
         setFixedHeight(compact ? 108 : 64);
     }
