@@ -42,11 +42,13 @@ constexpr int kCheatIndexRole = Qt::UserRole;
 
 } // namespace
 
-CheatBrowserDialog::CheatBrowserDialog(u64 title_id_, QString detected_build_id_, QWidget* parent)
+CheatBrowserDialog::CheatBrowserDialog(u64 title_id_, QString detected_build_id_,
+                                       std::vector<std::string> disabled_addons_, QWidget* parent)
     : QDialog(parent), title_id{title_id_},
       title_id_hex{QString::fromStdString(fmt::format("{:016X}", title_id_))},
       detected_build_id{
-          FrontendCommon::CheatDb::NormalizeBuildId(detected_build_id_.toStdString())} {
+          FrontendCommon::CheatDb::NormalizeBuildId(detected_build_id_.toStdString())},
+      pending_disabled_addons{std::move(disabled_addons_)} {
     network = new QNetworkAccessManager(this);
     timeout_timer = new QTimer(this);
     timeout_timer->setSingleShot(true);
@@ -591,7 +593,10 @@ void CheatBrowserDialog::InstallSelected() {
         return;
     }
 
+    // Copy Build ID and pack name before opening any modal prompt so a concurrent catalog
+    // refresh completing during the nested event loop cannot dangle `build`.
     const auto& build = catalog.builds[static_cast<std::size_t>(build_idx)];
+    const std::string target_build_id = build.build_id;
     std::vector<FrontendCommon::CheatDb::CheatItem> selected;
     const std::size_t count = std::min(checked_states.size(), build.cheats.size());
     for (std::size_t i = 0; i < count; ++i) {
@@ -607,7 +612,7 @@ void CheatBrowserDialog::InstallSelected() {
     const auto load_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir);
     const std::string pack_name = pack_name_edit->text().toStdString();
     if (const auto existing = FrontendCommon::CheatDb::ResolveCheatFilePath(
-            load_dir, title_id_hex.toStdString(), build.build_id, pack_name)) {
+            load_dir, title_id_hex.toStdString(), target_build_id, pack_name)) {
         std::error_code ec;
         if (std::filesystem::exists(*existing, ec)) {
             const QString existing_path =
@@ -624,14 +629,9 @@ void CheatBrowserDialog::InstallSelected() {
         }
     }
 
-    const auto disabled_it = Settings::values.disabled_addons.find(title_id);
-    const std::span<const std::string> disabled =
-        disabled_it != Settings::values.disabled_addons.end()
-            ? std::span<const std::string>{disabled_it->second}
-            : std::span<const std::string>{};
-
     const auto install = FrontendCommon::CheatDb::InstallSelectedCheats(
-        load_dir, title_id_hex.toStdString(), build.build_id, pack_name, selected, disabled);
+        load_dir, title_id_hex.toStdString(), target_build_id, pack_name, selected,
+        pending_disabled_addons);
 
     if (!install.ok) {
         QMessageBox::critical(this, tr("Cheat Install Failed"),
