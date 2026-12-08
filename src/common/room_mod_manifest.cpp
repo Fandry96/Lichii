@@ -181,10 +181,35 @@ void CollectFromTitleDir(const std::filesystem::path& title_dir,
     }
 }
 
+[[nodiscard]] bool HasSdmcModPayload(const std::filesystem::path& sdmc_title_dir) {
+    std::error_code dir_ec;
+    if (!std::filesystem::is_directory(sdmc_title_dir, dir_ec)) {
+        return false;
+    }
+    std::error_code iter_ec;
+    const std::filesystem::directory_iterator end;
+    for (std::filesystem::directory_iterator it(sdmc_title_dir, iter_ec); !iter_ec && it != end;
+         it.increment(iter_ec)) {
+        std::error_code entry_ec;
+        if (!it->is_directory(entry_ec)) {
+            continue;
+        }
+        const std::string sub = ToLowerAscii(Common::FS::PathToUTF8String(it->path().filename()));
+        if (sub == "romfs" || sub == "romfslite" || sub == "romfs_ext" || sub == "exefs") {
+            std::error_code inner_ec;
+            std::filesystem::directory_iterator inner(it->path(), inner_ec);
+            if (!inner_ec && inner != end) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 } // namespace
 
 std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods,
-                                         bool* out_truncated) {
+                                         bool* out_truncated, bool enforce_cap) {
     std::vector<std::string> sanitized;
     sanitized.reserve(raw_mods.size());
     std::unordered_set<std::string> seen;
@@ -206,7 +231,7 @@ std::vector<std::string> SanitizeModList(std::span<const std::string> raw_mods,
     std::ranges::sort(sanitized, [](const std::string& a, const std::string& b) {
         return ToLowerAscii(a) < ToLowerAscii(b);
     });
-    const bool truncated = sanitized.size() > kMaxRoomMods;
+    const bool truncated = enforce_cap && sanitized.size() > kMaxRoomMods;
     if (out_truncated != nullptr) {
         *out_truncated = truncated;
     }
@@ -220,11 +245,13 @@ std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load
                                                std::span<const std::string> disabled_addons,
                                                bool online_service_redirect_enabled,
                                                std::optional<u64> parent_title_id,
-                                               bool* out_truncated) {
+                                               bool* out_truncated,
+                                               const std::filesystem::path& sdmc_load_dir,
+                                               bool enforce_cap) {
     if (out_truncated != nullptr) {
         *out_truncated = false;
     }
-    if (load_dir.empty() || title_id == 0) {
+    if (title_id == 0 || (load_dir.empty() && sdmc_load_dir.empty())) {
         return {};
     }
 
@@ -235,13 +262,25 @@ std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load
     }
 
     std::vector<std::string> active;
-    CollectFromTitleDir(load_dir / fmt::format("{:016X}", title_id), disabled_set,
-                        online_service_redirect_enabled, active);
-    if (parent_title_id && *parent_title_id != 0 && *parent_title_id != title_id) {
-        CollectFromTitleDir(load_dir / fmt::format("{:016X}", *parent_title_id), disabled_set,
+    if (!load_dir.empty()) {
+        CollectFromTitleDir(load_dir / fmt::format("{:016X}", title_id), disabled_set,
                             online_service_redirect_enabled, active);
+        if (parent_title_id && *parent_title_id != 0 && *parent_title_id != title_id) {
+            CollectFromTitleDir(load_dir / fmt::format("{:016X}", *parent_title_id), disabled_set,
+                                online_service_redirect_enabled, active);
+        }
     }
-    return SanitizeModList(active, out_truncated);
+    if (!sdmc_load_dir.empty() && !disabled_set.contains("SDMC")) {
+        const auto has_sdmc = [&](u64 id) {
+            return id != 0 && (id & 0xFFFU) != 0x800U &&
+                   HasSdmcModPayload(sdmc_load_dir / fmt::format("{:016X}", id));
+        };
+        if (has_sdmc(title_id) ||
+            (parent_title_id && *parent_title_id != title_id && has_sdmc(*parent_title_id))) {
+            active.emplace_back("SDMC");
+        }
+    }
+    return SanitizeModList(active, out_truncated, enforce_cap);
 }
 
 CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
@@ -249,15 +288,23 @@ CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
                               bool local_truncated) {
     CompatibilityDiff diff;
     bool room_overflow = false;
-    const auto norm_room = SanitizeModList(room_mods, &room_overflow);
+    const auto norm_room = SanitizeModList(room_mods, &room_overflow, true);
+    const bool effective_room_truncated = room_truncated || room_overflow;
+
     if (norm_room.empty()) {
-        diff.status = CompatibilityStatus::NoModsAdvertised;
+        if (effective_room_truncated) {
+            diff.truncated = true;
+            diff.status = CompatibilityStatus::Incomplete;
+        } else {
+            diff.status = CompatibilityStatus::NoModsAdvertised;
+        }
         return diff;
     }
 
-    bool local_overflow = false;
-    const auto norm_local = SanitizeModList(local_mods, &local_overflow);
-    diff.truncated = room_truncated || local_truncated || room_overflow || local_overflow;
+    // Preserve complete local membership so local mods past kMaxRoomMods are never falsely
+    // reported as missing.
+    const auto norm_local = SanitizeModList(local_mods, nullptr, false);
+    diff.truncated = effective_room_truncated || local_truncated;
 
     std::unordered_set<std::string> local_keys;
     local_keys.reserve(norm_local.size());
@@ -272,14 +319,16 @@ CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
         room_keys.insert(key);
         if (local_keys.contains(key)) {
             diff.matched.push_back(mod);
-        } else {
+        } else if (!local_truncated) {
             diff.missing.push_back(mod);
         }
     }
 
-    for (const auto& mod : norm_local) {
-        if (!room_keys.contains(ToLowerAscii(mod))) {
-            diff.extra.push_back(mod);
+    if (!effective_room_truncated) {
+        for (const auto& mod : norm_local) {
+            if (!room_keys.contains(ToLowerAscii(mod))) {
+                diff.extra.push_back(mod);
+            }
         }
     }
 

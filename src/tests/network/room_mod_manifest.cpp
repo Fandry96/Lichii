@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -109,7 +110,7 @@ TEST_CASE("RoomModManifest computes match, missing, and extra compatibility diff
         CHECK(diff.extra == std::vector<std::string>{"Custom Music"});
     }
 
-    SECTION("Truncated manifests never falsely report Compatible") {
+    SECTION("Truncated manifests never falsely report Compatible or uncertain missing/extra") {
         const std::vector<std::string> identical{"60FPS", "HD Textures"};
         const auto room_trunc = CompareMods(identical, identical, true, false);
         CHECK(room_trunc.status == CompatibilityStatus::Incomplete);
@@ -120,12 +121,33 @@ TEST_CASE("RoomModManifest computes match, missing, and extra compatibility diff
         CHECK(local_trunc.status == CompatibilityStatus::Incomplete);
         CHECK(local_trunc.truncated);
 
-        // If a mismatch is already visible within the truncated prefix, still report Mismatch + truncated.
+        // Empty room list with room_truncated == true must preserve Incomplete (not NoModsAdvertised).
+        const std::vector<std::string> empty_room{};
+        const auto empty_trunc = CompareMods(empty_room, identical, true, false);
+        CHECK(empty_trunc.status == CompatibilityStatus::Incomplete);
+        CHECK(empty_trunc.truncated);
+
+        // When room is truncated, a confirmed missing mod still yields Mismatch, while an extra
+        // local mod is uncertain (could exist past room's 32-mod wire cap) and is NOT falsely flagged.
         const std::vector<std::string> room_a{"60FPS", "A"};
         const std::vector<std::string> local_b{"60FPS", "B"};
         const auto trunc_mismatch = CompareMods(room_a, local_b, true, false);
         CHECK(trunc_mismatch.status == CompatibilityStatus::Mismatch);
         CHECK(trunc_mismatch.truncated);
+        CHECK(trunc_mismatch.missing == std::vector<std::string>{"A"});
+        CHECK(trunc_mismatch.extra.empty());
+
+        // When client has >32 local mods (unbounded) including ZShared, ZShared is NOT falsely missing.
+        std::vector<std::string> many_local;
+        for (std::size_t i = 0; i < kMaxRoomMods; ++i) {
+            many_local.push_back((i < 10 ? "Mod0" : "Mod") + std::to_string(i));
+        }
+        many_local.push_back("ZShared");
+        const std::vector<std::string> room_z{"ZShared"};
+        const auto diff_unbounded = CompareMods(room_z, many_local, false, false);
+        CHECK(diff_unbounded.matched == std::vector<std::string>{"ZShared"});
+        CHECK(diff_unbounded.missing.empty());
+        CHECK(diff_unbounded.extra.size() == kMaxRoomMods);
     }
 }
 
@@ -166,6 +188,20 @@ TEST_CASE("RoomModManifest collects active non-disabled game mods from LoadDir",
     CHECK_FALSE(truncated);
     CHECK(with_parent == std::vector<std::string>{"60FPS", "cheat_quick.txt", "Ext Pack",
                                                   "HD Pack", "Lite Pack", "Parent Shared Mod"});
+
+    // Active SDMC LayeredFS mod is detected unless "SDMC" is disabled.
+    const auto sdmc_dir = tmp.path / "sdmc_contents";
+    CreateDummyFile(sdmc_dir / "01007EF00011E000" / "romfs" / "sdmc_override.bin");
+    const auto with_sdmc = CollectActiveGameMods(tmp.path, title_id, disabled, false, parent_id,
+                                                 &truncated, sdmc_dir, true);
+    CHECK(std::ranges::find(with_sdmc, "SDMC") != with_sdmc.end());
+    const std::vector<std::string> disabled_sdmc{"Disabled Mod", "SDMC"};
+    const auto without_sdmc = CollectActiveGameMods(tmp.path, title_id, disabled_sdmc, false,
+                                                    parent_id, &truncated, sdmc_dir, true);
+    CHECK(std::ranges::find(without_sdmc, "SDMC") == without_sdmc.end());
+    const auto sdmc_diff = CompareMods(with_sdmc, without_sdmc);
+    CHECK(sdmc_diff.status == CompatibilityStatus::Mismatch);
+    CHECK(sdmc_diff.missing == std::vector<std::string>{"SDMC"});
 
     // Overflow (> kMaxRoomMods) sets out_truncated so callers never falsely claim full match.
     for (std::size_t i = 0; i < kMaxRoomMods; ++i) {
