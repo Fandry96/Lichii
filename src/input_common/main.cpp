@@ -7,6 +7,7 @@
 #include <memory>
 #include "common/input.h"
 #include "common/param_package.h"
+#include "common/settings_input.h"
 #include "input_common/drivers/camera.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
@@ -15,6 +16,7 @@
 #include "input_common/drivers/udp_client.h"
 #include "input_common/drivers/virtual_amiibo.h"
 #include "input_common/drivers/virtual_gamepad.h"
+#include "input_common/helpers/any_device.h"
 #include "input_common/helpers/stick_from_buttons.h"
 #include "input_common/helpers/touch_from_buttons.h"
 #include "input_common/input_engine.h"
@@ -99,6 +101,24 @@ struct InputSubsystem::Impl {
                                             std::make_shared<TouchFromButton>());
         Common::Input::RegisterInputFactory("analog_from_button",
                                             std::make_shared<StickFromButton>());
+
+        any_provider = std::make_shared<AnyDeviceProvider>();
+        any_provider->get_devices = [this] { return GetInputDevices(); };
+        any_provider->is_controller = [this](const Common::ParamPackage& params) {
+            return IsController(params);
+        };
+        any_provider->get_button_mapping = [this](const Common::ParamPackage& params) {
+            return GetButtonMappingForDevice(params);
+        };
+        any_provider->get_analog_mapping = [this](const Common::ParamPackage& params) {
+            return GetAnalogMappingForDevice(params);
+        };
+        any_provider->get_motion_mapping = [this](const Common::ParamPackage& params) {
+            return GetMotionMappingForDevice(params);
+        };
+        Common::Input::RegisterInputFactory("any", std::make_shared<AnyInputFactory>(any_provider));
+        Common::Input::RegisterOutputFactory("any",
+                                             std::make_shared<AnyOutputFactory>(any_provider));
     }
 
     template <typename Engine>
@@ -109,6 +129,13 @@ struct InputSubsystem::Impl {
     }
 
     void Shutdown() {
+        if (any_provider) {
+            any_provider->Invalidate();
+            any_provider.reset();
+        }
+        Common::Input::UnregisterInputFactory("any");
+        Common::Input::UnregisterOutputFactory("any");
+
         UnregisterEngine(update_engine);
         UnregisterEngine(keyboard);
         UnregisterEngine(mouse);
@@ -202,6 +229,16 @@ struct InputSubsystem::Impl {
 
     [[nodiscard]] AnalogMapping GetAnalogMappingForDevice(
         const Common::ParamPackage& params) const {
+        if (params.Get("engine", "") == "any") {
+            AnalogMapping mapping;
+            for (int analog_id = 0; analog_id < Settings::NativeAnalog::NumAnalogs; ++analog_id) {
+                mapping.insert_or_assign(
+                    static_cast<Settings::NativeAnalog::Values>(analog_id),
+                    Common::ParamPackage{GenerateAnyAnalogParam(analog_id)});
+            }
+            return mapping;
+        }
+
         const auto input_engine = GetInputEngine(params);
 
         if (input_engine == nullptr) {
@@ -213,6 +250,16 @@ struct InputSubsystem::Impl {
 
     [[nodiscard]] ButtonMapping GetButtonMappingForDevice(
         const Common::ParamPackage& params) const {
+        if (params.Get("engine", "") == "any") {
+            ButtonMapping mapping;
+            for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
+                mapping.insert_or_assign(
+                    static_cast<Settings::NativeButton::Values>(button_id),
+                    Common::ParamPackage{GenerateAnyButtonParam(button_id)});
+            }
+            return mapping;
+        }
+
         const auto input_engine = GetInputEngine(params);
 
         if (input_engine == nullptr) {
@@ -224,6 +271,16 @@ struct InputSubsystem::Impl {
 
     [[nodiscard]] MotionMapping GetMotionMappingForDevice(
         const Common::ParamPackage& params) const {
+        if (params.Get("engine", "") == "any") {
+            MotionMapping mapping;
+            for (int motion_id = 0; motion_id < Settings::NativeMotion::NumMotions; ++motion_id) {
+                mapping.insert_or_assign(
+                    static_cast<Settings::NativeMotion::Values>(motion_id),
+                    Common::ParamPackage{GenerateAnyMotionParam(motion_id)});
+            }
+            return mapping;
+        }
+
         const auto input_engine = GetInputEngine(params);
 
         if (input_engine == nullptr) {
@@ -234,8 +291,11 @@ struct InputSubsystem::Impl {
     }
 
     Common::Input::ButtonNames GetButtonName(const Common::ParamPackage& params) const {
-        if (!params.Has("engine") || params.Get("engine", "") == "any") {
+        if (!params.Has("engine")) {
             return Common::Input::ButtonNames::Undefined;
+        }
+        if (params.Get("engine", "") == "any") {
+            return Common::Input::ButtonNames::Engine;
         }
         const auto input_engine = GetInputEngine(params);
 
@@ -344,6 +404,7 @@ struct InputSubsystem::Impl {
     }
 
     std::shared_ptr<MappingFactory> mapping_factory;
+    std::shared_ptr<AnyDeviceProvider> any_provider;
 
     std::shared_ptr<UpdateEngine> update_engine;
     std::shared_ptr<Keyboard> keyboard;
@@ -524,5 +585,38 @@ std::string GenerateAnalogParamFromKeys(int key_up, int key_down, int key_left, 
         {"modifier_scale", std::to_string(modifier_scale)},
     };
     return circle_pad_param.Serialize();
+}
+
+std::string GenerateAnyButtonParam(int button_id, const std::string& fallback_param) {
+    Common::ParamPackage param{
+        {"engine", "any"},
+        {"button", std::to_string(button_id)},
+    };
+    if (!fallback_param.empty()) {
+        param.Set("fallback", fallback_param);
+    }
+    return param.Serialize();
+}
+
+std::string GenerateAnyAnalogParam(int analog_id, const std::string& fallback_param) {
+    Common::ParamPackage param{
+        {"engine", "any"},
+        {"analog", std::to_string(analog_id)},
+    };
+    if (!fallback_param.empty()) {
+        param.Set("fallback", fallback_param);
+    }
+    return param.Serialize();
+}
+
+std::string GenerateAnyMotionParam(int motion_id, const std::string& fallback_param) {
+    Common::ParamPackage param{
+        {"engine", "any"},
+        {"motion", std::to_string(motion_id)},
+    };
+    if (!fallback_param.empty()) {
+        param.Set("fallback", fallback_param);
+    }
+    return param.Serialize();
 }
 } // namespace InputCommon

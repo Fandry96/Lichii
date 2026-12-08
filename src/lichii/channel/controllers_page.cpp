@@ -79,6 +79,9 @@ QString DeviceName(const Settings::PlayerInput& player) {
         return Players::ReadsController(player) ? ControllersPage::tr("Gamepad")
                                                 : ControllersPage::tr("No device");
     }
+    if (engine == "any") {
+        return ControllersPage::tr("Any");
+    }
     if (engine == "keyboard") {
         return ControllersPage::tr("Keyboard");
     }

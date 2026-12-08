@@ -461,6 +461,10 @@ QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
         return QObject::tr("%1%2%3%4").arg(turbo, toggle, inverted, button_str);
     }
 
+    if (param.Get("engine", "") == "any") {
+        return QObject::tr("Any");
+    }
+
     if (common_button_name == Common::Input::ButtonNames::Invalid) {
         return QObject::tr("[invalid]");
     }
@@ -519,6 +523,10 @@ QString ConfigureInputPlayer::AnalogToText(const Common::ParamPackage& param,
 
     if (param.Get("engine", "") == "analog_from_button") {
         return ButtonToText(Common::ParamPackage{param.Get(dir, "")});
+    }
+
+    if (param.Get("engine", "") == "any") {
+        return dir == "modifier" ? QObject::tr("[unused]") : QObject::tr("Any");
     }
 
     if (!param.Has("axis_x") || !param.Has("axis_y")) {
@@ -1232,12 +1240,6 @@ void ConfigureInputPlayer::ConnectPlayer(bool connected) {
 }
 
 void ConfigureInputPlayer::UpdateInputDeviceCombobox() {
-    // Skip input device persistence if "Input Devices" is set to "Any".
-    if (ui->comboDevices->currentIndex() == 0) {
-        UpdateInputDevices();
-        return;
-    }
-
     const auto devices = emulated_controller->GetMappedDevices();
     UpdateInputDevices();
 
@@ -1761,6 +1763,30 @@ void ConfigureInputPlayer::UpdateControllerButtonNames() {
 
 void ConfigureInputPlayer::UpdateMappingWithDefaults() {
     if (ui->comboDevices->currentIndex() == 0) {
+        for (int button_id = 0; button_id < Settings::NativeButton::NumButtons; ++button_id) {
+            const std::string fallback =
+                InputCommon::GenerateKeyboardParam(QtConfig::default_buttons[button_id]);
+            emulated_controller->SetButtonParam(
+                button_id, Common::ParamPackage{
+                               InputCommon::GenerateAnyButtonParam(button_id, fallback)});
+        }
+        for (int analog_id = 0; analog_id < Settings::NativeAnalog::NumAnalogs; ++analog_id) {
+            const std::string fallback = InputCommon::GenerateAnalogParamFromKeys(
+                QtConfig::default_analogs[analog_id][0], QtConfig::default_analogs[analog_id][1],
+                QtConfig::default_analogs[analog_id][2], QtConfig::default_analogs[analog_id][3],
+                QtConfig::default_stick_mod[analog_id], 0.5f);
+            emulated_controller->SetStickParam(
+                analog_id, Common::ParamPackage{
+                               InputCommon::GenerateAnyAnalogParam(analog_id, fallback)});
+        }
+        for (int motion_id = 0; motion_id < Settings::NativeMotion::NumMotions; ++motion_id) {
+            const std::string fallback =
+                InputCommon::GenerateKeyboardParam(QtConfig::default_motions[motion_id]);
+            emulated_controller->SetMotionParam(
+                motion_id, Common::ParamPackage{
+                               InputCommon::GenerateAnyMotionParam(motion_id, fallback)});
+        }
+        UpdateUI();
         return;
     }
 
