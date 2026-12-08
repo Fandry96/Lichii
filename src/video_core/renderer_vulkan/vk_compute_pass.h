@@ -207,6 +207,13 @@ public:
     void Encode(VkImageView source, u32 width, u32 height, u32 layers, bool bc3, VkBuffer buffer,
                 VkDeviceSize buffer_offset, VkDeviceSize buffer_size, VkDeviceSize out_offset);
 
+    /// Batched version of Encode across all mip levels of one layer batch, binding the compute
+    /// pipeline once and recording a single command-buffer closure.
+    void EncodeLevels(std::span<const vk::ImageView> level_views, u32 base_width, u32 base_height,
+                      u32 levels, u32 layers, bool bc3, VkBuffer buffer, VkDeviceSize buffer_offset,
+                      VkDeviceSize buffer_size, std::span<const u64> level_offsets,
+                      std::span<const u64> layer_bytes, u32 base_layer);
+
 private:
     Scheduler& scheduler;
     ComputePassDescriptorQueue& compute_pass_descriptor_queue;
