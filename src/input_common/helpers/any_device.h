@@ -8,6 +8,8 @@
 #include <memory>
 #include <mutex>
 #include <shared_mutex>
+#include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "common/input.h"
@@ -16,10 +18,19 @@
 
 namespace InputCommon {
 
+struct CachedAnyController {
+    std::string identity_key;
+    Common::ParamPackage device_param;
+    ButtonMapping buttons;
+    AnalogMapping analogs;
+    MotionMapping motions;
+};
+
 struct AnyDeviceProvider {
     using RefreshCallback = std::function<void()>;
+    using Snapshot = std::vector<CachedAnyController>;
 
-    std::shared_mutex mutex;
+    mutable std::shared_mutex mutex;
     bool alive{true};
 
     std::function<std::vector<Common::ParamPackage>()> get_devices;
@@ -32,9 +43,25 @@ struct AnyDeviceProvider {
         {
             std::unique_lock lock{mutex};
             alive = false;
+            snapshot = std::make_shared<const Snapshot>();
+        }
+        {
+            std::scoped_lock enum_lock{enumerate_mutex};
+            cached_controllers.clear();
+            cached_order.clear();
+            has_initial_snapshot = false;
         }
         std::scoped_lock hook_lock{hooks_mutex};
         refresh_hooks.clear();
+    }
+
+    std::shared_ptr<const Snapshot> GetSnapshot() const {
+        std::shared_lock lock{mutex};
+        if (!alive || !snapshot) {
+            static const auto empty = std::make_shared<const Snapshot>();
+            return empty;
+        }
+        return snapshot;
     }
 
     std::shared_ptr<RefreshCallback> RegisterRefreshHook(RefreshCallback callback) {
@@ -44,11 +71,11 @@ struct AnyDeviceProvider {
         return handle;
     }
 
-    /// Invoked outside UpdateEngine locks (e.g. from InputSubsystem::PumpEvents) to refresh
-    /// connected controllers on active Any devices.
+    /// Refreshes the cached controller snapshot from the main/event-pumping thread only.
+    /// Existing controllers retain their cached analog/motion mappings so neither stick
+    /// calibration nor SDL motion sensors are perturbed on periodic ticks.
     void NotifyRefresh(bool force = false) {
         const auto now = std::chrono::steady_clock::now();
-        std::vector<std::shared_ptr<RefreshCallback>> live_hooks;
         {
             std::scoped_lock lock{hooks_mutex};
             if (!force && last_notify != std::chrono::steady_clock::time_point{} &&
@@ -56,6 +83,91 @@ struct AnyDeviceProvider {
                 return;
             }
             last_notify = now;
+        }
+
+        bool changed = false;
+        {
+            std::scoped_lock enum_lock{enumerate_mutex};
+            std::shared_lock alive_lock{mutex};
+            if (!alive || !get_devices || !is_controller) {
+                return;
+            }
+
+            const auto devices = get_devices();
+            std::vector<std::string> next_order;
+            std::unordered_map<std::string, Common::ParamPackage> present;
+            next_order.reserve(devices.size());
+
+            for (const auto& device : devices) {
+                if (!device.Has("engine") || device.Get("engine", "") == "any" ||
+                    !is_controller(device)) {
+                    continue;
+                }
+                const std::string id_key = BuildIdentityKey(device);
+                if (present.emplace(id_key, device).second) {
+                    next_order.push_back(id_key);
+                }
+            }
+
+            if (next_order != cached_order) {
+                changed = true;
+            } else {
+                for (const auto& id_key : next_order) {
+                    if (!cached_controllers.contains(id_key)) {
+                        changed = true;
+                        break;
+                    }
+                }
+            }
+
+            if (!changed && has_initial_snapshot) {
+                return;
+            }
+
+            std::unordered_map<std::string, CachedAnyController> next_cache;
+            next_cache.reserve(next_order.size());
+            auto next_snapshot = std::make_shared<Snapshot>();
+            next_snapshot->reserve(next_order.size());
+
+            for (const auto& id_key : next_order) {
+                if (auto it = cached_controllers.find(id_key); it != cached_controllers.end()) {
+                    next_snapshot->push_back(it->second);
+                    next_cache.emplace(id_key, std::move(it->second));
+                } else {
+                    changed = true;
+                    const auto& dev = present.at(id_key);
+                    CachedAnyController entry{
+                        .identity_key = id_key,
+                        .device_param = dev,
+                        .buttons = get_button_mapping ? get_button_mapping(dev) : ButtonMapping{},
+                        .analogs = get_analog_mapping ? get_analog_mapping(dev) : AnalogMapping{},
+                        .motions = get_motion_mapping ? get_motion_mapping(dev) : MotionMapping{},
+                    };
+                    next_snapshot->push_back(entry);
+                    next_cache.emplace(id_key, std::move(entry));
+                }
+            }
+
+            alive_lock.unlock();
+
+            cached_controllers.swap(next_cache);
+            cached_order.swap(next_order);
+            has_initial_snapshot = true;
+            {
+                std::unique_lock write_lock{mutex};
+                if (alive) {
+                    snapshot = std::move(next_snapshot);
+                }
+            }
+        }
+
+        if (!changed) {
+            return;
+        }
+
+        std::vector<std::shared_ptr<RefreshCallback>> live_hooks;
+        {
+            std::scoped_lock lock{hooks_mutex};
             std::erase_if(refresh_hooks, [](const std::weak_ptr<RefreshCallback>& weak) {
                 return weak.expired();
             });
@@ -74,6 +186,18 @@ struct AnyDeviceProvider {
     }
 
 private:
+    static std::string BuildIdentityKey(const Common::ParamPackage& device) {
+        return device.Get("engine", "") + "|" + device.Get("guid", "") + "|" +
+               device.Get("guid2", "") + "|" + std::to_string(device.Get("port", 0)) + "|" +
+               std::to_string(device.Get("pad", 0));
+    }
+
+    std::mutex enumerate_mutex;
+    bool has_initial_snapshot{false};
+    std::vector<std::string> cached_order;
+    std::unordered_map<std::string, CachedAnyController> cached_controllers;
+    std::shared_ptr<const Snapshot> snapshot{std::make_shared<const Snapshot>()};
+
     std::mutex hooks_mutex;
     std::chrono::steady_clock::time_point last_notify{};
     std::vector<std::weak_ptr<RefreshCallback>> refresh_hooks;

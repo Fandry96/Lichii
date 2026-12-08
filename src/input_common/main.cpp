@@ -116,6 +116,7 @@ struct InputSubsystem::Impl {
         any_provider->get_motion_mapping = [this](const Common::ParamPackage& params) {
             return GetMotionMappingForDevice(params);
         };
+        any_provider->NotifyRefresh(true);
         Common::Input::RegisterInputFactory("any", std::make_shared<AnyInputFactory>(any_provider));
         Common::Input::RegisterOutputFactory("any",
                                              std::make_shared<AnyOutputFactory>(any_provider));

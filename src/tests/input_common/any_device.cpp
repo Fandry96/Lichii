@@ -28,8 +28,34 @@ public:
             std::scoped_lock lock{button_mutex};
             last_button = status.button_status;
             has_button = true;
+        } else if (status.type == Common::Input::InputType::Stick) {
+            std::scoped_lock lock{button_mutex};
+            last_stick = status.stick_status;
+            has_stick = true;
         }
         TriggerOnChange(status);
+    }
+
+    void SetInitialStick(const Common::Input::StickStatus& stick) {
+        std::scoped_lock lock{button_mutex};
+        last_stick = stick;
+        has_stick = true;
+    }
+
+    void ForceUpdate() override {
+        std::optional<Common::Input::StickStatus> stick_copy;
+        {
+            std::scoped_lock lock{button_mutex};
+            if (has_stick) {
+                stick_copy = last_stick;
+            }
+        }
+        if (stick_copy) {
+            TriggerOnChange(Common::Input::CallbackStatus{
+                .type = Common::Input::InputType::Stick,
+                .stick_status = *stick_copy,
+            });
+        }
     }
 
     std::optional<Common::Input::ButtonStatus> ReadButton() const override {
@@ -44,6 +70,8 @@ public:
     mutable std::mutex button_mutex;
     Common::Input::ButtonStatus last_button{};
     bool has_button{false};
+    Common::Input::StickStatus last_stick{};
+    bool has_stick{false};
 };
 
 class MockInputFactory final : public Common::Input::Factory<Common::Input::InputDevice> {
@@ -54,9 +82,17 @@ public:
         auto dev = std::make_unique<MockInputDevice>(id);
         {
             std::scoped_lock lock{mutex};
+            if (const auto it = initial_sticks.find(id); it != initial_sticks.end()) {
+                dev->SetInitialStick(it->second);
+            }
             live[id] = dev.get();
         }
         return dev;
+    }
+
+    void SetInitialStick(const std::string& id, const Common::Input::StickStatus& stick) {
+        std::scoped_lock lock{mutex};
+        initial_sticks[id] = stick;
     }
 
     void Emit(const std::string& id, const Common::Input::CallbackStatus& status) {
@@ -84,6 +120,7 @@ public:
 private:
     mutable std::mutex mutex;
     std::unordered_map<std::string, MockInputDevice*> live;
+    std::unordered_map<std::string, Common::Input::StickStatus> initial_sticks;
 };
 
 class MockOutputDevice final : public Common::Input::OutputDevice {
@@ -140,8 +177,13 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
         Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad2"}, {"vib", "0"}},
     };
 
+    int get_devices_calls = 0;
+    int analog_mapping_calls = 0;
+    int motion_mapping_calls = 0;
+
     auto provider = std::make_shared<InputCommon::AnyDeviceProvider>();
     provider->get_devices = [&] {
+        ++get_devices_calls;
         std::vector<Common::ParamPackage> list;
         list.emplace_back(Common::ParamPackage{{"display", "Any"}, {"engine", "any"}});
         for (const auto& c : active_controllers) {
@@ -162,6 +204,7 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
         return map;
     };
     provider->get_analog_mapping = [&](const Common::ParamPackage& dev) {
+        ++analog_mapping_calls;
         InputCommon::AnalogMapping map;
         const std::string guid = dev.Get("guid", "");
         map[Settings::NativeAnalog::LStick] =
@@ -169,12 +212,14 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
         return map;
     };
     provider->get_motion_mapping = [&](const Common::ParamPackage& dev) {
+        ++motion_mapping_calls;
         InputCommon::MotionMapping map;
         const std::string guid = dev.Get("guid", "");
         map[Settings::NativeMotion::MotionLeft] =
             Common::ParamPackage{{"engine", MockEngine}, {"id", guid + "_motion"}};
         return map;
     };
+    provider->NotifyRefresh(true);
 
     Common::Input::RegisterInputFactory(TestAnyEngine,
                                         std::make_shared<InputCommon::AnyInputFactory>(provider));
@@ -345,12 +390,12 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
                                 });
         CHECK(latest == true);
 
-        // Disconnect pad1/pad2 and connect pad3
+        // Disconnect pad1/pad2 and connect pad3 via main-thread NotifyRefresh
         mock_in->ClearLive();
         active_controllers = {
             Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad3"}, {"vib", "1"}},
         };
-        btn->ForceUpdate();
+        provider->NotifyRefresh(true);
         CHECK(latest == false);
         CHECK(mock_in->HasLive("pad3_a"));
 
@@ -564,6 +609,126 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
         CHECK(motion_btn_events == 1);
         motion->ForceUpdate();
         CHECK(motion_btn_events == 2);
+    }
+
+    SECTION("Caches controller mappings across refreshes, isolates ForceUpdate, and handles triggers & motion arbitration") {
+        // 1. Periodic NotifyRefresh on unchanged controllers does not re-query analog/motion mappings
+        const int analog_before = analog_mapping_calls;
+        const int motion_before = motion_mapping_calls;
+        provider->NotifyRefresh(true);
+        CHECK(analog_mapping_calls == analog_before);
+        CHECK(motion_mapping_calls == motion_before);
+
+        // 2. ForceUpdate never enumerates provider->get_devices()
+        auto btn = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::A)},
+        });
+        const int devices_before = get_devices_calls;
+        btn->ForceUpdate();
+        CHECK(get_devices_calls == devices_before);
+
+        // 3. Initial stick ForceUpdate samples a stick already held at attach time
+        Common::Input::StickStatus held_stick{};
+        held_stick.x.raw_value = 0.75f;
+        held_stick.y.raw_value = -0.25f;
+        mock_in->SetInitialStick("pad1_lstick", held_stick);
+        auto stick = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"analog", std::to_string(Settings::NativeAnalog::LStick)},
+        });
+        Common::Input::StickStatus sampled_stick{};
+        stick->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) {
+                sampled_stick = status.stick_status;
+            },
+        });
+        stick->ForceUpdate();
+        CHECK(sampled_stick.x.raw_value == 0.75f);
+        CHECK(sampled_stick.y.raw_value == -0.25f);
+
+        // 4. GameCube Trigger travel preserved with turbo=1, digital fallback produces 1.0 travel,
+        //    and unplugging a partially-depressed trigger emits neutral.
+        const std::string kb_zl =
+            Common::ParamPackage{{"engine", MockEngine}, {"id", "kb_zl"}}.Serialize();
+        auto zl = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::ZL)},
+            {"fallback", kb_zl},
+            {"turbo", "1"},
+        });
+        Common::Input::CallbackStatus zl_latest{};
+        zl->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) { zl_latest = status; },
+        });
+        Common::Input::CallbackStatus gc_partial{};
+        gc_partial.type = Common::Input::InputType::Trigger;
+        gc_partial.trigger_status.analog.raw_value = 0.4f;
+        gc_partial.trigger_status.analog.properties.range = 1.0f;
+        gc_partial.trigger_status.pressed.value = false;
+        mock_in->Emit("pad1_zl", gc_partial);
+        CHECK(zl_latest.type == Common::Input::InputType::Trigger);
+        CHECK(zl_latest.trigger_status.analog.raw_value == 0.4f);
+        CHECK(zl_latest.trigger_status.pressed.turbo == true);
+
+        // Release GC trigger to rest (0.0), then press keyboard fallback -> full 1.0 travel
+        gc_partial.trigger_status.analog.raw_value = 0.0f;
+        mock_in->Emit("pad1_zl", gc_partial);
+        mock_in->Emit("kb_zl", Common::Input::CallbackStatus{
+                                   .type = Common::Input::InputType::Button,
+                                   .button_status = {.value = true},
+                               });
+        CHECK(zl_latest.type == Common::Input::InputType::Trigger);
+        CHECK(zl_latest.trigger_status.analog.raw_value == 1.0f);
+        CHECK(zl_latest.trigger_status.pressed.value == true);
+
+        // Release keyboard, re-apply partial GC travel (no click), then unplug pad1 -> neutral emitted
+        mock_in->Emit("kb_zl", Common::Input::CallbackStatus{
+                                   .type = Common::Input::InputType::Button,
+                                   .button_status = {.value = false},
+                               });
+        gc_partial.trigger_status.analog.raw_value = 0.55f;
+        mock_in->Emit("pad1_zl", gc_partial);
+        CHECK(zl_latest.trigger_status.analog.raw_value == 0.55f);
+        active_controllers = {
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad2"}, {"vib", "0"}},
+        };
+        provider->NotifyRefresh(true);
+        CHECK(zl_latest.type == Common::Input::InputType::Button);
+        CHECK(zl_latest.button_status.value == false);
+
+        // 5. Held keyboard motion suppresses idle physical motion until released
+        const std::string kb_mot =
+            Common::ParamPackage{{"engine", MockEngine}, {"id", "kb_mot2"}}.Serialize();
+        auto mot = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"motion", std::to_string(Settings::NativeMotion::MotionLeft)},
+            {"fallback", kb_mot},
+        });
+        int physical_motion_count = 0;
+        mot->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) {
+                if (status.type == Common::Input::InputType::Motion) {
+                    ++physical_motion_count;
+                }
+            },
+        });
+        mock_in->Emit("kb_mot2", Common::Input::CallbackStatus{
+                                     .type = Common::Input::InputType::Button,
+                                     .button_status = {.value = true},
+                                 });
+        mock_in->Emit("pad2_motion", Common::Input::CallbackStatus{
+                                         .type = Common::Input::InputType::Motion,
+                                     });
+        CHECK(physical_motion_count == 0);
+        mock_in->Emit("kb_mot2", Common::Input::CallbackStatus{
+                                     .type = Common::Input::InputType::Button,
+                                     .button_status = {.value = false},
+                                 });
+        mock_in->Emit("pad2_motion", Common::Input::CallbackStatus{
+                                         .type = Common::Input::InputType::Motion,
+                                     });
+        CHECK(physical_motion_count == 1);
     }
 }
 
