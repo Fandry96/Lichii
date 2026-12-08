@@ -22,47 +22,124 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import build_installer_manifest as manifest_mod  # noqa: E402
 
 
+def _simulate_nsis_uninstall(install_dir: Path) -> None:
+    """Mirror dist/installer.nsi Section Uninstall over install-manifest.txt."""
+    manifest_file = install_dir / "install-manifest.txt"
+    if manifest_file.is_file():
+        for raw_line in manifest_file.read_text(encoding="utf-8").splitlines():
+            line = raw_line.rstrip("\r\n")
+            if not line or ":" in line:
+                continue
+            normalized = line.replace("/", "\\")
+            parts = normalized.split("\\")
+            if any(part in ("", ".", "..") for part in parts):
+                continue
+            if parts[0].lower() == "user":
+                continue
+            target = install_dir.joinpath(*parts)
+            if target.is_file():
+                target.unlink()
+            # Non-recursively prune empty parent dirs up to install_dir.
+            parent = target.parent
+            while parent != install_dir and install_dir in parent.parents:
+                try:
+                    parent.rmdir()
+                except OSError:
+                    break
+                parent = parent.parent
+        manifest_file.unlink()
+    for updater_dir in (".update-backup", ".update-staging"):
+        target = install_dir / updater_dir
+        if target.is_dir():
+            shutil.rmtree(target)
+    for extra in ("lichii.exe.lock", "uninst.exe"):
+        f = install_dir / extra
+        if f.is_file():
+            f.unlink()
+    try:
+        install_dir.rmdir()
+    except OSError:
+        pass
+
+
 class InstallerManifestTests(unittest.TestCase):
-    def test_generates_sorted_files_and_deepest_first_dirs(self) -> None:
+    def test_generates_updater_compatible_manifest_lines(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "bin"
             (root / "platforms").mkdir(parents=True)
             (root / "licenses" / "flyhigh").mkdir(parents=True)
+            (root / "user" / "config").mkdir(parents=True)
+            (root / ".update-backup").mkdir(parents=True)
             (root / "lichii.exe").write_bytes(b"exe")
             (root / "Qt6Core.dll").write_bytes(b"dll")
             (root / "platforms" / "qwindows.dll").write_bytes(b"plat")
             (root / "licenses" / "flyhigh" / "LICENSE").write_text("MIT", encoding="utf-8")
-            (root / "resources").mkdir(parents=True)
-            (root / "resources" / "café.dat").write_bytes(b"utf16")
-            # Existing uninstaller / manifest should not duplicate themselves in manifest.
+            (root / "user" / "config" / "qt-config.ini").write_text("mine", encoding="utf-8")
+            (root / ".update-backup" / "old.dll").write_bytes(b"bak")
             (root / "uninst.exe").write_bytes(b"old")
             (root / "install-manifest.txt").write_text("stale", encoding="utf-8")
 
             out = Path(tmp) / "out" / "install-manifest.txt"
-            file_count, dir_count = manifest_mod.generate_manifest(root, out)
+            file_count = manifest_mod.generate_manifest(root, out)
 
-            self.assertEqual(file_count, 5)
-            self.assertEqual(dir_count, 4)
-
+            self.assertEqual(file_count, 4)
             raw = out.read_bytes()
-            self.assertIn("\r\n".encode("utf-16-le"), raw)
-            lines = raw.decode("utf-16-le").splitlines()
+            # Must match UpdateInstaller: narrow UTF-8, LF-separated POSIX relative paths, no prefixes.
+            self.assertNotIn(b"\r\n", raw)
+            self.assertNotIn(b"\x00", raw)
             self.assertEqual(
-                lines[:5],
-                [
-                    r"F licenses\flyhigh\LICENSE",
-                    r"F lichii.exe",
-                    r"F platforms\qwindows.dll",
-                    r"F Qt6Core.dll",
-                    r"F resources\café.dat",
-                ],
+                raw.decode("utf-8"),
+                "Qt6Core.dll\nlicenses/flyhigh/LICENSE\nlichii.exe\nplatforms/qwindows.dll\n",
             )
-            # Deepest directory must come before its parent so non-recursive RMDir succeeds.
-            dir_lines = lines[5:]
-            self.assertLess(
-                dir_lines.index(r"D licenses\flyhigh"),
-                dir_lines.index(r"D licenses"),
+
+    def test_install_update_uninstall_preserves_user_data(self) -> None:
+        """Regression: NSIS install -> in-app update (drops old.dll, adds new subdir) -> uninstall."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            v1_src = tmp_path / "v1_src"
+            (v1_src / "platforms").mkdir(parents=True)
+            (v1_src / "lichii.exe").write_bytes(b"v1")
+            (v1_src / "old.dll").write_bytes(b"v1-only")
+            (v1_src / "platforms" / "qwindows.dll").write_bytes(b"plat-v1")
+
+            install_dir = tmp_path / "install"
+            shutil.copytree(v1_src, install_dir)
+            manifest_mod.generate_manifest(v1_src, install_dir / "install-manifest.txt")
+            (install_dir / "uninst.exe").write_bytes(b"uninst")
+            (install_dir / "user" / "config").mkdir(parents=True)
+            (install_dir / "user" / "config" / "qt-config.ini").write_text("keep", encoding="utf-8")
+
+            # Simulate UpdateInstaller::Install reading NSIS's manifest, dropping old.dll into
+            # .update-backup, adding styles/qmodern.dll, and rewriting install-manifest.txt.
+            v1_manifest = set(
+                (install_dir / "install-manifest.txt").read_text(encoding="utf-8").splitlines()
             )
+            self.assertIn("old.dll", v1_manifest)
+            self.assertIn("platforms/qwindows.dll", v1_manifest)
+
+            backup_dir = install_dir / ".update-backup"
+            backup_dir.mkdir()
+            shutil.move(str(install_dir / "old.dll"), str(backup_dir / "old.dll"))
+            (install_dir / "lichii.exe").write_bytes(b"v2")
+            (install_dir / "styles").mkdir()
+            (install_dir / "styles" / "qmodern.dll").write_bytes(b"style-v2")
+            (install_dir / "install-manifest.txt").write_text(
+                "lichii.exe\nplatforms/qwindows.dll\nstyles/qmodern.dll\n",
+                encoding="utf-8",
+            )
+
+            # Uninstall must remove all v1/v2 shipped files, newly added styles/, and .update-backup,
+            # while leaving user/config/qt-config.ini completely intact.
+            _simulate_nsis_uninstall(install_dir)
+            remaining = sorted(
+                p.relative_to(install_dir).as_posix()
+                for p in install_dir.rglob("*")
+                if p.is_file()
+            )
+            self.assertEqual(remaining, ["user/config/qt-config.ini"])
+            self.assertFalse((install_dir / "platforms").exists())
+            self.assertFalse((install_dir / "styles").exists())
+            self.assertFalse((install_dir / ".update-backup").exists())
 
     def test_missing_lichii_exe_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -71,11 +148,13 @@ class InstallerManifestTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 manifest_mod.generate_manifest(root, Path(tmp) / "install-manifest.txt")
 
-    def test_rejects_traversal_and_absolute_paths(self) -> None:
+    def test_rejects_traversal_absolute_and_protected_user_paths(self) -> None:
         with self.assertRaises(ValueError):
             manifest_mod._validate_rel_path(Path("../evil.dll"))
         with self.assertRaises(ValueError):
             manifest_mod._validate_rel_path(Path("/abs/path"))
+        with self.assertRaises(ValueError):
+            manifest_mod._validate_rel_path(Path("user/config/qt-config.ini"))
 
 
 class InstallerScriptInvariantsTests(unittest.TestCase):
@@ -109,10 +188,17 @@ class InstallerScriptInvariantsTests(unittest.TestCase):
         self.assertIn("${If} ${Errors}", self.nsi)
         self.assertIn("${If} $0 != 0", self.nsi)
 
-    def test_manifest_driven_non_recursive_uninstall(self) -> None:
+    def test_manifest_driven_uninstall_matches_updater_and_never_rmdirs_instdir(self) -> None:
         self.assertIn("install-manifest.txt", self.nsi)
-        self.assertIn("FileReadUTF16LE", self.nsi)
-        self.assertNotRegex(self.nsi, r"(?i)RMDir\s+/r")
+        self.assertIn("Call un.RemoveManifestFile", self.nsi)
+        self.assertIn("FileRead $0 $1", self.nsi)
+        self.assertNotIn("FileReadUTF16LE", self.nsi)
+        # Only updater-owned dot-folders may use RMDir /r; never $INSTDIR or user/.
+        rmdir_r_targets = re.findall(r'(?im)^\s*RMDir\s+/r\s+"([^"]+)"', self.nsi)
+        self.assertEqual(
+            rmdir_r_targets,
+            [r"$INSTDIR\.update-backup", r"$INSTDIR\.update-staging"],
+        )
 
     def test_balanced_blocks(self) -> None:
         functions = len(re.findall(r"(?m)^\s*Function\s+", self.nsi))
