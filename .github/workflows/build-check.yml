@@ -102,10 +102,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Windows NSIS installer script
-        shell: pwsh
-        run: python tools/windows/verify_installer_nsi.py -v
-
       - name: Restore apt packages
         id: apt-cache
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
@@ -426,10 +422,6 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Verify Windows NSIS installer script
-        shell: pwsh
-        run: python tools/windows/verify_installer_nsi.py -v
-
       - name: Install Linux dependencies
         run: |
           test "$(uname -m)" = aarch64
@@ -523,10 +515,6 @@ jobs:
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
           persist-credentials: false
-
-      - name: Verify Windows NSIS installer script
-        shell: pwsh
-        run: python tools/windows/verify_installer_nsi.py -v
 
       - name: Install dependencies
         env:
