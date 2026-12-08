@@ -62,8 +62,15 @@ ShowUnInstDetails show
 ; MUI Settings
 !define MUI_ICON "lichii.ico"
 !define MUI_UNICON "${NSISDIR}\Contrib\Graphics\Icons\modern-uninstall.ico"
+!define MUI_WELCOMEFINISHPAGE_BITMAP "installer_sidebar.bmp"
+!define MUI_UNWELCOMEFINISHPAGE_BITMAP "installer_sidebar.bmp"
+!define MUI_HEADERIMAGE
+!define MUI_HEADERIMAGE_RIGHT
+!define MUI_HEADERIMAGE_BITMAP "installer_header.bmp"
+!define MUI_HEADERIMAGE_UNBITMAP "installer_header.bmp"
 
 ; Installer pages
+!insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "..\LICENSE.txt"
 Page custom optionsPageCreate optionsPageLeave
 !insertmacro MUI_PAGE_DIRECTORY

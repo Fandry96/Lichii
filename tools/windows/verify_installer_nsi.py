@@ -227,6 +227,26 @@ class InstallerScriptInvariantsTests(unittest.TestCase):
         self.assertIn("lichii-installer-", wf)
         self.assertIn("-setup.exe", wf)
 
+    def test_branded_mui_bitmaps_match_nsis_spec(self) -> None:
+        import struct
+
+        nsi = NSI_PATH.read_text(encoding="utf-8")
+        self.assertIn('!define MUI_WELCOMEFINISHPAGE_BITMAP "installer_sidebar.bmp"', nsi)
+        self.assertIn('!define MUI_HEADERIMAGE_BITMAP "installer_header.bmp"', nsi)
+        for filename, expected_w, expected_h in [
+            ("installer_sidebar.bmp", 164, 314),
+            ("installer_header.bmp", 150, 57),
+        ]:
+            bmp_path = REPO_ROOT / "dist" / filename
+            self.assertTrue(bmp_path.is_file(), f"Missing {bmp_path}")
+            data = bmp_path.read_bytes()
+            self.assertEqual(data[:2], b"BM", f"{filename} is not a BMP")
+            width, height = struct.unpack_from("<ii", data, 18)
+            bpp, compression = struct.unpack_from("<HI", data, 28)
+            self.assertEqual((width, abs(height)), (expected_w, expected_h))
+            self.assertEqual(bpp, 24, f"{filename} must be 24-bit RGB BMP for NSIS MUI2")
+            self.assertEqual(compression, 0, f"{filename} must be uncompressed BI_RGB")
+
     def test_optional_makensis_compile_if_installed(self) -> None:
         makensis = shutil.which("makensis")
         if not makensis:
