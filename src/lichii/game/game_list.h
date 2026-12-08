@@ -40,8 +40,6 @@ class GameListViewModel;
 class ControllerNavigation;
 class GameListWorker;
 class GameListDir;
-class QLabel;
-class QLineEdit;
 
 class MainWindow;
 enum class AmLaunchType;
@@ -85,17 +83,6 @@ public:
 
     void SetFilterFocus();
     GameListSearchField* SearchField() const;
-    /// The view showing the library now (list, grid or carousel).
-    QAbstractItemView* CurrentView() const {
-        return m_currentView;
-    }
-    /// The old window's filter bar under the list (Basic): shown or hidden, and emptied.
-    void SetFilterVisible(bool visible);
-    void ClearFilter();
-    /// Off while a home screen that drives the list with the controller itself shows it.
-    void SetControllerNavigation(bool enabled) {
-        controller_navigation_enabled = enabled;
-    }
     void SetFilterText(const QString& text);
     void SetPlatform(Lichii::LibraryPlatform platform);
     void SetLibrarySort(Lichii::LibrarySort sort);
@@ -111,6 +98,8 @@ public:
     void PopulateAsync(QVector<UISettings::GameDir>& game_dirs);
     void SetScanEnabled(bool enabled, bool stop_worker = true);
     void SetReportableProgramId(u64 program_id);
+    /// The File menu's NAND install action: while it is disabled an install is running.
+    void SetInstallAction(QAction* action);
 
     void SaveInterfaceLayout();
     void LoadInterfaceLayout();
@@ -139,8 +128,6 @@ public slots:
     void OnPopulate();
 
 signals:
-    /// The old filter bar's X was pressed (Basic).
-    void FilterBarClosed();
     void ReportCompatibilityRequested(u64 program_id);
     void BootGame(const QString& game_path, StartGameType type);
     void GameChosen(const QString& game_path, const u64 title_id = 0);
@@ -150,6 +137,7 @@ signals:
     void PrepareShaderWarmRequested(u64 program_id, const std::string& game_path);
     void DeleteShaderWarmRequested(u64 program_id);
     void PrecompileShadersRequested(u64 program_id, const std::string& game_path, bool on);
+    void InstallContentRequested(u64 program_id);
     void RemoveInstalledEntryRequested(u64 program_id, QtCommon::Game::InstalledEntryType type);
     void RemoveFileRequested(u64 program_id, QtCommon::Game::GameListRemoveTarget target,
                              const std::string& game_path);
@@ -226,7 +214,6 @@ private:
     Settings::GameListMode game_list_mode;
 
     ControllerNavigation* controller_navigation = nullptr;
-    bool controller_navigation_enabled = true;
 
     QVariantAnimation* vertical_scroll = nullptr;
     QVariantAnimation* horizontal_scroll = nullptr;
@@ -244,15 +231,10 @@ private:
     bool nup_conversion_running{};
     bool nx_tool_running{};
     u64 reportable_program_id{};
+    QAction* install_action{};
     QAbstractItemView* m_currentView = nullptr;
     QPersistentModelIndex first_result;
     int result_count = 0;
-    // The old window's filter bar (Basic only) and the games found with no filter.
-    QWidget* classic_filter = nullptr;
-    QLineEdit* classic_filter_edit = nullptr;
-    QLabel* classic_filter_result = nullptr;
-    int total_games = 0;
-    void ApplyClassicExpansion();
     QString filter_text;
     Lichii::LibraryPlatform platform = Lichii::LibraryPlatform::All;
 

@@ -25,6 +25,7 @@ class System;
 
 namespace FileSys {
 class NACP;
+class NSP;
 } // namespace FileSys
 
 namespace Kernel {
@@ -75,6 +76,14 @@ bool IsContainerType(FileType type);
  */
 bool IsBootableGameContainer(FileSys::VirtualFile file, FileType type = FileType::Unknown,
                              u64 program_id = 0, std::size_t program_index = 0);
+
+/**
+ * Opens an NSP, NSZ, XCI or XCZ as the NSP that holds its titles: the secure partition of a card
+ * image, else the PFS0 itself (a PFS0-shaped XCZ included).
+ * @return The NSP, or nullptr if the file is another type or doesn't open.
+ */
+std::shared_ptr<FileSys::NSP> OpenContainerAsNsp(FileSys::VirtualFile file, FileType type,
+                                                 u64 program_id = 0, std::size_t program_index = 0);
 
 /**
  * Guess the type of a bootable file from its name

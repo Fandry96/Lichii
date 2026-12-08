@@ -79,9 +79,23 @@ std::optional<IndexedProgram> ResolveIndexedProgram(Core::System& system, u64 pr
     return std::nullopt;
 }
 
+bool HasApplicationProgramContent(const std::shared_ptr<FileSys::NSP>& nsp) {
+    if (!nsp) {
+        return false;
+    }
+
+    const auto& ncas = nsp->GetNCAs();
+    return std::any_of(ncas.cbegin(), ncas.cend(), [](const auto& title_entry) {
+        const auto& nca_map = title_entry.second;
+        return nca_map.find({FileSys::TitleType::Application,
+                             FileSys::ContentRecordType::Program}) != nca_map.end();
+    });
+}
+
+} // namespace
+
 std::shared_ptr<FileSys::NSP> OpenContainerAsNsp(FileSys::VirtualFile file, FileType type,
-                                                 u64 program_id = 0,
-                                                 std::size_t program_index = 0) {
+                                                 u64 program_id, std::size_t program_index) {
     if (!file) {
         return nullptr;
     }
@@ -111,22 +125,6 @@ std::shared_ptr<FileSys::NSP> OpenContainerAsNsp(FileSys::VirtualFile file, File
 
     return nullptr;
 }
-
-bool HasApplicationProgramContent(const std::shared_ptr<FileSys::NSP>& nsp) {
-    if (!nsp) {
-        return false;
-    }
-
-    const auto& ncas = nsp->GetNCAs();
-    return std::any_of(ncas.cbegin(), ncas.cend(), [](const auto& title_entry) {
-        const auto& nca_map = title_entry.second;
-        return nca_map.find(
-                   {FileSys::TitleType::Application, FileSys::ContentRecordType::Program}) !=
-               nca_map.end();
-    });
-}
-
-} // namespace
 
 FileType IdentifyFile(FileSys::VirtualFile file) {
     if (const auto nsp_type = IdentifyFileLoader<AppLoader_NSP>(file)) {

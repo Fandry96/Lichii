@@ -31,6 +31,21 @@ public:
     /// read: `is_free(region_tick)` says whether the GPU is past a tick. Then the caller takes a
     /// separate buffer and the cursor stays where it is, so the next request asks again. Requests
     /// larger than a region always get none.
+    /// Fast path when `bytes` stays inside the already-cleared current region without crossing
+    /// a region boundary (no tick/clock query needed).
+    [[nodiscard]] std::optional<size_t> TryAllocateFast(size_t bytes) noexcept {
+        const size_t end = iterator + bytes;
+        if (bytes <= region_size && end < size && Region(used_iterator) == Region(iterator) &&
+            Region(end) <= Region(free_iterator)) [[likely]] {
+            const size_t offset = iterator;
+            used_iterator = iterator;
+            free_iterator = (std::max)(free_iterator, end);
+            iterator = Common::AlignUp(end, alignment);
+            return offset;
+        }
+        return std::nullopt;
+    }
+
     template <typename IsFree>
     [[nodiscard]] std::optional<size_t> Allocate(size_t bytes, u64 tick, IsFree&& is_free) {
         if (bytes > region_size) {
