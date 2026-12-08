@@ -226,4 +226,11 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
     const auto allowed_when_disabled = InstallSelectedCheats(
         tmp.path, "01007EF00011E000", "1122334455667788", "Pack B", six_word_pack, disabled);
     CHECK(allowed_when_disabled.ok);
+
+    // Replacing an existing 1020-word pack using different casing on a case-insensitive filesystem
+    // must exclude the same directory by filesystem identity instead of double-counting 2040 words.
+    const auto replaced_same_pack = InstallSelectedCheats(
+        tmp.path, "01007EF00011E000", "1122334455667788", "pack a", four_big,
+        std::vector<std::string>{"Pack B"});
+    CHECK(replaced_same_pack.ok);
 }
