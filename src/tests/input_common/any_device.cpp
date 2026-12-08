@@ -397,6 +397,174 @@ TEST_CASE("AnyInputFactory combines fallback and multiple controllers and handle
         safe_btn->ForceUpdate();
         CHECK_FALSE(out->IsVibrationEnabled());
     }
+
+    SECTION("Retains held fallback key across hot-plug refresh without spurious release") {
+        const std::string fallback =
+            Common::ParamPackage{{"engine", MockEngine}, {"id", "kb_hold"}}.Serialize();
+        auto btn = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::A)},
+            {"fallback", fallback},
+        });
+        REQUIRE(btn);
+
+        std::vector<bool> edges;
+        btn->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) {
+                edges.push_back(status.button_status.value);
+            },
+        });
+
+        mock_in->Emit("kb_hold", Common::Input::CallbackStatus{
+                                     .type = Common::Input::InputType::Button,
+                                     .button_status = {.value = true},
+                                 });
+        REQUIRE(edges == std::vector<bool>{true});
+
+        // Hot-plug a new controller via NotifyRefresh while kb_hold stays pressed.
+        active_controllers.push_back(
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad3"}, {"vib", "1"}});
+        provider->NotifyRefresh(true);
+
+        // Must not have emitted a spurious release; pad3 is now attached too.
+        CHECK(edges == std::vector<bool>{true});
+        CHECK(btn->ReadButton().value().value == true);
+        CHECK(mock_in->HasLive("pad3_a"));
+    }
+
+    SECTION("Stick scoring matches HID offset scaling and honors outer deadzone/range overrides") {
+        auto stick = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"analog", std::to_string(Settings::NativeAnalog::LStick)},
+        });
+        REQUIRE(stick);
+
+        Common::Input::StickStatus latest{};
+        stick->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) {
+                latest = status.stick_status;
+            },
+        });
+
+        // Pad 1: offset=0.4, raw=-0.2 -> (raw+offset)/(1+offset) = 0.2/1.4 = 0.1428 < deadzone 0.15
+        Common::Input::CallbackStatus pad1{};
+        pad1.type = Common::Input::InputType::Stick;
+        pad1.stick_status.x.raw_value = -0.2f;
+        pad1.stick_status.x.properties.offset = 0.4f;
+        pad1.stick_status.x.properties.deadzone = 0.15f;
+        pad1.stick_status.y.properties.deadzone = 0.15f;
+        mock_in->Emit("pad1_lstick", pad1);
+
+        // Pad 2: clean deflection 0.18 > deadzone 0.15 must beat HID-neutral pad 1
+        Common::Input::CallbackStatus pad2{};
+        pad2.type = Common::Input::InputType::Stick;
+        pad2.stick_status.x.raw_value = 0.18f;
+        pad2.stick_status.x.properties.deadzone = 0.15f;
+        pad2.stick_status.y.properties.deadzone = 0.15f;
+        mock_in->Emit("pad2_lstick", pad2);
+        CHECK(latest.x.raw_value == 0.18f);
+
+        // Outer deadzone=0.5 and range=0.8 override child defaults
+        auto strict_stick = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"analog", std::to_string(Settings::NativeAnalog::LStick)},
+            {"deadzone", "0.5"},
+            {"range", "0.8"},
+        });
+        REQUIRE(strict_stick);
+        Common::Input::StickStatus strict_latest{};
+        strict_stick->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) {
+                strict_latest = status.stick_status;
+            },
+        });
+
+        Common::Input::CallbackStatus small_deflect{};
+        small_deflect.type = Common::Input::InputType::Stick;
+        small_deflect.stick_status.x.raw_value = 0.3f;
+        small_deflect.stick_status.x.properties.deadzone = 0.15f;
+        mock_in->Emit("pad1_lstick", small_deflect);
+
+        Common::Input::CallbackStatus big_deflect{};
+        big_deflect.type = Common::Input::InputType::Stick;
+        big_deflect.stick_status.x.raw_value = 0.7f;
+        big_deflect.stick_status.x.properties.deadzone = 0.15f;
+        mock_in->Emit("pad2_lstick", big_deflect);
+        CHECK(strict_latest.x.raw_value == 0.7f);
+        CHECK(strict_latest.x.properties.deadzone == 0.5f);
+        CHECK(strict_latest.x.properties.range == 0.8f);
+    }
+
+    SECTION("Preserves GameCube analog trigger travel, button options, and keyboard motion") {
+        // 1. GameCube Trigger callback preserves analog travel alongside digital OR click
+        auto zl = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::ZL)},
+        });
+        REQUIRE(zl);
+        Common::Input::CallbackStatus trig_latest{};
+        zl->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) { trig_latest = status; },
+        });
+        Common::Input::CallbackStatus partial_gc{};
+        partial_gc.type = Common::Input::InputType::Trigger;
+        partial_gc.trigger_status.analog.raw_value = 0.45f;
+        partial_gc.trigger_status.analog.properties.range = 1.0f;
+        partial_gc.trigger_status.pressed.value = false;
+        mock_in->Emit("pad1_zl", partial_gc);
+        CHECK(trig_latest.type == Common::Input::InputType::Trigger);
+        CHECK(trig_latest.trigger_status.analog.raw_value == 0.45f);
+        CHECK_FALSE(trig_latest.trigger_status.pressed.value);
+
+        // 2. Outer button options (toggle/turbo/inverted) propagate into emitted ButtonStatus
+        auto opt_btn = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::A)},
+            {"toggle", "1"},
+            {"turbo", "1"},
+            {"inverted", "1"},
+        });
+        REQUIRE(opt_btn);
+        Common::Input::ButtonStatus opt_latest{};
+        opt_btn->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) {
+                opt_latest = status.button_status;
+            },
+        });
+        mock_in->Emit("pad1_a", Common::Input::CallbackStatus{
+                                    .type = Common::Input::InputType::Button,
+                                    .button_status = {.value = true},
+                                });
+        CHECK(opt_latest.value == true);
+        CHECK(opt_latest.toggle == true);
+        CHECK(opt_latest.turbo == true);
+        CHECK(opt_latest.inverted == true);
+
+        // 3. Keyboard motion fallback button events forward and refresh via ForceUpdate
+        const std::string kb_motion =
+            Common::ParamPackage{{"engine", MockEngine}, {"id", "kb_motion"}}.Serialize();
+        auto motion = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"motion", std::to_string(Settings::NativeMotion::MotionLeft)},
+            {"fallback", kb_motion},
+        });
+        REQUIRE(motion);
+        int motion_btn_events = 0;
+        motion->SetCallback({
+            .on_change = [&](const Common::Input::CallbackStatus& status) {
+                if (status.type == Common::Input::InputType::Button && status.button_status.value) {
+                    ++motion_btn_events;
+                }
+            },
+        });
+        mock_in->Emit("kb_motion", Common::Input::CallbackStatus{
+                                       .type = Common::Input::InputType::Button,
+                                       .button_status = {.value = true},
+                                   });
+        CHECK(motion_btn_events == 1);
+        motion->ForceUpdate();
+        CHECK(motion_btn_events == 2);
+    }
 }
 
 TEST_CASE("InputSubsystem provides default mappings and button name for engine 'any'",

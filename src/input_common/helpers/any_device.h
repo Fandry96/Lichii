@@ -3,8 +3,10 @@
 
 #pragma once
 
+#include <chrono>
 #include <functional>
 #include <memory>
+#include <mutex>
 #include <shared_mutex>
 #include <vector>
 
@@ -15,6 +17,8 @@
 namespace InputCommon {
 
 struct AnyDeviceProvider {
+    using RefreshCallback = std::function<void()>;
+
     std::shared_mutex mutex;
     bool alive{true};
 
@@ -25,9 +29,54 @@ struct AnyDeviceProvider {
     std::function<MotionMapping(const Common::ParamPackage&)> get_motion_mapping;
 
     void Invalidate() {
-        std::unique_lock lock{mutex};
-        alive = false;
+        {
+            std::unique_lock lock{mutex};
+            alive = false;
+        }
+        std::scoped_lock hook_lock{hooks_mutex};
+        refresh_hooks.clear();
     }
+
+    std::shared_ptr<RefreshCallback> RegisterRefreshHook(RefreshCallback callback) {
+        auto handle = std::make_shared<RefreshCallback>(std::move(callback));
+        std::scoped_lock lock{hooks_mutex};
+        refresh_hooks.emplace_back(handle);
+        return handle;
+    }
+
+    /// Invoked outside UpdateEngine locks (e.g. from InputSubsystem::PumpEvents) to refresh
+    /// connected controllers on active Any devices.
+    void NotifyRefresh(bool force = false) {
+        const auto now = std::chrono::steady_clock::now();
+        std::vector<std::shared_ptr<RefreshCallback>> live_hooks;
+        {
+            std::scoped_lock lock{hooks_mutex};
+            if (!force && last_notify != std::chrono::steady_clock::time_point{} &&
+                now - last_notify < std::chrono::milliseconds{250}) {
+                return;
+            }
+            last_notify = now;
+            std::erase_if(refresh_hooks, [](const std::weak_ptr<RefreshCallback>& weak) {
+                return weak.expired();
+            });
+            live_hooks.reserve(refresh_hooks.size());
+            for (const auto& weak : refresh_hooks) {
+                if (auto locked = weak.lock()) {
+                    live_hooks.push_back(std::move(locked));
+                }
+            }
+        }
+        for (const auto& hook : live_hooks) {
+            if (*hook) {
+                (*hook)();
+            }
+        }
+    }
+
+private:
+    std::mutex hooks_mutex;
+    std::chrono::steady_clock::time_point last_notify{};
+    std::vector<std::weak_ptr<RefreshCallback>> refresh_hooks;
 };
 
 /**

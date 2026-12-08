@@ -371,11 +371,37 @@ QIcon MenuIcon(const char* name) {
     return Spotlight::Icon(QString::fromLatin1(name), Spotlight::Color::MenuInk(), 16);
 }
 
+Common::ParamPackage GetAnalogModifierSource(const Common::ParamPackage& analog_param) {
+    if (analog_param.Get("engine", "") == "any") {
+        return Common::ParamPackage{analog_param.Get("fallback", "")};
+    }
+    return analog_param;
+}
+
+template <typename T>
+void SetAnalogModifierOption(Common::ParamPackage& analog_param, const std::string& key,
+                             const T& value) {
+    if (analog_param.Get("engine", "") == "any") {
+        Common::ParamPackage fallback{analog_param.Get("fallback", "")};
+        if (fallback.Get("engine", "") != "analog_from_button") {
+            fallback = {{"engine", "analog_from_button"}};
+        }
+        fallback.Set(key, value);
+        analog_param.Set("fallback", fallback.Serialize());
+        return;
+    }
+    analog_param.Set(key, value);
+}
+
 void SetAnalogParam(const Common::ParamPackage& input_param, Common::ParamPackage& analog_param,
                     const std::string& button_name) {
     // The poller returned a complete axis, so set all the buttons
     if (input_param.Has("axis_x") && input_param.Has("axis_y")) {
         analog_param = input_param;
+        return;
+    }
+    if (analog_param.Get("engine", "") == "any") {
+        SetAnalogModifierOption(analog_param, button_name, input_param.Serialize());
         return;
     }
     // Check if the current configuration has either no engine or an axis binding.
@@ -462,7 +488,7 @@ QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
     }
 
     if (param.Get("engine", "") == "any") {
-        return QObject::tr("Any");
+        return QObject::tr("%1%2%3Any").arg(turbo, toggle, inverted);
     }
 
     if (common_button_name == Common::Input::ButtonNames::Invalid) {
@@ -526,7 +552,15 @@ QString ConfigureInputPlayer::AnalogToText(const Common::ParamPackage& param,
     }
 
     if (param.Get("engine", "") == "any") {
-        return dir == "modifier" ? QObject::tr("[unused]") : QObject::tr("Any");
+        const Common::ParamPackage fallback = GetAnalogModifierSource(param);
+        if (dir == "modifier") {
+            return ButtonToText(Common::ParamPackage{fallback.Get("modifier", "")});
+        }
+        const std::string dir_param = fallback.Get(dir, "");
+        if (!dir_param.empty()) {
+            return QObject::tr("Any (%1)").arg(ButtonToText(Common::ParamPackage{dir_param}));
+        }
+        return QObject::tr("Any");
     }
 
     if (!param.Has("axis_x") || !param.Has("axis_y")) {
@@ -950,7 +984,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                 analog_map_modifier_button[analog_id], analog_id,
                 [=, this](const Common::ParamPackage& params) {
                     Common::ParamPackage param = emulated_controller->GetStickParam(analog_id);
-                    param.Set("modifier", params.Serialize());
+                    SetAnalogModifierOption(param, "modifier", params.Serialize());
                     emulated_controller->SetStickParam(analog_id, param);
                 },
                 InputCommon::Polling::InputType::Button);
@@ -964,25 +998,25 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                 Spotlight::Menu context_menu;
                 Common::ParamPackage param = emulated_controller->GetStickParam(analog_id);
                 context_menu.addAction(MenuIcon("x"), tr("Clear"), [&] {
-                    param.Set("modifier", "");
+                    SetAnalogModifierOption(param, "modifier", std::string{});
                     analog_map_modifier_button[analog_id]->setText(tr("[not set]"));
                     emulated_controller->SetStickParam(analog_id, param);
                 });
                 context_menu.addAction(MenuIcon("toggle-left"), tr("Toggle button"), [&] {
-                    Common::ParamPackage modifier_param =
-                        Common::ParamPackage{param.Get("modifier", "")};
+                    Common::ParamPackage modifier_param = Common::ParamPackage{
+                        GetAnalogModifierSource(param).Get("modifier", "")};
                     const bool toggle_value = !modifier_param.Get("toggle", false);
                     modifier_param.Set("toggle", toggle_value);
-                    param.Set("modifier", modifier_param.Serialize());
+                    SetAnalogModifierOption(param, "modifier", modifier_param.Serialize());
                     analog_map_modifier_button[analog_id]->setText(ButtonToText(modifier_param));
                     emulated_controller->SetStickParam(analog_id, param);
                 });
                 context_menu.addAction(MenuIcon("arrows-down-up"), tr("Invert button"), [&] {
-                    Common::ParamPackage modifier_param =
-                        Common::ParamPackage{param.Get("modifier", "")};
+                    Common::ParamPackage modifier_param = Common::ParamPackage{
+                        GetAnalogModifierSource(param).Get("modifier", "")};
                     const bool invert_value = !modifier_param.Get("inverted", false);
                     modifier_param.Set("inverted", invert_value);
-                    param.Set("modifier", modifier_param.Serialize());
+                    SetAnalogModifierOption(param, "modifier", modifier_param.Serialize());
                     analog_map_modifier_button[analog_id]->setText(ButtonToText(modifier_param));
                     emulated_controller->SetStickParam(analog_id, param);
                 });
@@ -1011,7 +1045,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
             const auto slider_value = analog_map_modifier_slider[analog_id]->value();
             analog_map_modifier_label[analog_id]->setText(
                 tr("Modifier Range: %1%").arg(slider_value));
-            param.Set("modifier_scale", slider_value / 100.0f);
+            SetAnalogModifierOption(param, "modifier_scale", slider_value / 100.0f);
             emulated_controller->SetStickParam(analog_id, param);
         });
     }
@@ -1389,8 +1423,9 @@ void ConfigureInputPlayer::UpdateUI() {
             analog_button->setText(AnalogToText(param, analog_sub_buttons[sub_button_id]));
         }
 
+        const Common::ParamPackage modifier_source = GetAnalogModifierSource(param);
         analog_map_modifier_button[analog_id]->setText(
-            ButtonToText(Common::ParamPackage{param.Get("modifier", "")}));
+            ButtonToText(Common::ParamPackage{modifier_source.Get("modifier", "")}));
 
         const auto deadzone_label = analog_map_deadzone_label[analog_id];
         const auto deadzone_slider = analog_map_deadzone_slider[analog_id];
@@ -1409,7 +1444,7 @@ void ConfigureInputPlayer::UpdateUI() {
             deadzone_slider->setValue(slider_value);
             range_spinbox->setValue(static_cast<int>(param.Get("range", 0.95f) * 100));
         } else {
-            slider_value = static_cast<int>(param.Get("modifier_scale", 0.5f) * 100);
+            slider_value = static_cast<int>(modifier_source.Get("modifier_scale", 0.5f) * 100);
             modifier_label->setText(tr("Modifier Range: %1%").arg(slider_value));
             modifier_slider->setValue(slider_value);
         }
