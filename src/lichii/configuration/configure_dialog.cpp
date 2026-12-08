@@ -1816,7 +1816,7 @@ void ConfigureDialog::BuildGeneral(int general, int controls) {
                           tr("Over the game window, after a few seconds")),
                  QStringLiteral("show_shader_toast|%1|%2")
                      .arg(tr("Show shader building popup in fullscreen"),
-                          tr("When turned off, exit fullscreen to view shader progress in the in-game bar")),
+                          tr("When turned off, exit fullscreen and expand the in-game bar if collapsed to view shader progress")),
                  QStringLiteral("system_title_bar|%1|%2")
                      .arg(tr("Use system title bar"),
                           tr("Your desktop draws the title bar. Restart Lichii to apply.")),
