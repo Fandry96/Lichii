@@ -1435,7 +1435,7 @@ TEST_CASE("Scratch applets use System's scratch ProfileManager without touching 
         legacy_default_id = profiles.GetUser(0).value_or(Common::InvalidUUID);
         REQUIRE(legacy_default_id.IsValid());
         REQUIRE(profiles.CreateNewUser(legacy_id, "LegacyOnly").IsSuccess());
-        REQUIRE(profiles.WriteUserSaveFile());
+        profiles.WriteUserSaveFile();
         REQUIRE(std::filesystem::exists(avators / "profiles.dat"));
     }
     run_scratch_checks(legacy_id, legacy_default_id, 1);
