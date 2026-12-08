@@ -139,7 +139,7 @@ inline constexpr std::string_view kHostRedirectModPrefix = "[Host redirect]";
         }
         const std::string sub = ToLowerAscii(Common::FS::PathToUTF8String(it->path().filename()));
         if (sub == "romfs" || sub == "romfslite" || sub == "romfs_ext" || sub == "exefs" ||
-            sub == "cheats") {
+            sub == "cheats" || sub == "manual_html") {
             std::error_code inner_ec;
             std::filesystem::directory_iterator inner(it->path(), inner_ec);
             if (!inner_ec && inner != end) {
@@ -195,7 +195,8 @@ void CollectFromTitleDir(const std::filesystem::path& title_dir,
             continue;
         }
         const std::string sub = ToLowerAscii(Common::FS::PathToUTF8String(it->path().filename()));
-        if (sub == "romfs" || sub == "romfslite" || sub == "romfs_ext" || sub == "exefs") {
+        if (sub == "romfs" || sub == "romfslite" || sub == "romfs_ext" || sub == "exefs" ||
+            sub == "manual_html") {
             std::error_code inner_ec;
             std::filesystem::directory_iterator inner(it->path(), inner_ec);
             if (!inner_ec && inner != end) {

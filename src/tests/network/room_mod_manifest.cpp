@@ -189,9 +189,9 @@ TEST_CASE("RoomModManifest collects active non-disabled game mods from LoadDir",
     CHECK(with_parent == std::vector<std::string>{"60FPS", "cheat_quick.txt", "Ext Pack",
                                                   "HD Pack", "Lite Pack", "Parent Shared Mod"});
 
-    // Active SDMC LayeredFS mod is detected unless "SDMC" is disabled.
+    // Active SDMC LayeredFS / manual_html mod is detected unless "SDMC" is disabled.
     const auto sdmc_dir = tmp.path / "sdmc_contents";
-    CreateDummyFile(sdmc_dir / "01007EF00011E000" / "romfs" / "sdmc_override.bin");
+    CreateDummyFile(sdmc_dir / "01007EF00011E000" / "manual_html" / "index.html");
     const auto with_sdmc = CollectActiveGameMods(tmp.path, title_id, disabled, false, parent_id,
                                                  &truncated, sdmc_dir, true);
     CHECK(std::ranges::find(with_sdmc, "SDMC") != with_sdmc.end());
@@ -202,6 +202,12 @@ TEST_CASE("RoomModManifest collects active non-disabled game mods from LoadDir",
     const auto sdmc_diff = CompareMods(with_sdmc, without_sdmc);
     CHECK(sdmc_diff.status == CompatibilityStatus::Mismatch);
     CHECK(sdmc_diff.missing == std::vector<std::string>{"SDMC"});
+
+    // LoadDir manual_html payload is also recognized.
+    CreateDummyFile(game_dir / "Manual Patch" / "manual_html" / "page.html");
+    const auto with_manual =
+        CollectActiveGameMods(tmp.path, title_id, disabled, false, parent_id, &truncated);
+    CHECK(std::ranges::find(with_manual, "Manual Patch") != with_manual.end());
 
     // Overflow (> kMaxRoomMods) sets out_truncated so callers never falsely claim full match.
     for (std::size_t i = 0; i < kMaxRoomMods; ++i) {

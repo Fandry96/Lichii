@@ -1246,7 +1246,8 @@ VirtualDir PatchManager::PatchExeFS(VirtualDir exefs, bool apply_update) const {
     const auto sdmc_load_dir = GetModificationLoadRoot(true);
 
     std::vector<VirtualDir> patch_dirs;
-    if (sdmc_load_dir != nullptr) {
+    if (sdmc_load_dir != nullptr &&
+        std::find(disabled.begin(), disabled.end(), "SDMC") == disabled.end()) {
         patch_dirs.push_back(sdmc_load_dir);
     }
     if (load_dir != nullptr) {
