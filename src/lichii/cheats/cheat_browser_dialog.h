@@ -29,6 +29,7 @@ class CheatBrowserDialog final : public QDialog {
 
 public:
     explicit CheatBrowserDialog(u64 title_id_, QString detected_build_id_,
+                                std::vector<std::string> disabled_addons_ = {},
                                 QWidget* parent = nullptr);
     ~CheatBrowserDialog() override;
 
@@ -56,6 +57,7 @@ private:
     const u64 title_id;
     const QString title_id_hex;
     const std::optional<std::string> detected_build_id;
+    const std::vector<std::string> pending_disabled_addons;
 
     QNetworkAccessManager* network{nullptr};
     QPointer<QNetworkReply> active_reply;

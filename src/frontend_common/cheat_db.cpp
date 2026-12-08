@@ -656,6 +656,9 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
     }
 
     const std::string excluded = SanitizePackName(exclude_pack_name);
+    const std::filesystem::path excluded_dir = title_dir / PathFromUtf8(excluded);
+    std::error_code excl_exists_ec;
+    const bool excluded_dir_exists = std::filesystem::is_directory(excluded_dir, excl_exists_ec);
     const std::string upper_txt = *norm_bid + ".txt";
     const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
 
@@ -673,6 +676,12 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
         if (entry.is_directory(entry_ec)) {
             if (entry_name == excluded) {
                 continue;
+            }
+            if (excluded_dir_exists) {
+                std::error_code eq_ec;
+                if (std::filesystem::equivalent(entry.path(), excluded_dir, eq_ec) && !eq_ec) {
+                    continue;
+                }
             }
             std::error_code sub_iter_ec;
             for (const auto& sub : std::filesystem::directory_iterator(entry.path(), sub_iter_ec)) {
