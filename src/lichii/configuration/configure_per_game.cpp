@@ -2473,26 +2473,12 @@ bool ConfigurePerGame::SaveCustomMetadata(bool show_error) {
         UISettings::values.is_game_list_reload_pending.exchange(true);
         emit CustomArtworkChanged(title_id);
     }
-    if (!pending_custom_icon.isNull() && !ShouldWriteIconToArchive()) {
-        if (!QtCommon::Game::SaveCustomArtwork(title_id, pending_custom_icon)) {
-            if (show_error) {
-                ShowArtworkProblem(tr("The artwork could not be saved. Game Settings remains "
-                                      "open so you can try again."),
-                                   true);
-            }
-            return false;
-        }
-        pending_custom_icon = {};
-        archive_icon.reset();
-        has_custom_icon = true;
-        UpdateRemoveIconButton();
-        UISettings::values.is_game_list_reload_pending.exchange(true);
-        emit CustomArtworkChanged(title_id);
-    }
     const std::string new_title = ui->display_name->text().simplified().toStdString();
     if (title_id != 0 && new_title != initial_title) {
         // Stored next to the custom artwork; the game file is never rewritten for a rename. The
-        // game's own name, or an empty field, removes the custom name.
+        // game's own name, or an empty field, removes the custom name. Save the title before
+        // committing a picked icon so a title-save failure preserves pending_custom_icon for retry
+        // regardless of whether the user switches between local and archive saving.
         const std::string custom_title = new_title == original_title ? std::string{} : new_title;
         if (!QtCommon::Game::SaveCustomTitle(title_id, custom_title)) {
             if (show_error) {
@@ -2514,10 +2500,24 @@ bool ConfigurePerGame::SaveCustomMetadata(bool show_error) {
     }
     if (!pending_custom_icon.isNull() && ShouldWriteIconToArchive()) {
         // Written into the NUP or NX file once this dialog has released it. The local artwork,
-        // which would hide it, is removed when the write succeeds. Stage this only after all
-        // fallible saves succeed so a failed close preserves pending_custom_icon for retry.
+        // which would hide it, is removed when the write succeeds.
         archive_icon = EncodeArchiveIcon(pending_custom_icon, pending_custom_icon.rect());
         pending_custom_icon = {};
+    } else if (!pending_custom_icon.isNull()) {
+        if (!QtCommon::Game::SaveCustomArtwork(title_id, pending_custom_icon)) {
+            if (show_error) {
+                ShowArtworkProblem(tr("The artwork could not be saved. Game Settings remains "
+                                      "open so you can try again."),
+                                   true);
+            }
+            return false;
+        }
+        pending_custom_icon = {};
+        archive_icon.reset();
+        has_custom_icon = true;
+        UpdateRemoveIconButton();
+        UISettings::values.is_game_list_reload_pending.exchange(true);
+        emit CustomArtworkChanged(title_id);
     }
     return true;
 }
