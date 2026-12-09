@@ -217,6 +217,7 @@ private slots:
 #ifdef IIDB_TEST_ARTWORK_FILES
     void HomeMenuArtworkUsesExactIdAndRefreshes();
     void InstallWritesOnlyExactLocalId();
+    void LocalSwitch2CustomIconRoundTrip();
 #endif
 };
 
@@ -738,6 +739,42 @@ void ArtworkTest::HomeMenuArtworkUsesExactIdAndRefreshes() {
     QVERIFY(!ReadHomeMenuArtwork(edition_id).empty());
     QVERIFY(RemoveCustomArtwork(edition_id));
     QVERIFY(ReadHomeMenuArtwork(edition_id).empty());
+}
+
+void ArtworkTest::LocalSwitch2CustomIconRoundTrip() {
+    using namespace QtCommon::Game;
+    const QTemporaryDir user;
+    QVERIFY(user.isValid());
+    const std::filesystem::path root(user.path().toStdU16String());
+    const auto previous = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
+    const auto cleanup = qScopeGuard([&] {
+        ClearHomeMenuArtworkCache();
+        Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, previous);
+    });
+    Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, root);
+
+    constexpr u64 switch2_title_id = 0x04004D300C5AE002ULL;
+    QVERIFY(ReadCustomArtwork(switch2_title_id).empty());
+
+    QImage icon(128, 128, QImage::Format_RGBA8888);
+    icon.fill(QColor(0, 240, 255));
+    QVERIFY(SaveCustomArtwork(switch2_title_id, icon));
+
+    const auto saved = ReadCustomArtwork(switch2_title_id);
+    QVERIFY(!saved.empty());
+    const QImage decoded = QImage::fromData(saved.data(), static_cast<int>(saved.size()));
+    QVERIFY(!decoded.isNull());
+    QCOMPARE(decoded.size(), QSize(128, 128));
+
+    QImage replacement(128, 128, QImage::Format_RGBA8888);
+    replacement.fill(QColor(233, 69, 96));
+    QVERIFY(SaveCustomArtwork(switch2_title_id, replacement));
+    const auto replaced = ReadCustomArtwork(switch2_title_id);
+    QVERIFY(!replaced.empty());
+    QVERIFY(replaced != saved);
+
+    QVERIFY(RemoveCustomArtwork(switch2_title_id));
+    QVERIFY(ReadCustomArtwork(switch2_title_id).empty());
 }
 #endif
 
