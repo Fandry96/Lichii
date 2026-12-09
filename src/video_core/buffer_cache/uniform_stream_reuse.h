@@ -18,6 +18,16 @@
 
 namespace VideoCommon {
 
+/// A clean, non-stream-written small uniform buffer bind deferred from GPUBack to GPURender.
+/// Carries only the 16-byte range descriptor (zero payload copy on GPUBack).
+struct DeferredStreamUniform {
+    u64 device_addr;
+    u32 size;
+    u16 entry_index;
+    u8 stage;
+    u8 slot;
+};
+
 /// What a buffer cache runtime offers for stream uniform reuse.
 ///  - StreamUniformRef: a small trivially copyable description of one stream allocation (the
 ///    host buffer, its offset and whatever else the runtime needs to add it to a descriptor
@@ -140,20 +150,37 @@ template <class DeviceMemory>
         }
     }
 #ifdef ARCHITECTURE_x86_64
-    if (size <= 256) [[likely]] {
-        if (size >= 16) [[likely]] {
+    if (size <= 512) [[likely]] {
+        if (size >= 32) [[likely]] {
             u32 off = 0;
-            while (off + 16 < size) {
-                const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + off));
-                const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + off));
-                if (_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) != 0xFFFF) {
+            while (off + 32 < size) {
+                const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + off));
+                const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + off));
+                const __m128i va1 =
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + off + 16));
+                const __m128i vb1 =
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + off + 16));
+                const __m128i eq =
+                    _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+                if (_mm_movemask_epi8(eq) != 0xFFFF) {
                     return false;
                 }
-                off += 16;
+                off += 32;
             }
-            const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + size - 16));
-            const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + size - 16));
-            return _mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) == 0xFFFF;
+            const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + size - 32));
+            const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + size - 32));
+            const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + size - 16));
+            const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + size - 16));
+            const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+            return _mm_movemask_epi8(eq) == 0xFFFF;
+        }
+        if (size >= 16) [[likely]] {
+            const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a));
+            const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b));
+            const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + size - 16));
+            const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + size - 16));
+            const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+            return _mm_movemask_epi8(eq) == 0xFFFF;
         }
         if (size >= 8) {
             u64 x1, y1;
@@ -174,17 +201,28 @@ template <class DeviceMemory>
 
 inline void SmallBytesCopy(u8* dst, const u8* src, u32 size) noexcept {
 #ifdef ARCHITECTURE_x86_64
-    if (size <= 256) [[likely]] {
-        if (size >= 16) [[likely]] {
+    if (size <= 512) [[likely]] {
+        if (size >= 32) [[likely]] {
             u32 off = 0;
-            while (off + 16 < size) {
-                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off),
-                                 _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off)));
-                off += 16;
+            while (off + 32 < size) {
+                const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off));
+                const __m128i v1 =
+                    _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + off + 16));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), v0);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off + 16), v1);
+                off += 32;
             }
-            _mm_storeu_si128(
-                reinterpret_cast<__m128i*>(dst + size - 16),
-                _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 16)));
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 32));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 16));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 32), v0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 16), v1);
+            return;
+        }
+        if (size >= 16) [[likely]] {
+            const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+            const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + size - 16));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), v0);
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + size - 16), v1);
             return;
         }
         if (size >= 8) {
@@ -210,6 +248,17 @@ inline void SmallBytesCopy(u8* dst, const u8* src, u32 size) noexcept {
     }
 #endif
     std::memcpy(dst, src, size);
+}
+
+template <class Runtime>
+[[nodiscard]] inline bool StreamUniformSlotAlive(const Runtime& runtime,
+                                                 const typename Runtime::StreamUniformRef& ref,
+                                                 u64 slot_tick) noexcept {
+    if constexpr (requires { runtime.IsStreamUniformAlive(ref); }) {
+        return runtime.IsStreamUniformAlive(ref) || slot_tick == runtime.CurrentTick();
+    } else {
+        return slot_tick == runtime.CurrentTick();
+    }
 }
 
 template <class Runtime, class DeviceMemory, class Reuse>
@@ -265,7 +314,7 @@ template <class Runtime, class DeviceMemory, class Reuse>
     if (direct_ptr != nullptr) [[likely]] {
         const bool same_bytes =
             slot.size >= size && SmallBytesEqual(slot.bytes.data(), direct_ptr, size);
-        if (same_bytes && slot.tick == runtime.CurrentTick()) {
+        if (same_bytes && StreamUniformSlotAlive(runtime, slot.ref, slot.tick)) {
             slot.misses = 0;
             slot.direct_cap = Reuse::DirectBinds;
             if (slot.device_addr != device_addr) {
@@ -311,7 +360,7 @@ template <class Runtime, class DeviceMemory, class Reuse>
 
     const bool same_bytes =
         slot.size >= size && std::memcmp(slot.bytes.data(), scratch, size) == 0;
-    if (same_bytes && slot.tick == runtime.CurrentTick()) {
+    if (same_bytes && StreamUniformSlotAlive(runtime, slot.ref, slot.tick)) {
         slot.misses = 0;
         slot.direct_cap = Reuse::DirectBinds;
         if (slot.device_addr != device_addr) {
@@ -397,7 +446,7 @@ template <class Runtime>
     }
     const typename Reuse::Slot& slot = reuse.slots[stage][index];
     return slot.size >= size && slot.device_addr == device_addr &&
-           slot.tick == runtime.CurrentTick();
+           uniform_reuse_detail::StreamUniformSlotAlive(runtime, slot.ref, slot.tick);
 }
 
 template <class Runtime>

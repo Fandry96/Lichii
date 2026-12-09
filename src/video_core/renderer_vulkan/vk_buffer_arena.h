@@ -77,15 +77,19 @@ public:
     [[nodiscard]] bool IsFree(u64 stamp) const noexcept;
     /// Returns cached mapped cursor when fresh, or ~0ULL to force a slow check/refresh.
     [[nodiscard]] u64 MappedFast(u64 now) const noexcept {
-        if (enabled && (now >> 4) == back_clock_stamp) [[likely]] {
+        if (enabled && (now >> 6) == back_clock_stamp) [[likely]] {
             return back_mapped_cache;
         }
         return ~u64{0};
     }
+    /// Returns cached GPU completed tick (valid after MappedFast != ~0ULL or IsFreeFast).
+    [[nodiscard]] u64 GpuTickFast() const noexcept {
+        return back_gpu_tick_cache;
+    }
     /// Conservative fast check for buffer usage tracking on the buffer cache's owner:
     /// caches the cross-core mapped cursor and known GPU tick every few stamps.
     [[nodiscard]] bool IsFreeFast(u64 stamp, u64 now) const noexcept {
-        if (enabled && (now >> 4) == back_clock_stamp) [[likely]] {
+        if (enabled && (now >> 6) == back_clock_stamp) [[likely]] {
             if (stamp > back_mapped_cache) [[likely]] {
                 return false;
             }

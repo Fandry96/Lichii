@@ -146,9 +146,8 @@ AppLoader_NUP::AppLoader_NUP(FileSys::VirtualFile file_)
                                    : selected->package_index;
     const auto& program = nup->GetPackages()[program_index];
     base_title_id = selected->program_id;
-    if (selected->embedded_program_id) {
-        embedded_program_package = selected->package_index;
-    }
+    boot_program_package = selected->package_index;
+    embedded_program_path = selected->embedded_program_path;
 
     const auto* raw_control = &program.nacp;
     NupContainer::PackageInfo meta;
@@ -295,9 +294,10 @@ ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
     // A standalone update carries the complete merged tree; a base+update pair
     // overlays the update onto the base (SPEC §4.1.4).
     const auto native_romfs =
-        embedded_program_package
-            ? nup->GetPackageSubdirectory(*embedded_program_package, "program1/romfs")
-            : FileSys::VirtualDir{};
+        embedded_program_path.empty()
+            ? FileSys::VirtualDir{}
+            : nup->GetPackageSubdirectory(boot_program_package,
+                                          fmt::format("{}/romfs", embedded_program_path));
     auto merged = FileSys::NupContainer::MergeShadowDirs(base_romfs, update_romfs);
     const auto dlc_disabled = [](u64 id) {
         const auto& disabled = Settings::values.disabled_addons;
@@ -307,10 +307,9 @@ ResultStatus AppLoader_NUP::ReadRomFS(FileSys::VirtualFile& out_file) {
     if (upgrade_program_id != 0 && !dlc_disabled(base_title_id) &&
         !dlc_disabled(upgrade_program_id) &&
         !dlc_disabled(FileSys::GetBaseTitleID(upgrade_program_id))) {
-        if (const auto pack = nup->FindUpgradePack(upgrade_program_id);
-            pack && (merged || native_romfs)) {
+        if (const auto pack = nup->FindUpgradePack(upgrade_program_id)) {
             merged = FileSys::NupContainer::MergeShadowDirs(merged, nup->GetRomFSDir(*pack));
-            LOG_INFO(Loader, "NUP upgrade pack {:016X} layered over the program RomFS",
+            LOG_INFO(Loader, "NUP upgrade pack {:016X} included in the program RomFS",
                      nup->GetPackages()[*pack].title_id);
         }
     }

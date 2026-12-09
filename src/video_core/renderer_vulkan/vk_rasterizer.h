@@ -246,6 +246,8 @@ private:
     void PlayUnlentDispatch(UnlentDispatch& dispatch);
     /// The clear itself, from the engine's registers or GPURender's view of them.
     void ClearImpl(Tegra::Engines::Maxwell3D::Regs& regs, u32 layer_count);
+    /// Zeroes the storage buffers under the whole-surface zero clear ClearImpl just recorded.
+    void ZeroBuffersUnderClear();
     /// The back: posts `op` to GPURender with the state tracker on the view's flags (its submits
     /// invalidate those, LendEnter hands them to the engine). False when `kind` is not posted.
     template <typename Op>
@@ -277,11 +279,20 @@ private:
     bool query_sync_lent_only{};
     /// The back: the device addresses of the Z-pass reports it posted since the last sync.
     std::vector<DAddr> samples_slots;
+    /// 1-slot page cache for ZPassPixelCount64 reports on GPUBack.
+    GPUVAddr last_zpass_gpu_page{~GPUVAddr{0}};
+    DAddr last_zpass_cpu_page{};
+    const Tegra::MemoryManager* last_zpass_mem{};
+    u64 last_zpass_map_serial{};
+    GPUVAddr last_payload_gpu_page{~GPUVAddr{0}};
+    DAddr last_payload_cpu_page{};
+    const Tegra::MemoryManager* last_payload_mem{};
+    u64 last_payload_map_serial{};
     /// The value syncs of a posted fence or wait for idle, collected by the back at its place.
     struct QuerySyncPacket {
         VideoCommon::CommandArena commands;
         u64 stamp{};
-        std::vector<QuerySyncTarget> targets;
+        boost::container::small_vector<QuerySyncTarget, 4> targets;
     };
     void CollectQuerySync(QuerySyncPacket& packet);
     /// The back: whether a sync made now has to be lent for its query values.
@@ -764,7 +775,12 @@ private:
     };
     UnlentLookup unlent_lookup;
     /// Ensures `engine.render_view_writes` exists with Vulkan's dynamic-features-aware KeyMask.
-    void EnsureRenderViewWrites(Tegra::Engines::Maxwell3D& engine);
+    void EnsureRenderViewWrites(Tegra::Engines::Maxwell3D& engine) {
+        if (!engine.render_view_writes) [[unlikely]] {
+            InitRenderViewWrites(engine);
+        }
+    }
+    void InitRenderViewWrites(Tegra::Engines::Maxwell3D& engine);
 
     /// Engine whose vertex buffer bindings GPURender's shadow cache currently holds.
     const Tegra::Engines::Maxwell3D* unlent_vb_engine{};
@@ -793,6 +809,11 @@ private:
     u64 recorded_input_tick{};
     /// The back forced this lent clear to compare its view (EDEN_NX2_RENDER_VERIFY_EVERY).
     bool unlend_verify_clear{};
+    /// A whole-surface zero colour clear ClearImpl recorded over these guest bytes (address, size):
+    /// Clear zeroes them in guest memory and the buffers over them, the texture cache unlocked.
+    std::optional<std::pair<GPUVAddr, u64>> pending_zero_clear;
+    std::vector<u8> zero_clear_bytes; ///< Stays all zero: only ever resized.
+    bool unlent_zero_warned{};        ///< PlayUnlentClear dropped a zero clear and said so.
     u64 unlend_clear_candidates{};
     u64 unlent_frame_ticks{};
     float depth_bias_slope_scale = 1.0f;
