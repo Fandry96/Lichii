@@ -2473,12 +2473,7 @@ bool ConfigurePerGame::SaveCustomMetadata(bool show_error) {
         UISettings::values.is_game_list_reload_pending.exchange(true);
         emit CustomArtworkChanged(title_id);
     }
-    if (!pending_custom_icon.isNull() && ShouldWriteIconToArchive()) {
-        // Written into the NUP or NX file once this dialog has released it. The local artwork,
-        // which would hide it, is removed when the write succeeds.
-        archive_icon = EncodeArchiveIcon(pending_custom_icon, pending_custom_icon.rect());
-        pending_custom_icon = {};
-    } else if (!pending_custom_icon.isNull()) {
+    if (!pending_custom_icon.isNull() && !ShouldWriteIconToArchive()) {
         if (!QtCommon::Game::SaveCustomArtwork(title_id, pending_custom_icon)) {
             if (show_error) {
                 ShowArtworkProblem(tr("The artwork could not be saved. Game Settings remains "
@@ -2495,28 +2490,34 @@ bool ConfigurePerGame::SaveCustomMetadata(bool show_error) {
         emit CustomArtworkChanged(title_id);
     }
     const std::string new_title = ui->display_name->text().simplified().toStdString();
-    if (title_id == 0 || new_title == initial_title) {
-        return true;
-    }
-    // Stored next to the custom artwork; the game file is never rewritten for a rename. The game's
-    // own name, or an empty field, removes the custom name.
-    const std::string custom_title = new_title == original_title ? std::string{} : new_title;
-    if (!QtCommon::Game::SaveCustomTitle(title_id, custom_title)) {
-        if (show_error) {
-            ShowArtworkProblem(tr("The game name could not be saved. Game Settings remains open "
-                                  "so you can try again."),
-                               true);
+    if (title_id != 0 && new_title != initial_title) {
+        // Stored next to the custom artwork; the game file is never rewritten for a rename. The
+        // game's own name, or an empty field, removes the custom name.
+        const std::string custom_title = new_title == original_title ? std::string{} : new_title;
+        if (!QtCommon::Game::SaveCustomTitle(title_id, custom_title)) {
+            if (show_error) {
+                ShowArtworkProblem(tr("The game name could not be saved. Game Settings remains "
+                                      "open so you can try again."),
+                                   true);
+            }
+            return false;
         }
-        return false;
+        initial_title = new_title;
+        title_changed = true;
+        const std::string shown = custom_title.empty() ? original_title : custom_title;
+        if (shown.empty()) {
+            // No name to show in place: let the library read it again.
+            UISettings::values.is_game_list_reload_pending.exchange(true);
+        } else {
+            renamed_title = QString::fromStdString(shown);
+        }
     }
-    initial_title = new_title;
-    title_changed = true;
-    const std::string shown = custom_title.empty() ? original_title : custom_title;
-    if (shown.empty()) {
-        // No name to show in place: let the library read it again.
-        UISettings::values.is_game_list_reload_pending.exchange(true);
-    } else {
-        renamed_title = QString::fromStdString(shown);
+    if (!pending_custom_icon.isNull() && ShouldWriteIconToArchive()) {
+        // Written into the NUP or NX file once this dialog has released it. The local artwork,
+        // which would hide it, is removed when the write succeeds. Stage this only after all
+        // fallible saves succeed so a failed close preserves pending_custom_icon for retry.
+        archive_icon = EncodeArchiveIcon(pending_custom_icon, pending_custom_icon.rect());
+        pending_custom_icon = {};
     }
     return true;
 }
