@@ -52,6 +52,7 @@ class ConfigureSystem;
 class ConfigureApplets;
 
 class QAbstractButton;
+class QCheckBox;
 class QLabel;
 class QStandardItem;
 class QStandardItemModel;
@@ -144,6 +145,8 @@ private:
     void LoadConfiguration();
     void UpdateIconPreview(const QPixmap& map);
     void StageCustomIcon(QImage icon);
+    bool ShouldWriteIconToArchive() const;
+    void UpdateIconDestinationText();
     void OnUploadNupIcon();
     void OnDetectNupIcon();
     void OnBrowseIiDB();
@@ -162,10 +165,13 @@ private:
     std::filesystem::path file_path;
     const u64 title_id;
     bool is_nup_file{false};
-    /// NUP and NX files take the icon inside them; other formats keep it for this PC only.
+    bool is_nx_file{false};
+    /// NUP and NX files take the icon inside them unless the user opts to keep it on this PC.
     bool icon_in_file{false};
+    QString file_type_label;
     std::optional<QByteArray> archive_icon;
     bool archive_edit_requested{false};
+    QCheckBox* save_icon_locally = nullptr;
     QLabel* icon_destination = nullptr;
     std::string original_title;
     std::string initial_title;
