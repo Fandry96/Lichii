@@ -18,6 +18,7 @@
 #include "common/logging.h"
 #include "common/memory_detect.h"
 #include "common/nextendo.h"
+#include "common/nextendo_game_catalog.h"
 #include "common/nx2_sampler.h"
 #include "common/adpf.h"
 #include "common/scope_exit.h"
@@ -621,6 +622,9 @@ struct System::Impl {
 
         // Expose program id to dump sites and other global readers.
         Settings::SetCurrentProgramID(params.program_id);
+        const auto cached_catalog = Common::Nextendo::LoadCachedGameCatalog();
+        Common::Nextendo::SetGameOnlineSupported(Common::Nextendo::IsTitleSupported(
+            cached_catalog.value_or(Common::Nextendo::GameCatalog{}), params.program_id));
 
         // Track launch time for frontend launches
         LaunchTimestampCache::SaveLaunchTimestamp(params.program_id);

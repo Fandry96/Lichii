@@ -26,6 +26,9 @@
 #include <thread>
 #include <unordered_set>
 #include <vector>
+#if defined(_M_X64) || defined(__x86_64__)
+#include <emmintrin.h>
+#endif
 #include "common/cityhash.h"
 #include "common/fs/file_lock.h"
 #include "common/settings.h"
@@ -579,12 +582,74 @@ size_t GraphicsPipelineCacheKey::Hash() const noexcept {
 }
 
 bool GraphicsPipelineCacheKey::operator==(const GraphicsPipelineCacheKey& rhs) const noexcept {
+#if defined(_M_X64) || defined(__x86_64__)
+    static_assert(sizeof(unique_hashes) == 48);
+    const char* const ua = reinterpret_cast<const char*>(unique_hashes.data());
+    const char* const ub = reinterpret_cast<const char*>(rhs.unique_hashes.data());
+    const __m128i u0 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub)));
+    const __m128i u1 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua + 16)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub + 16)));
+    const __m128i u2 = _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ua + 32)),
+                                      _mm_loadu_si128(reinterpret_cast<const __m128i*>(ub + 32)));
+    if (_mm_movemask_epi8(_mm_and_si128(_mm_and_si128(u0, u1), u2)) != 0xFFFF) {
+        return false;
+    }
+#else
     if (unique_hashes != rhs.unique_hashes) {
         return false;
     }
-    return std::memcmp(reinterpret_cast<const char*>(this) + sizeof(unique_hashes),
-                       reinterpret_cast<const char*>(&rhs) + sizeof(unique_hashes),
-                       state.Size()) == 0;
+#endif
+    const char* const a = reinterpret_cast<const char*>(this) + sizeof(unique_hashes);
+    const char* const b = reinterpret_cast<const char*>(&rhs) + sizeof(unique_hashes);
+    const size_t size = state.Size();
+    size_t offset = 0;
+#if defined(_M_X64) || defined(__x86_64__)
+    while (offset + 32 <= size) {
+        const __m128i va0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset));
+        const __m128i vb0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset));
+        const __m128i va1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset + 16));
+        const __m128i vb1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset + 16));
+        const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(va0, vb0), _mm_cmpeq_epi8(va1, vb1));
+        if (_mm_movemask_epi8(eq) != 0xFFFF) {
+            return false;
+        }
+        offset += 32;
+    }
+    if (offset + 16 <= size) {
+        const __m128i va = _mm_loadu_si128(reinterpret_cast<const __m128i*>(a + offset));
+        const __m128i vb = _mm_loadu_si128(reinterpret_cast<const __m128i*>(b + offset));
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(va, vb)) != 0xFFFF) {
+            return false;
+        }
+        offset += 16;
+    }
+#endif
+    while (offset + sizeof(u64) <= size) {
+        u64 va, vb;
+        std::memcpy(&va, a + offset, sizeof(u64));
+        std::memcpy(&vb, b + offset, sizeof(u64));
+        if (va != vb) {
+            return false;
+        }
+        offset += sizeof(u64);
+    }
+    if (offset + sizeof(u32) <= size) {
+        u32 va, vb;
+        std::memcpy(&va, a + offset, sizeof(u32));
+        std::memcpy(&vb, b + offset, sizeof(u32));
+        if (va != vb) {
+            return false;
+        }
+        offset += sizeof(u32);
+    }
+    while (offset < size) {
+        if (a[offset] != b[offset]) {
+            return false;
+        }
+        ++offset;
+    }
+    return true;
 }
 
 PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
@@ -646,6 +711,23 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         LOG_INFO(Render_Vulkan, "No formatless storage image reads: typeless reads declare the "
                                 "format of the image bound at translation");
     }
+    const auto guest_float16 = [&]() {
+        if (device.IsFloat16Supported()) {
+            return true;
+        }
+        if (device.IsHostFloat16Supported() &&
+            device.GetDriverID() == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
+            Settings::CurrentProgramIsSwitch2()) {
+            const char* env = std::getenv("EDEN_NX2_NVIDIA_FP16");
+            if (env != nullptr && env[0] == '1') {
+                LOG_INFO(Render_Vulkan,
+                         "Enabling experimental native shaderFloat16 for Switch 2 on NVIDIA "
+                         "Ampere+ (EDEN_NX2_NVIDIA_FP16=1)");
+                return true;
+            }
+        }
+        return false;
+    }();
     profile = Shader::Profile{
         .supported_spirv = device.SupportedSpirvVersion(),
         .unified_descriptor_binding = true,
@@ -668,7 +750,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
             float_control.roundingModeIndependence == VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_ALL,
         .support_fp16_denorm_preserve = float_control.shaderDenormPreserveFloat16 != VK_FALSE,
         .support_fp16_rounding_rte =
-            device.IsFloat16Supported() && float_control.shaderRoundingModeRTEFloat16 != VK_FALSE,
+            guest_float16 && float_control.shaderRoundingModeRTEFloat16 != VK_FALSE,
         .fp16_float_controls_shared_with_fp64 =
             float_control.denormBehaviorIndependence ==
                 VK_SHADER_FLOAT_CONTROLS_INDEPENDENCE_32_BIT_ONLY ||
@@ -818,7 +900,7 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         .max_descriptor_set_input_attachements = device.GetMaxDescriptorSetInputAttachments(),
         .max_compute_shared_memory_size = device.GetMaxComputeSharedMemorySize(),
         .support_float64 = device.IsFloat64Supported(),
-        .support_float16 = device.IsFloat16Supported(),
+        .support_float16 = guest_float16,
         .support_int64 = device.IsShaderInt64Supported(),
         .needs_demote_reorder = driver_id == VK_DRIVER_ID_AMD_PROPRIETARY ||
                                 driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
@@ -918,6 +1000,21 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
     VideoCommon::Nx2FastDraw::g_dynamic_vertex_streams.store(
         dynamic_features.has_dynamic_vertex_input && dynamic_features.has_extended_dynamic_state,
         std::memory_order_relaxed);
+    {
+        using Bit = VideoCommon::Nx2FastDraw::DynamicStateBit;
+        u8 dynamic_mask = Bit::Core;
+        if (dynamic_features.has_extended_dynamic_state) {
+            dynamic_mask |= Bit::Ext1;
+        }
+        if (dynamic_features.has_extended_dynamic_state_2) {
+            dynamic_mask |= Bit::Ext2;
+        }
+        if (dynamic_features.has_extended_dynamic_state_3_blend) {
+            dynamic_mask |= Bit::Ext3Blend;
+        }
+        VideoCommon::Nx2FastDraw::g_dynamic_state_mask.store(dynamic_mask,
+                                                             std::memory_order_relaxed);
+    }
 
     dynamic_features.has_provoking_vertex = device.IsExtProvokingVertexSupported();
     dynamic_features.has_provoking_vertex_first_mode =
@@ -1105,6 +1202,16 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
         ++graphics_lookups;
         last_lookup_kept = false;
     }
+    if (key_unchanged && current_pipeline != nullptr && !vertex_input_lent && StagesClean() &&
+        !(maxwell3d->GetNativeMacroEngine().native_turing && maxwell3d->regs.IsMeshEnabled()))
+        [[likely]] {
+        last_lookup_kept = true;
+        current_pipeline->MarkUsed(frame_count);
+        if (current_pipeline->IsBuilt()) [[likely]] {
+            return current_pipeline;
+        }
+        return BuiltPipeline(current_pipeline);
+    }
     std::array<u64, 6> hashes;
     if (key_unchanged) {
         hashes = graphics_key.unique_hashes;
@@ -1121,6 +1228,9 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
         hashes == graphics_key.unique_hashes) {
         last_lookup_kept = true;
         current_pipeline->MarkUsed(frame_count);
+        if (current_pipeline->IsBuilt()) [[likely]] {
+            return current_pipeline;
+        }
         return BuiltPipeline(current_pipeline);
     }
     if (vertex_input_lent && !mesh_draw) {
@@ -1147,6 +1257,9 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipeline(bool key_unchanged) {
         if (next) {
             current_pipeline = next;
             current_pipeline->MarkUsed(frame_count);
+            if (current_pipeline->IsBuilt()) [[likely]] {
+                return current_pipeline;
+            }
             return BuiltPipeline(current_pipeline);
         }
     }
@@ -1297,7 +1410,7 @@ ComputePipeline* PipelineCache::CurrentComputePipeline(u64& native_key) {
         if (entry->write_schema_generation != schema_gen || entry->write_schema_addr != code_addr ||
             entry->write_schema_as != as_id) {
             VideoCommon::Nx2ComputeWrites::Publish(as_id, code_addr, result->ShaderInfo(),
-                                                   entry->null_pointer_slots.empty());
+                                                   entry->null_pointer_slots);
             entry->write_schema_generation = schema_gen;
             entry->write_schema_addr = code_addr;
             entry->write_schema_as = as_id;
@@ -1341,7 +1454,7 @@ ComputePipeline* PipelineCache::UnlentComputePipeline(u64& native_key) {
         if (entry.write_schema_generation != schema_gen || entry.write_schema_addr != code_addr ||
             entry.write_schema_as != as_id) {
             VideoCommon::Nx2ComputeWrites::Publish(as_id, code_addr, result->ShaderInfo(),
-                                                   entry.null_pointer_slots.empty());
+                                                   entry.null_pointer_slots);
             entry.write_schema_generation = schema_gen;
             entry.write_schema_addr = code_addr;
             entry.write_schema_as = as_id;
@@ -2689,7 +2802,7 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
     return BuiltPipeline(current_pipeline);
 }
 
-void PipelineCache::TickFrame() {
+void PipelineCache::TickFrame(bool allow_evict) {
     ++frame_count;
     native_wait_budget_us =
         static_cast<s64>(Settings::values.native_pipeline_wait_ms.GetValue()) * 1000;
@@ -2702,7 +2815,7 @@ void PipelineCache::TickFrame() {
         retired_compute_pipelines.pop_front();
     }
     constexpr u64 EvictCheckFrames = 600;
-    if (frame_count % EvictCheckFrames == 0) {
+    if (allow_evict && frame_count % EvictCheckFrames == 0) {
         EvictUnusedPipelines();
     }
     constexpr u64 PrebuildCheckFrames = 60;
