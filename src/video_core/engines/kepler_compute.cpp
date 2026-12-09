@@ -2195,10 +2195,28 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
         !schema.placeable) {
         return false;
     }
+    const u32 cbuf_mask = qmd[20] & 0xff;
+    const FrontQmdMemory qmd_mem{memory_manager};
+    for (u8 i = 0; i < schema.null_count; ++i) {
+        const auto& ns = schema.null_slots[i];
+        if (((cbuf_mask >> ns.cbuf_index) & 1U) == 0) {
+            continue;
+        }
+        const u32 high = qmd[33 + ns.cbuf_index * 2];
+        if ((high & 0x1ff00) != 0) {
+            return false;
+        }
+        const GPUVAddr cbuf_addr = (GPUVAddr{high & 0xff} << 32) | qmd[32 + ns.cbuf_index * 2];
+        u64 ptr_val{};
+        if (!qmd_view.ReadPatchedBytes(split, qmd_mem, cbuf_addr + ns.cbuf_offset, &ptr_val,
+                                       sizeof(ptr_val)) ||
+            ptr_val != 0) {
+            return false;
+        }
+    }
     if (schema.count == 0) {
         return true;
     }
-    const u32 cbuf_mask = qmd[20] & 0xff;
     const bool listed = Nx2ListIndirect::IsPlaceholder(qmd[12]) ||
                         Nx2ListIndirect::IsPlaceholder(qmd[13]) ||
                         Nx2ListIndirect::IsPlaceholder(qmd[14]);
@@ -2206,7 +2224,6 @@ static bool PlaceNativeQmdWrites(VideoCommon::GpuSplit& split,
     const std::array<u32, 3> grid{qmd[12], qmd[13] & 0xffff, qmd[14] & 0xffff};
     const bool use_auto_mark = Settings::values.native_compute_write_mark.GetValue() ==
                                Settings::NativeComputeWriteMark::Auto;
-    const FrontQmdMemory qmd_mem{memory_manager};
     for (u8 i = 0; i < schema.count; ++i) {
         const auto& slot = schema.slots[i];
         if (((cbuf_mask >> slot.cbuf_index) & 1U) == 0) {
@@ -2469,8 +2486,16 @@ void KeplerCompute::FrontCallMultiMethod(Core::System& system, VideoCommon::GpuS
                                          u32 methods_pending, const GPUVAddr* segment) {
     auto& fs = Front(split);
     if (method >= 0xe00 && method < fs.registers.size()) {
-        for (u32 i = 0; i < amount; ++i) {
-            FrontCallMethod(system, split, method, base_start[i], methods_pending - i <= 1, segment);
+        if (!fs.executing_macro) {
+            if (method & 1) {
+                LOG_ERROR(HW_GPU, "Native compute macro starts on argument method");
+                return;
+            }
+            fs.executing_macro = method;
+        }
+        fs.parameters.insert(fs.parameters.end(), base_start, base_start + amount);
+        if (amount == methods_pending) {
+            FrontRunMacro(system, split, fs);
         }
         return;
     }

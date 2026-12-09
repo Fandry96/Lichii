@@ -87,7 +87,7 @@ public:
     /// through, and the next upload has nothing to track again.
     void MarkRegionAsWrittenTracked(VAddr dirty_cpu_addr, u64 query_size) {
         ForgetSynchronized(dirty_cpu_addr, query_size);
-        MarkManagersDirty(dirty_cpu_addr, query_size);
+        MarkManagersDirtyTracked(dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->MarkWrittenTracked(manager->cpu_addr + offset, size);
         });
@@ -106,6 +106,7 @@ public:
 
     /// Mark region as modified from the host GPU
     void MarkRegionAsGpuModified(VAddr dirty_cpu_addr, u64 query_size) noexcept {
+        ++gpu_dirty_serial;
         ever_synchronized_pages.Mark(dirty_cpu_addr, query_size);
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::GPU, true, manager->cpu_addr + offset, size);
@@ -122,6 +123,7 @@ public:
 
     /// Unmark region as modified from the host GPU
     void UnmarkRegionAsGpuModified(VAddr dirty_cpu_addr, u64 query_size) noexcept {
+        ++gpu_dirty_serial;
         IteratePages<true>(dirty_cpu_addr, query_size, [](Manager* manager, u64 offset, size_t size) {
             manager->ChangeRegionState(Type::GPU, false, manager->cpu_addr + offset, size);
         });
@@ -219,6 +221,9 @@ public:
     /// Call 'func' for each GPU modified range and unmark those pages as GPU modified
     template <typename Func>
     void ForEachDownloadRange(VAddr query_cpu_range, u64 query_size, bool clear, Func&& func) {
+        if (clear) {
+            ++gpu_dirty_serial;
+        }
         IteratePages<false>(query_cpu_range, query_size, [&func, clear](Manager* manager, u64 offset, size_t size) {
             manager->ForEachModifiedRange(Type::GPU, clear, manager->cpu_addr + offset, size, func);
         });
@@ -226,6 +231,7 @@ public:
 
     template <typename Func>
     void ForEachDownloadRangeAndClear(VAddr query_cpu_range, u64 query_size, Func&& func) {
+        ++gpu_dirty_serial;
         IteratePages<false>(query_cpu_range, query_size, [&func](Manager* manager, u64 offset, size_t size) {
             manager->ForEachModifiedRange(Type::GPU, true, manager->cpu_addr + offset, size, func);
         });
@@ -399,6 +405,54 @@ public:
         return cpu_dirty_serial;
     }
 
+    [[nodiscard]] u64 ExternalCpuDirtySerial() const noexcept {
+        return external_cpu_dirty_serial;
+    }
+
+    [[nodiscard]] u64 TrackedWriteSerial() const noexcept {
+        return tracked_write_serial;
+    }
+
+    void NoteExternalCpuWrite() noexcept {
+        ++cpu_dirty_serial;
+        ++external_cpu_dirty_serial;
+    }
+
+    void NoteTrackedWrite(VAddr addr, u64 size) noexcept {
+        if (size == 0) {
+            return;
+        }
+        ForgetSynchronized(addr, size);
+        ++cpu_dirty_serial;
+        tracked_writes[++tracked_write_serial & (TrackedWriteRingSize - 1)] = {addr, addr + size};
+    }
+
+    [[nodiscard]] bool CleanSince(u64 saved_ext_serial, u64 saved_tracked_serial, VAddr addr,
+                                  u64 size) const noexcept {
+        if (external_cpu_dirty_serial != saved_ext_serial) {
+            return false;
+        }
+        const u64 diff = tracked_write_serial - saved_tracked_serial;
+        if (diff == 0 || size == 0) {
+            return true;
+        }
+        if (diff > TrackedWriteRingSize) {
+            return false;
+        }
+        const VAddr end = addr + size;
+        for (u64 s = saved_tracked_serial + 1; s <= tracked_write_serial; ++s) {
+            const TrackedWrite& w = tracked_writes[s & (TrackedWriteRingSize - 1)];
+            if (w.begin < end && addr < w.end) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    [[nodiscard]] u64 GpuDirtySerial() const noexcept {
+        return gpu_dirty_serial;
+    }
+
 private:
     [[nodiscard]] bool IsManagerDirty(size_t page_index) const noexcept {
         return ((dirty_managers[page_index >> 6] >> (page_index & 63)) & 1) != 0;
@@ -406,6 +460,7 @@ private:
 
     void MarkManagerDirty(size_t page_index) noexcept {
         ++cpu_dirty_serial;
+        ++external_cpu_dirty_serial;
         if (page_index < NUM_HIGH_PAGES) {
             dirty_managers[page_index >> 6] |= u64{1} << (page_index & 63);
         }
@@ -422,6 +477,20 @@ private:
             return;
         }
         ++cpu_dirty_serial;
+        ++external_cpu_dirty_serial;
+        const size_t first = addr >> HIGHER_PAGE_BITS;
+        const size_t last = (std::min<size_t>)((addr + size - 1) >> HIGHER_PAGE_BITS, NUM_HIGH_PAGES - 1);
+        for (size_t page = first; page <= last; ++page) {
+            dirty_managers[page >> 6] |= u64{1} << (page & 63);
+        }
+    }
+
+    void MarkManagersDirtyTracked(VAddr addr, u64 size) noexcept {
+        if (size == 0) {
+            return;
+        }
+        ++cpu_dirty_serial;
+        tracked_writes[++tracked_write_serial & (TrackedWriteRingSize - 1)] = {addr, addr + size};
         const size_t first = addr >> HIGHER_PAGE_BITS;
         const size_t last = (std::min<size_t>)((addr + size - 1) >> HIGHER_PAGE_BITS, NUM_HIGH_PAGES - 1);
         for (size_t page = first; page <= last; ++page) {
@@ -539,6 +608,15 @@ private:
     /// One bit per 4 MiB manager: 1 while uncreated or while any word has CPU/Untracked pages.
     std::array<u64, NUM_HIGH_PAGES / 64> dirty_managers{};
     u64 cpu_dirty_serial{1};
+    u64 external_cpu_dirty_serial{1};
+    u64 tracked_write_serial{0};
+    u64 gpu_dirty_serial{1};
+    static constexpr size_t TrackedWriteRingSize = 64;
+    struct TrackedWrite {
+        VAddr begin{};
+        VAddr end{};
+    };
+    std::array<TrackedWrite, TrackedWriteRingSize> tracked_writes{};
     std::deque<std::array<Manager, MANAGER_POOL_SIZE>> manager_pool;
     std::deque<Manager*> free_managers;
     ::Common::unordered_set<u32> cached_pages;

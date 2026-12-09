@@ -421,6 +421,16 @@ struct TextureCacheTestAccess {
         return cache.FindImage(info, gpu_addr, RelaxedOptions{}, &retry);
     }
     template <class C>
+    static ImageId ImageForView(C& cache, const TICEntry& tic) {
+        bool retry = false;
+        const auto view = cache.CreateImageView(tic, retry);
+        return view ? cache.slot_image_views[view].image_id : ImageId{};
+    }
+    template <class C>
+    static ImageId FindOrInsert(C& cache, const ImageInfo& info, GPUVAddr gpu_addr, bool& retry) {
+        return cache.FindOrInsertImage(info, gpu_addr, RelaxedOptions{}, &retry);
+    }
+    template <class C>
     static void WriteGpu(C& cache, ImageId id, std::vector<u8> bytes) {
         auto& image = cache.slot_images[id];
         image.gpu_bytes = std::move(bytes);
@@ -463,6 +473,14 @@ struct TextureCacheTestAccess {
     template <class C>
     static bool HasCachedView(C& cache, const Tegra::Texture::TICEntry& tic) {
         return cache.channel_state->image_views.contains(tic);
+    }
+    template <class C>
+    static auto& ImageTable(C& cache) {
+        return cache.channel_state->graphics_image_table;
+    }
+    template <class C>
+    static auto& SamplerTable(C& cache) {
+        return cache.channel_state->graphics_sampler_table;
     }
     template <class C>
     static u64 DescriptorRevision(C& cache) {
@@ -1046,10 +1064,10 @@ TEST_CASE("Hinted BC7 lookup waits for GPU-written native overlap bytes",
     Access::WriteGpu(*f.cache, target, std::move(written));
 
     SECTION("An in-flight writeback preserves intervening guest writes") {
-        REQUIRE(Access::Find(*f.cache, gob, gpu_addr) == NULL_IMAGE_ID);
+        REQUIRE_FALSE(Access::Find(*f.cache, gob, gpu_addr));
         CHECK(f.runtime.downloads == 1);
         CHECK(f.bytes[0x40] == 0);
-        CHECK(Access::Find(*f.cache, gob, gpu_addr) == NULL_IMAGE_ID);
+        CHECK_FALSE(Access::Find(*f.cache, gob, gpu_addr));
         CHECK(f.runtime.downloads == 1);
 
         f.bytes[0x41] = 0x73;
@@ -1063,10 +1081,20 @@ TEST_CASE("Hinted BC7 lookup waits for GPU-written native overlap bytes",
         CHECK(f.runtime.downloads == 1);
     }
 
+    SECTION("A view lookup that must wait asks to retry instead of finding the null image") {
+        // CreateImageView takes any truthy id as found: the null image (slot 0, at address 0) has
+        // no subresource at the view's address, and the dropped view stays cached for the
+        // descriptor. XC3 lost one of its two AO history targets that way (titan flicker).
+        bool retry = false;
+        const ImageId id = Access::FindOrInsert(*f.cache, gob, gpu_addr, retry);
+        CHECK_FALSE(static_cast<bool>(id));
+        CHECK(retry);
+    }
+
     SECTION("Only a full guest overwrite releases the view before staging") {
         f.bytes[0x41] = 0x73;
         f.cache->WriteMemory(cpu_addr + 0x41, 1);
-        CHECK(Access::Find(*f.cache, gob, gpu_addr) == NULL_IMAGE_ID);
+        CHECK_FALSE(Access::Find(*f.cache, gob, gpu_addr));
         CHECK(f.runtime.downloads == 0);
         CHECK(f.bytes[0x40] == 0);
         CHECK(f.bytes[0x41] == 0x73);
@@ -1424,12 +1452,14 @@ TEST_CASE("A clear refreshes a target bound at a slot it does not name and a 3D 
     CHECK(clear(volume_bound, 0) == std::vector<GPUVAddr>{volume_addr});
 }
 
-TEST_CASE("The Xenoblade GOB selector covers XC2, DE and X",
+TEST_CASE("The Xenoblade GOB selector covers XC2, DE, X and XC3",
           "[video_core][texture_cache][gob_layout]") {
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400E95004038001ULL));
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400FF500E34A001ULL));
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400453019AA8001ULL));
     CHECK(VideoCommon::UsesXenobladeLutLayout(0x0100453019AA8000ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x0400F2C0115B6001ULL));
+    CHECK(VideoCommon::UsesXenobladeLutLayout(0x040074F013262001ULL));
     CHECK_FALSE(VideoCommon::UsesXenobladeLutLayout(0x0400C3F00006E000ULL));
 }
 
@@ -1502,4 +1532,215 @@ TEST_CASE("The collector writes its victims back after one GPU wait",
             CHECK(Access::ImagesIn(cache, 0x10000 + i * GuestSize, GuestSize) == 1);
         }
     }
+}
+
+TEST_CASE("A hinted cube array takes the Maxwell GOB order",
+          "[video_core][texture_cache][gob_layout]") {
+    using namespace Tegra::Texture;
+    using VideoCore::Surface::PixelFormat;
+
+    const auto make_tic = [](TextureFormat format, ComponentType type, TextureType texture_type,
+                             u32 hint) {
+        TICEntry tic{};
+        tic.address_low = 0x100000;
+        tic.format.Assign(format);
+        tic.r_type.Assign(type);
+        tic.g_type.Assign(type);
+        tic.b_type.Assign(type);
+        tic.a_type.Assign(type);
+        tic.texture_type.Assign(texture_type);
+        tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+        tic.load_store_hint.Assign(hint);
+        tic.width_minus_one.Assign(63);
+        tic.height_minus_1.Assign(63);
+        tic.depth_minus_1.Assign(0);
+        return tic;
+    };
+
+    SECTION("A hinted BC6H cube array keeps the Maxwell order") {
+        const auto tic = make_tic(TextureFormat::BC6H_U16, ComponentType::FLOAT,
+                                  TextureType::TextureCubeArray, 1);
+        const VideoCommon::ImageInfo info{tic};
+        CHECK(info.format == PixelFormat::BC6H_UFLOAT);
+        CHECK(info.type == VideoCommon::ImageType::e2D);
+        CHECK(info.resources.layers == 6);
+        CHECK(info.maxwell_gob_layout);
+    }
+
+    SECTION("A hinted RGBA8 cube array keeps the Maxwell order") {
+        const auto tic = make_tic(TextureFormat::A8B8G8R8, ComponentType::UNORM,
+                                  TextureType::TextureCubeArray, 1);
+        const VideoCommon::ImageInfo info{tic};
+        CHECK(info.format == PixelFormat::A8B8G8R8_UNORM);
+        CHECK(info.maxwell_gob_layout);
+    }
+
+    SECTION("The cache keeps the cube array's Maxwell order") {
+        Fixture f;
+        const auto tic = make_tic(TextureFormat::BC6H_U16, ComponentType::FLOAT,
+                                  TextureType::TextureCubeArray, 1);
+        const auto id = Access::Insert(*f.cache, VideoCommon::ImageInfo{tic}, 0x100000, 0x10000);
+        CHECK(Access::Info(*f.cache, id).maxwell_gob_layout);
+    }
+
+    SECTION("An unhinted cube array and a hinted 2D or 3D image keep the native order") {
+        CHECK_FALSE(VideoCommon::ImageInfo{make_tic(TextureFormat::BC6H_U16, ComponentType::FLOAT,
+                                                    TextureType::TextureCubeArray, 0)}
+                        .maxwell_gob_layout);
+        CHECK_FALSE(VideoCommon::ImageInfo{make_tic(TextureFormat::BC6H_U16, ComponentType::FLOAT,
+                                                    TextureType::Texture2D, 1)}
+                        .maxwell_gob_layout);
+        CHECK_FALSE(VideoCommon::ImageInfo{make_tic(TextureFormat::A8B8G8R8, ComponentType::UNORM,
+                                                    TextureType::Texture3D, 1)}
+                        .maxwell_gob_layout);
+    }
+}
+
+TEST_CASE("A hinted Xenoblade R8 cube array prefers the authoritative GPU image",
+          "[video_core][texture_cache][gob_layout]") {
+    using namespace Tegra::Texture;
+    Fixture f;
+    const u64 program_id = Settings::GetCurrentProgramID();
+    SCOPE_EXIT { Settings::SetCurrentProgramID(program_id); };
+    Settings::SetCurrentProgramID(0x0400E95004038001ULL);
+
+    TICEntry tic{};
+    tic.address_low = 0x100000;
+    tic.format.Assign(TextureFormat::R8);
+    tic.r_type.Assign(ComponentType::UNORM);
+    tic.g_type.Assign(ComponentType::UNORM);
+    tic.b_type.Assign(ComponentType::UNORM);
+    tic.a_type.Assign(ComponentType::UNORM);
+    tic.texture_type.Assign(TextureType::TextureCubeArray);
+    tic.header_version.Assign(TICHeaderVersion::BlockLinear);
+    tic.width_minus_one.Assign(63);
+    tic.height_minus_1.Assign(63);
+
+    SECTION("A GPU-written native array is reused without readback") {
+        VideoCommon::ImageInfo native{tic};
+        native.native_tiling = true;
+        const auto id = Access::Insert(*f.cache, native, tic.Address(), 0x10000);
+        Access::WriteGpu(*f.cache, id, {});
+
+        tic.load_store_hint.Assign(1);
+        CHECK(Access::ImageForView(*f.cache, tic) == id);
+        CHECK(f.runtime.downloads == 0);
+    }
+
+    SECTION("Guest bytes are uploaded in Maxwell order") {
+        f.runtime.allow_cpu_uploads = true;
+        tic.load_store_hint.Assign(1);
+        const auto id = Access::ImageForView(*f.cache, tic);
+        REQUIRE(id);
+        CHECK(Access::Info(*f.cache, id).maxwell_gob_layout);
+        CHECK_FALSE(Access::Info(*f.cache, id).native_tiling);
+    }
+}
+
+TEST_CASE("Xenoblade hints the rest of its colour formats in the Maxwell GOB order",
+          "[video_core][texture_cache][gob_layout]") {
+    using namespace VideoCommon;
+    using Format = VideoCore::Surface::PixelFormat;
+
+    // DE's skin, terrain and shading-ramp textures are A8B8G8R8. The R8 and BCn upload rule
+    // misses them, so the cache takes the Maxwell order for any other 2D colour format.
+    CHECK(IsXenobladeColourGobFormat(Format::A8B8G8R8_UNORM));
+    CHECK(IsXenobladeColourGobFormat(Format::A2B10G10R10_UNORM));
+    CHECK(IsXenobladeColourGobFormat(Format::B8G8R8A8_UNORM));
+    CHECK_FALSE(IsXenobladeColourGobFormat(Format::R8_UNORM));
+    CHECK_FALSE(IsXenobladeColourGobFormat(Format::BC7_UNORM));
+    CHECK_FALSE(IsXenobladeColourGobFormat(Format::BC1_RGBA_UNORM));
+    CHECK_FALSE(IsXenobladeColourGobFormat(Format::D32_FLOAT));
+    CHECK_FALSE(IsXenobladeColourGobFormat(Format::S8_UINT));
+
+    CHECK(IsXenobladeSwitch2Title(0x0400FF500E34A001ULL));
+    CHECK(IsXenobladeSwitch2Title(0x0400E95004038001ULL));
+    CHECK(IsXenobladeSwitch2Title(0x0400453019AA8001ULL));
+    CHECK(IsXenobladeSwitch2Title(0x040074F013262001ULL));
+    CHECK_FALSE(IsXenobladeSwitch2Title(0x0400C3F00006E000ULL));
+
+    // A render target the GPU drew stays native only for the whole range the descriptor asks for,
+    // so a partly covered range still takes the Maxwell order and a smaller target cannot force
+    // an uploaded atlas native.
+    CHECK(CoversGuestRange(0x1000, 0x2000, 0x1000, 0x1000));
+    CHECK(CoversGuestRange(0x1000, 0x2000, 0x1800, 0x800));
+    CHECK_FALSE(CoversGuestRange(0x1000, 0x2000, 0x1800, 0x900));
+    CHECK_FALSE(CoversGuestRange(0x1100, 0x2000, 0x1000, 0x100));
+}
+
+TEST_CASE("A texture memo never keeps a view still waiting for its bytes",
+          "[video_core][texture_cache][gob_layout][texture_memo]") {
+    using VideoCommon::ImageViewInOut;
+    using VideoCommon::NULL_IMAGE_VIEW_ID;
+    Fixture f;
+    auto& cache = *f.cache;
+    // Both pools and the handle word sit in mapped, zeroed memory: handle 0 selects entry 0.
+    auto& images = Access::ImageTable(cache);
+    auto& samplers = Access::SamplerTable(cache);
+    images.Refresh(0x100000, 4);
+    samplers.Refresh(0x101000, 4);
+    REQUIRE(images.Read(*f.memory, 0).second);
+    REQUIRE(samplers.Read(*f.memory, 0).second);
+    const std::array reads{VideoCommon::TextureHandleRead{.address = 0x102000, .raw = 0}};
+    const std::array views{ImageViewInOut{.index = 0, .id = NULL_IMAGE_VIEW_ID}};
+    const std::array sampler_ids{VideoCommon::NULL_SAMPLER_ID};
+    VideoCommon::SampledTextureMemo memo;
+
+    SECTION("The null view a descriptor resolved to is kept") {
+        cache.MemoizeTextures(memo, reads, views, sampler_ids);
+        CHECK(memo.valid);
+    }
+    SECTION("A view whose lookup asked to retry is not kept") {
+        // VisitImageView's deferral: the descriptor is read again on the next draw.
+        images.Retry(0);
+        images.PrepareRead(*f.memory);
+        cache.MemoizeTextures(memo, reads, views, sampler_ids);
+        CHECK_FALSE(memo.valid);
+        REQUIRE(images.ReadIfChangedPrepared(*f.memory, 0) != nullptr);
+        cache.MemoizeTextures(memo, reads, views, sampler_ids);
+        CHECK(memo.valid);
+    }
+    SECTION("An evicted descriptor is not kept until it is read again") {
+        REQUIRE(images.EvictIndex(0, NULL_IMAGE_VIEW_ID));
+        images.PrepareRead(*f.memory);
+        cache.MemoizeTextures(memo, reads, views, sampler_ids);
+        CHECK_FALSE(memo.valid);
+        REQUIRE(images.ReadIfChangedPrepared(*f.memory, 0) != nullptr);
+        cache.MemoizeTextures(memo, reads, views, sampler_ids);
+        CHECK(memo.valid);
+    }
+    SECTION("A bound view returned as null until its bytes land is not kept") {
+        const auto id = Access::Insert(cache, MakeInfo(), 0x104000, 0x14000);
+        images.bound_ids[0] = Access::View(cache, id);
+        cache.MemoizeTextures(memo, reads, views, sampler_ids);
+        CHECK_FALSE(memo.valid);
+    }
+}
+
+TEST_CASE("A render target's guest bytes are all pixels only without tiling padding",
+          "[video_core][texture_cache][zero_clear]") {
+    using VideoCore::Surface::PixelFormat;
+    auto info = MakeInfo();
+    // XC3 S2E's DLSS scratch alias: 1536x1408 RGBA16F, block height 16 GOBs (128 rows). 12288-byte
+    // rows are 192 whole GOBs and 1408 rows 11 whole blocks: 17301504 bytes, every one a pixel.
+    info.format = PixelFormat::R16G16B16A16_FLOAT;
+    info.size = {1536, 1408, 1};
+    info.block = {0, 4, 0};
+    REQUIRE(VideoCommon::CalculateGuestSizeInBytes(info) == 17301504);
+    CHECK(VideoCommon::GuestBytesArePixels(info));
+
+    // 720 rows end inside a 128-row block: the last block's padding rows are no pixels.
+    info.format = PixelFormat::R8_UNORM;
+    info.size = {1280, 720, 1};
+    CHECK_FALSE(VideoCommon::GuestBytesArePixels(info));
+
+    // 100-byte rows end inside a 64-byte GOB.
+    info.size = {100, 128, 1};
+    CHECK_FALSE(VideoCommon::GuestBytesArePixels(info));
+
+    // A second layer or level is not covered by one surface's clear.
+    info.format = PixelFormat::R16G16B16A16_FLOAT;
+    info.size = {1536, 1408, 1};
+    info.resources.levels = 2;
+    CHECK_FALSE(VideoCommon::GuestBytesArePixels(info));
 }

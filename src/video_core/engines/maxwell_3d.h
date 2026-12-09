@@ -3258,6 +3258,8 @@ public:
                          u32 argument, bool is_last_call);
     void FrontCallIncreasing(Core::System& system, VideoCommon::GpuSplit& split, u32 start_method,
                              const u32* arguments, u32 count, u32 method_count);
+    void FrontCallMacroDirect(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
+                              const u32* arguments, u32 count);
     void FrontCallMultiMethod(Core::System& system, VideoCommon::GpuSplit& split, u32 method,
                               const u32* base_start, u32 amount, u32 methods_pending);
 

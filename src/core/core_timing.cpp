@@ -16,6 +16,7 @@
 #include "common/logging.h"
 #include "common/nextendo.h"
 #include "common/thread_cpu_clock.h"
+#include "common/uint128.h"
 
 #ifdef _WIN32
 #include "common/windows/timer_resolution.h"
@@ -428,7 +429,16 @@ void CoreTiming::ResetTicks() {
 }
 
 u64 CoreTiming::GetClockTicks() const {
+    return GetClockTicksIn(std::chrono::nanoseconds{0});
+}
+
+u64 CoreTiming::GetClockTicksIn(std::chrono::nanoseconds ahead) const {
     u64 fres = is_multicore ? Common::g_wall_clock.GetCNTPCT() : Common::g_wall_clock.CPUTickToGuestCNTPCT(cpu_ticks);
+    if (ahead.count() > 0) {
+        fres += Common::MultiplyAndDivide64(static_cast<u64>(ahead.count()),
+                                            Common::g_wall_clock.GetGuestCNTFRQ(),
+                                            1'000'000'000ULL);
+    }
     Settings::CpuClock clock;
     bool sync_core_speed;
 #if defined(ARCHITECTURE_x86_64)
