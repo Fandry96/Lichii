@@ -313,7 +313,7 @@ bool BufferArena::IsFreeFastSlow(u64 stamp, u64 now) const noexcept {
     if (!enabled) {
         return scheduler.IsFree(stamp);
     }
-    back_clock_stamp = now >> 4;
+    back_clock_stamp = now >> 6;
     back_mapped_cache = clock.Mapped();
     back_gpu_tick_cache = scheduler.KnownGpuTick();
     if (stamp > back_mapped_cache) [[likely]] {

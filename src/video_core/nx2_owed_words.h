@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdint>
@@ -189,28 +190,47 @@ class OwedWords {
         page_bloom = bloom;
         flat_count = n <= MaxFlat ? flat : static_cast<u8>(MaxFlat + 1);
     }
-    /// No word overlaps [address, +size): inline bounds, exact flat scan (<= 8 words), and
-    /// single-page bloom filter avoid std::map RB-tree walks on every uniform/buffer bind.
+    /// No word overlaps [address, +size): inline bounds, bloom filter (1-8 pages), and binary
+    /// search over sorted inline addresses avoid std::map RB-tree walks on every buffer bind.
     [[nodiscard]] bool Outside(DAddr address, u64 size) const noexcept {
         if (size == 0 || address + size <= min_addr || address >= max_end) {
             return true;
         }
         const DAddr end = address + size;
-        if (flat_count <= MaxFlat) {
-            for (u8 i = 0; i < flat_count; ++i) {
-                if (flat_addrs[i] >= end) {
-                    return true;
-                }
-                if (flat_addrs[i] + 4 > address) {
-                    return false;
-                }
-            }
-            return true;
-        }
         const DAddr first_page = address >> Core::DEVICE_PAGEBITS;
         const DAddr last_page = (end - 1) >> Core::DEVICE_PAGEBITS;
-        if (first_page == last_page) {
-            return ((page_bloom >> PageBit(first_page)) & 1ULL) == 0;
+        if (first_page == last_page) [[likely]] {
+            if (((page_bloom >> PageBit(first_page)) & 1ULL) == 0) {
+                return true;
+            }
+        } else if (last_page - first_page < 8) {
+            bool any_hit = false;
+            for (DAddr p = first_page; p <= last_page; ++p) {
+                if (((page_bloom >> PageBit(p)) & 1ULL) != 0) {
+                    any_hit = true;
+                    break;
+                }
+            }
+            if (!any_hit) {
+                return true;
+            }
+        }
+        if (flat_count <= MaxFlat) {
+            if (flat_count <= 8) {
+                for (u8 i = 0; i < flat_count; ++i) {
+                    if (flat_addrs[i] >= end) {
+                        return true;
+                    }
+                    if (flat_addrs[i] + 4 > address) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            const DAddr key = address >= 3 ? address - 3 : 0;
+            const auto it = std::lower_bound(flat_addrs.begin(), flat_addrs.begin() + flat_count,
+                                             key);
+            return it == flat_addrs.begin() + flat_count || *it >= end;
         }
         return false;
     }
