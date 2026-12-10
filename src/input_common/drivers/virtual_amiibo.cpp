@@ -3,8 +3,21 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
 #include <cstring>
+#include <filesystem>
+#include <fmt/format.h>
 #include <fmt/ranges.h>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
@@ -14,6 +27,49 @@
 #include "input_common/drivers/virtual_amiibo.h"
 
 namespace InputCommon {
+namespace {
+
+bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
+    static std::atomic<u64> temp_counter{0};
+    const std::filesystem::path target_path{Common::FS::ToU8String(path)};
+    std::filesystem::path temp_path = target_path;
+    temp_path += Common::FS::ToU8String(fmt::format(".tmp.{}", ++temp_counter));
+
+    std::error_code ec;
+    const auto cleanup_temp = [&] { std::filesystem::remove(temp_path, ec); };
+
+    {
+        Common::FS::IOFile temp_file{temp_path, Common::FS::FileAccessMode::Write,
+                                     Common::FS::FileType::BinaryFile};
+        if (!temp_file.IsOpen()) {
+            return false;
+        }
+        const bool wrote_all = temp_file.WriteSpan(data) == data.size();
+        const bool flushed = wrote_all && temp_file.Flush();
+        const bool closed = temp_file.Close();
+        if (!wrote_all || !flushed || !closed) {
+            cleanup_temp();
+            return false;
+        }
+    }
+
+#ifdef _WIN32
+    if (MoveFileExW(temp_path.c_str(), target_path.c_str(),
+                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
+        cleanup_temp();
+        return false;
+    }
+#else
+    std::filesystem::rename(temp_path, target_path, ec);
+    if (ec) {
+        cleanup_temp();
+        return false;
+    }
+#endif
+    return true;
+}
+
+} // namespace
 constexpr PadIdentifier identifier = {
     .guid = Common::UUID{},
     .port = 0,
@@ -82,15 +138,7 @@ Common::Input::NfcState VirtualAmiibo::ReadAmiiboData(const PadIdentifier& ident
 
 Common::Input::NfcState VirtualAmiibo::WriteNfcData(
     [[maybe_unused]] const PadIdentifier& identifier_, const std::vector<u8>& data) {
-    const Common::FS::IOFile nfc_file{file_path, Common::FS::FileAccessMode::ReadWrite,
-                                      Common::FS::FileType::BinaryFile};
-
-    if (!nfc_file.IsOpen()) {
-        LOG_ERROR(Core, "Could not open the amiibo file for writing");
-        return Common::Input::NfcState::WriteFailed;
-    }
-
-    if (nfc_file.Write(data) != data.size() || !nfc_file.Flush()) {
+    if (file_path.empty() || !WriteFileAtomically(file_path, data)) {
         LOG_ERROR(Service_NFP, "Error writing to file");
         return Common::Input::NfcState::WriteFailed;
     }
@@ -135,6 +183,11 @@ Common::Input::NfcState VirtualAmiibo::ReadMifareData(const PadIdentifier& ident
 
 Common::Input::NfcState VirtualAmiibo::WriteMifareData(
     const PadIdentifier& identifier_, const Common::Input::MifareRequest& request) {
+    return WriteMifareData(identifier_, std::span<const Common::Input::MifareData>{request.data});
+}
+
+Common::Input::NfcState VirtualAmiibo::WriteMifareData(
+    const PadIdentifier& identifier_, std::span<const Common::Input::MifareData> commands) {
     if (state != State::TagNearby) {
         return Common::Input::NfcState::WrongDeviceState;
     }
@@ -147,32 +200,24 @@ Common::Input::NfcState VirtualAmiibo::WriteMifareData(
     const std::size_t block_count = nfc_data.size() / BlockSize;
     std::vector<u8> updated = nfc_data;
 
-    for (std::size_t i = 0; i < request.data.size(); i++) {
-        if (request.data[i].command == 0) {
+    for (const auto& cmd : commands) {
+        if (cmd.command == 0) {
             continue;
         }
 
-        if (static_cast<std::size_t>(request.data[i].sector) >= block_count) {
+        if (static_cast<std::size_t>(cmd.sector) >= block_count) {
             return Common::Input::NfcState::WriteFailed;
         }
 
-        const std::size_t sector_index = static_cast<std::size_t>(request.data[i].sector) * BlockSize;
+        const std::size_t sector_index = static_cast<std::size_t>(cmd.sector) * BlockSize;
 
         // Ignore the sector key as we don't support it
-        memcpy(updated.data() + sector_index, request.data[i].data.data(), BlockSize);
+        memcpy(updated.data() + sector_index, cmd.data.data(), BlockSize);
     }
 
-    if (!file_path.empty()) {
-        const Common::FS::IOFile nfc_file{file_path, Common::FS::FileAccessMode::ReadWrite,
-                                          Common::FS::FileType::BinaryFile};
-        if (!nfc_file.IsOpen()) {
-            LOG_ERROR(Core, "Could not open the MIFARE file for writing");
-            return Common::Input::NfcState::WriteFailed;
-        }
-        if (nfc_file.Write(updated) != updated.size() || !nfc_file.Flush()) {
-            LOG_ERROR(Service_NFC, "Error writing MIFARE data to file");
-            return Common::Input::NfcState::WriteFailed;
-        }
+    if (!file_path.empty() && !WriteFileAtomically(file_path, updated)) {
+        LOG_ERROR(Service_NFC, "Error atomically writing MIFARE data to file");
+        return Common::Input::NfcState::WriteFailed;
     }
 
     nfc_data = std::move(updated);

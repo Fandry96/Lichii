@@ -6,9 +6,11 @@
 
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <string>
 #include "common/container/unordered_map.h"
 #include <utility>
@@ -425,6 +427,24 @@ public:
 
     virtual NfcState WriteMifareData([[maybe_unused]] const MifareRequest& request) {
         return NfcState::NotSupported;
+    }
+
+    // Physical Joy-Con MCU packets carry at most 16 commands; virtual backends override this to
+    // commit larger requests atomically in a single transaction.
+    virtual NfcState WriteMifareData(std::span<const MifareData> commands) {
+        constexpr std::size_t BatchSize = std::tuple_size_v<decltype(MifareRequest::data)>;
+        for (std::size_t offset = 0; offset < commands.size(); offset += BatchSize) {
+            MifareRequest request{};
+            const std::size_t count = std::min(BatchSize, commands.size() - offset);
+            for (std::size_t i = 0; i < count; ++i) {
+                request.data[i] = commands[offset + i];
+            }
+            const auto state = WriteMifareData(request);
+            if (state != NfcState::Success) {
+                return state;
+            }
+        }
+        return NfcState::Success;
     }
 };
 

@@ -1615,6 +1615,22 @@ bool EmulatedController::WriteMifareData(const Common::Input::MifareRequest& req
     return nfc_virtual_output_device->WriteMifareData(request) == Common::Input::NfcState::Success;
 }
 
+bool EmulatedController::WriteMifareData(std::span<const Common::Input::MifareData> commands) {
+    const auto outputs = LoadOutputDevices();
+    if (!is_initialized || !AllLoaded(outputs)) {
+        return false;
+    }
+
+    auto& nfc_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
+    auto& nfc_virtual_output_device = outputs[3];
+
+    if (nfc_output_device->WriteMifareData(commands) == Common::Input::NfcState::Success) {
+        return true;
+    }
+
+    return nfc_virtual_output_device->WriteMifareData(commands) == Common::Input::NfcState::Success;
+}
+
 bool EmulatedController::WriteNfc(const std::vector<u8>& data) {
     const auto outputs = LoadOutputDevices();
     if (!is_initialized || !AllLoaded(outputs)) {

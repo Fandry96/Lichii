@@ -863,6 +863,11 @@ public:
         return input_engine->WriteMifareData(identifier, request);
     }
 
+    Common::Input::NfcState WriteMifareData(
+        std::span<const Common::Input::MifareData> commands) override {
+        return input_engine->WriteMifareData(identifier, commands);
+    }
+
 private:
     const PadIdentifier identifier;
     InputEngine* input_engine;

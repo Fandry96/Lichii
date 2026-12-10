@@ -5,8 +5,10 @@
 
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <mutex>
+#include <span>
 #include "common/container/unordered_map.h"
 
 #include "common/common_types.h"
@@ -193,6 +195,24 @@ public:
         [[maybe_unused]] const PadIdentifier& identifier_,
         [[maybe_unused]] const Common::Input::MifareRequest& request) {
         return Common::Input::NfcState::NotSupported;
+    }
+
+    virtual Common::Input::NfcState WriteMifareData(
+        const PadIdentifier& identifier_, std::span<const Common::Input::MifareData> commands) {
+        constexpr std::size_t BatchSize =
+            std::tuple_size_v<decltype(Common::Input::MifareRequest::data)>;
+        for (std::size_t offset = 0; offset < commands.size(); offset += BatchSize) {
+            Common::Input::MifareRequest request{};
+            const std::size_t count = std::min(BatchSize, commands.size() - offset);
+            for (std::size_t i = 0; i < count; ++i) {
+                request.data[i] = commands[offset + i];
+            }
+            const auto state = WriteMifareData(identifier_, request);
+            if (state != Common::Input::NfcState::Success) {
+                return state;
+            }
+        }
+        return Common::Input::NfcState::Success;
     }
 
     // Returns the engine name

@@ -11,6 +11,7 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <vector>
 #include <atomic>
 
@@ -468,6 +469,7 @@ public:
 
     /// Returns true if the nfc tag was written
     bool WriteMifareData(const Common::Input::MifareRequest& request);
+    bool WriteMifareData(std::span<const Common::Input::MifareData> commands);
 
     /// Returns the led pattern corresponding to this emulated controller
     LedPattern GetLedPattern() const;
