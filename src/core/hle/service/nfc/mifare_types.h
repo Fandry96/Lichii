@@ -26,6 +26,7 @@ enum class MifareCmd : u8 {
 
 using DataBlock = std::array<u8, 0x10>;
 using KeyData = std::array<u8, 0x6>;
+inline constexpr std::size_t MaxMifareCommands = 0x100;
 
 struct SectorKey {
     MifareCmd command;

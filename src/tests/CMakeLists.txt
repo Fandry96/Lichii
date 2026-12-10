@@ -502,6 +502,7 @@ add_executable(tests
     core/npns_listen_ipc.cpp
     core/cmif_out_buffer.cpp
     core/ipc_request_bounds.cpp
+    core/nfc_mifare.cpp
     core/time_zone_fallback.cpp
     video_core/memory_tracker.cpp
     video_core/invalidation_accumulator.cpp
@@ -560,6 +561,7 @@ add_executable(tests
     input_common/udp_release.cpp
     input_common/udp_rumble.cpp
     input_common/joycon2link_direct_senders.cpp
+    input_common/virtual_amiibo_mifare.cpp
 )
 
 if (LICHII_ENABLE_VTX_HLE)
