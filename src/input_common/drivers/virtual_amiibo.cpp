@@ -3,9 +3,12 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <limits>
+#include <random>
 #include <fmt/format.h>
 #include <fmt/ranges.h>
 
@@ -17,6 +20,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 #include "common/fs/file.h"
@@ -31,35 +38,118 @@ namespace {
 
 bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
     static std::atomic<u64> temp_counter{0};
-    const std::filesystem::path target_path{Common::FS::ToU8String(path)};
-    std::filesystem::path temp_path = target_path;
-    temp_path += Common::FS::ToU8String(fmt::format(".tmp.{}", ++temp_counter));
+    std::filesystem::path target_path{Common::FS::ToU8String(path)};
 
+    // Preserve symlinks by updating the resolved target file rather than replacing the link.
     std::error_code ec;
-    const auto cleanup_temp = [&] { std::filesystem::remove(temp_path, ec); };
-
-    {
-        Common::FS::IOFile temp_file{temp_path, Common::FS::FileAccessMode::Write,
-                                     Common::FS::FileType::BinaryFile};
-        if (!temp_file.IsOpen()) {
+    if (std::filesystem::is_symlink(target_path, ec) && !ec) {
+        const auto resolved = std::filesystem::canonical(target_path, ec);
+        if (ec || resolved.empty()) {
             return false;
         }
-        const bool wrote_all = temp_file.WriteSpan(data) == data.size();
-        const bool flushed = wrote_all && temp_file.Flush();
-        const bool closed = temp_file.Close();
-        if (!wrote_all || !flushed || !closed) {
-            cleanup_temp();
+        target_path = resolved;
+    }
+
+    std::random_device rd;
+    const u64 random_seed = (static_cast<u64>(rd()) << 32) ^ static_cast<u64>(rd());
+    std::filesystem::path temp_path;
+    constexpr int MaxCreateAttempts = 64;
+
+#ifdef _WIN32
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    for (int attempt = 0; attempt < MaxCreateAttempts; ++attempt) {
+        temp_path = target_path;
+        temp_path += Common::FS::ToU8String(
+            fmt::format(".tmp.{:016x}.{}", random_seed ^ static_cast<u64>(attempt), ++temp_counter));
+        handle = CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
+                             FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle != INVALID_HANDLE_VALUE) {
+            break;
+        }
+        if (GetLastError() != ERROR_FILE_EXISTS) {
             return false;
         }
     }
+    if (handle == INVALID_HANDLE_VALUE) {
+        return false;
+    }
 
-#ifdef _WIN32
+    const auto cleanup_temp = [&] { std::filesystem::remove(temp_path, ec); };
+    bool ok = true;
+    std::size_t total_written = 0;
+    while (total_written < data.size()) {
+        const DWORD chunk = static_cast<DWORD>(
+            std::min<std::size_t>(data.size() - total_written, std::numeric_limits<DWORD>::max()));
+        DWORD written = 0;
+        if (WriteFile(handle, data.data() + total_written, chunk, &written, nullptr) == 0 ||
+            written == 0) {
+            ok = false;
+            break;
+        }
+        total_written += written;
+    }
+    if (ok && FlushFileBuffers(handle) == 0) {
+        ok = false;
+    }
+    if (CloseHandle(handle) == 0) {
+        ok = false;
+    }
+    if (!ok) {
+        cleanup_temp();
+        return false;
+    }
     if (MoveFileExW(temp_path.c_str(), target_path.c_str(),
                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) == 0) {
         cleanup_temp();
         return false;
     }
 #else
+    int fd = -1;
+    for (int attempt = 0; attempt < MaxCreateAttempts; ++attempt) {
+        temp_path = target_path;
+        temp_path += Common::FS::ToU8String(
+            fmt::format(".tmp.{:016x}.{}", random_seed ^ static_cast<u64>(attempt), ++temp_counter));
+        fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            return false;
+        }
+    }
+    if (fd < 0) {
+        return false;
+    }
+
+    const auto cleanup_temp = [&] { std::filesystem::remove(temp_path, ec); };
+    bool ok = true;
+    std::size_t total_written = 0;
+    while (total_written < data.size()) {
+        const ssize_t written =
+            ::write(fd, data.data() + total_written, data.size() - total_written);
+        if (written < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            ok = false;
+            break;
+        }
+        if (written == 0) {
+            ok = false;
+            break;
+        }
+        total_written += static_cast<std::size_t>(written);
+    }
+    if (ok && ::fsync(fd) != 0) {
+        ok = false;
+    }
+    if (::close(fd) != 0) {
+        ok = false;
+    }
+    if (!ok) {
+        cleanup_temp();
+        return false;
+    }
     std::filesystem::rename(temp_path, target_path, ec);
     if (ec) {
         cleanup_temp();
@@ -138,7 +228,28 @@ Common::Input::NfcState VirtualAmiibo::ReadAmiiboData(const PadIdentifier& ident
 
 Common::Input::NfcState VirtualAmiibo::WriteNfcData(
     [[maybe_unused]] const PadIdentifier& identifier_, const std::vector<u8>& data) {
-    if (file_path.empty() || !WriteFileAtomically(file_path, data)) {
+    if (file_path.empty()) {
+        LOG_ERROR(Service_NFP, "Error writing to file");
+        return Common::Input::NfcState::WriteFailed;
+    }
+
+    std::vector<u8> disk_payload = data;
+    if (data.size() == AmiiboSize) {
+        const Common::FS::IOFile existing{file_path, Common::FS::FileAccessMode::Read,
+                                          Common::FS::FileType::BinaryFile};
+        if (existing.IsOpen() && existing.GetSize() == AmiiboSizeWithSignature) {
+            constexpr std::size_t TrailerSize = AmiiboSizeWithSignature - AmiiboSize;
+            std::vector<u8> trailer(TrailerSize);
+            if (!existing.Seek(static_cast<s64>(AmiiboSize)) ||
+                existing.Read(trailer) != TrailerSize) {
+                LOG_ERROR(Service_NFP, "Error preserving amiibo signature trailer");
+                return Common::Input::NfcState::WriteFailed;
+            }
+            disk_payload.insert(disk_payload.end(), trailer.begin(), trailer.end());
+        }
+    }
+
+    if (!WriteFileAtomically(file_path, disk_payload)) {
         LOG_ERROR(Service_NFP, "Error writing to file");
         return Common::Input::NfcState::WriteFailed;
     }
