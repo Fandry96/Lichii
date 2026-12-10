@@ -9,6 +9,8 @@
 #include <condition_variable>
 #include <cstdlib>
 #include <fstream>
+#include <iomanip>
+#include <limits>
 #include <sstream>
 
 #include "common/display_hdr.h"
@@ -216,6 +218,136 @@ private:
     bool locked{false};
 };
 
+u64 Fnv1a64(std::string_view input) {
+    u64 hash = 14695981039346656037ULL;
+    for (const char ch : input) {
+        hash ^= static_cast<u8>(ch);
+        hash *= 1099511628211ULL;
+    }
+    return hash;
+}
+
+std::filesystem::path MarkerDirectory(const std::filesystem::path& marker_path) {
+    return marker_path.has_parent_path() ? marker_path.parent_path() : std::filesystem::path{"."};
+}
+
+std::filesystem::path CompanionMarkerPath(const std::filesystem::path& marker_path,
+                                            std::string_view monitor_device_path) {
+    std::ostringstream oss;
+    oss << "hdr_restore_" << std::hex << std::setw(16) << std::setfill('0')
+        << Fnv1a64(monitor_device_path) << ".txt";
+    return MarkerDirectory(marker_path) / oss.str();
+}
+
+bool IsCompanionMarkerFilename(const std::filesystem::path& filename) {
+    const std::u8string name = filename.u8string();
+    constexpr std::u8string_view prefix = u8"hdr_restore_";
+    constexpr std::u8string_view suffix = u8".txt";
+    return name.size() > prefix.size() + suffix.size() && name.starts_with(prefix) &&
+           name.ends_with(suffix);
+}
+
+enum class TargetLookupStatus {
+    Found,
+    Disconnected,
+    Ambiguous,
+    Unavailable,
+};
+
+struct TargetLookupResult {
+    TargetLookupStatus status{TargetLookupStatus::Unavailable};
+    std::optional<DisplayHdrTarget> target;
+};
+
+TargetLookupResult FindConnectedTargetByDevicePath(const DisplayHdrSwitchBackend& backend,
+                                                   std::string_view monitor_device_path) {
+    if (!backend.enumerate_targets) {
+        return {TargetLookupStatus::Unavailable, std::nullopt};
+    }
+    std::optional<DisplayHdrTarget> found;
+    for (const auto& candidate : backend.enumerate_targets()) {
+        if (candidate.monitor_device_path == monitor_device_path) {
+            if (found) {
+                return {TargetLookupStatus::Ambiguous, std::nullopt};
+            }
+            found = candidate;
+        }
+    }
+    if (!found) {
+        return {TargetLookupStatus::Disconnected, std::nullopt};
+    }
+    return {TargetLookupStatus::Found, std::move(found)};
+}
+
+enum class MarkerRecoveryOutcome {
+    RestoredToSdr,
+    ClearedAlreadySdr,
+    LiveOwner,
+    Disconnected,
+    Failed,
+};
+
+MarkerRecoveryOutcome RecoverSingleMarkerWithLockHeld(
+    const std::filesystem::path& marker_path, const DisplayHdrSwitchBackend& backend,
+    bool require_liveness_check, std::optional<HdrRestoreRecord>* out_dead_record = nullptr) {
+    const auto parsed = ReadHdrRestoreMarkerState(marker_path);
+    if (parsed.status == HdrRestoreMarkerStatus::MissingOrCompleted) {
+        return MarkerRecoveryOutcome::ClearedAlreadySdr;
+    }
+    if (parsed.status == HdrRestoreMarkerStatus::IoError) {
+        return MarkerRecoveryOutcome::Failed;
+    }
+    if (parsed.status == HdrRestoreMarkerStatus::Malformed || !parsed.record) {
+        InvalidateAndRemoveHdrRestoreMarker(marker_path);
+        return MarkerRecoveryOutcome::ClearedAlreadySdr;
+    }
+    const HdrRestoreRecord& record = *parsed.record;
+    if (require_liveness_check && !backend.is_process_alive) {
+        return MarkerRecoveryOutcome::LiveOwner;
+    }
+    if (record.owner_pid != 0 && backend.is_process_alive &&
+        backend.is_process_alive(record.owner_pid, record.owner_start_time)) {
+        return MarkerRecoveryOutcome::LiveOwner;
+    }
+    if (out_dead_record != nullptr) {
+        *out_dead_record = record;
+    }
+
+    DisplayHdrTarget resolved = record.target;
+    if (!record.target.monitor_device_path.empty()) {
+        const auto lookup =
+            FindConnectedTargetByDevicePath(backend, record.target.monitor_device_path);
+        if (lookup.status == TargetLookupStatus::Disconnected) {
+            return MarkerRecoveryOutcome::Disconnected;
+        }
+        if (lookup.status != TargetLookupStatus::Found || !lookup.target) {
+            return MarkerRecoveryOutcome::Failed;
+        }
+        resolved = *lookup.target;
+    }
+
+    if (!backend.query_state || !backend.set_state) {
+        return MarkerRecoveryOutcome::Failed;
+    }
+    const auto cap = backend.query_state(resolved);
+    if (!cap) {
+        return MarkerRecoveryOutcome::Failed;
+    }
+    if (!cap->hdr_enabled) {
+        if (!InvalidateAndRemoveHdrRestoreMarker(marker_path)) {
+            return MarkerRecoveryOutcome::Failed;
+        }
+        return MarkerRecoveryOutcome::ClearedAlreadySdr;
+    }
+    if (!backend.set_state(resolved, false)) {
+        return MarkerRecoveryOutcome::Failed;
+    }
+    if (!InvalidateAndRemoveHdrRestoreMarker(marker_path)) {
+        return MarkerRecoveryOutcome::Failed;
+    }
+    return MarkerRecoveryOutcome::RestoredToSdr;
+}
+
 } // Anonymous namespace
 
 #ifdef _WIN32
@@ -360,13 +492,13 @@ std::pair<u64, u64> CurrentProcessIdentity() {
 }
 
 bool IsProcessAlive(u64 pid, u64 start_time) {
-    if (pid == 0) {
+    if (pid == 0 || pid > std::numeric_limits<DWORD>::max()) {
         return false;
     }
     HANDLE process =
         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
     if (process == nullptr) {
-        return false;
+        return GetLastError() == ERROR_ACCESS_DENIED;
     }
     DWORD exit_code = 0;
     const bool got_exit = GetExitCodeProcess(process, &exit_code) != FALSE;
@@ -451,11 +583,11 @@ std::once_flag hdr_restore_handlers_once;
 LPTOP_LEVEL_EXCEPTION_FILTER previous_exception_filter = nullptr;
 
 void RestoreHdrAtExit() {
-    DisplayHdrMonitor::Instance().ReleaseAutoHdr();
+    DisplayHdrMonitor::Instance().ReleaseAutoHdrWithoutSample();
 }
 
 BOOL WINAPI RestoreHdrOnConsoleCtrl(DWORD) {
-    DisplayHdrMonitor::Instance().ReleaseAutoHdr();
+    DisplayHdrMonitor::Instance().TryReleaseAutoHdr();
     return FALSE;
 }
 
@@ -745,6 +877,21 @@ bool WindowsHdrSwitchController::ReleaseLocked(bool blocking_lock) {
     }
     if (!sdr_restored) {
         bool sdr_confirmed = backend.set_state && backend.set_state(*active_target, false);
+        if (!sdr_confirmed && backend.set_state && !active_target->monitor_device_path.empty()) {
+            const auto lookup =
+                FindConnectedTargetByDevicePath(backend, active_target->monitor_device_path);
+            if (lookup.status == TargetLookupStatus::Found && lookup.target) {
+                sdr_confirmed = backend.set_state(*lookup.target, false);
+                if (sdr_confirmed) {
+                    active_target = *lookup.target;
+                } else if (backend.query_state) {
+                    if (const auto cap = backend.query_state(*lookup.target);
+                        cap && !cap->hdr_enabled) {
+                        sdr_confirmed = true;
+                    }
+                }
+            }
+        }
         if (!sdr_confirmed && backend.query_state) {
             if (const auto cap = backend.query_state(*active_target); cap && !cap->hdr_enabled) {
                 sdr_confirmed = true;
@@ -796,6 +943,9 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     }
     const auto target = backend.resolve_target(target_window);
     if (!target) {
+        if (active_target) {
+            ReleaseLocked(true);
+        }
         return false;
     }
     if (active_target) {
@@ -806,10 +956,6 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
             return false;
         }
     }
-    const auto cap = backend.query_state(*target);
-    if (!cap || !cap->hdr_supported || cap->hdr_enabled) {
-        return false;
-    }
     if (marker_path.empty()) {
         return false;
     }
@@ -817,9 +963,65 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     if (!file_lock.Locked()) {
         return false;
     }
-    const auto existing = ReadHdrRestoreMarkerState(marker_path);
-    if (existing.status == HdrRestoreMarkerStatus::Valid ||
-        existing.status == HdrRestoreMarkerStatus::IoError) {
+    std::optional<HdrRestoreRecord> dead_record;
+    const auto primary_recovery =
+        RecoverSingleMarkerWithLockHeld(marker_path, backend, true, &dead_record);
+    if (primary_recovery == MarkerRecoveryOutcome::Disconnected) {
+        if (!dead_record || dead_record->target.monitor_device_path.empty() ||
+            dead_record->target.monitor_device_path == target->monitor_device_path) {
+            return false;
+        }
+        const auto target_cap = backend.query_state(*target);
+        if (!target_cap || !target_cap->hdr_supported || target_cap->hdr_enabled) {
+            return false;
+        }
+        const auto companion_path =
+            CompanionMarkerPath(marker_path, dead_record->target.monitor_device_path);
+        if (companion_path == marker_path) {
+            return false;
+        }
+        MarkerFileLock companion_lock{companion_path, true};
+        if (!companion_lock.Locked()) {
+            return false;
+        }
+        const auto existing_companion = ReadHdrRestoreMarkerState(companion_path);
+        if (existing_companion.status == HdrRestoreMarkerStatus::IoError) {
+            return false;
+        }
+        if (existing_companion.status == HdrRestoreMarkerStatus::Valid &&
+            existing_companion.record && existing_companion.record->owner_pid != 0 &&
+            backend.is_process_alive &&
+            backend.is_process_alive(existing_companion.record->owner_pid,
+                                     existing_companion.record->owner_start_time)) {
+            return false;
+        }
+        if (!WriteHdrRestoreMarker(companion_path, *dead_record)) {
+            return false;
+        }
+    } else if (primary_recovery != MarkerRecoveryOutcome::RestoredToSdr &&
+               primary_recovery != MarkerRecoveryOutcome::ClearedAlreadySdr) {
+        return false;
+    }
+
+    if (!target->monitor_device_path.empty()) {
+        const auto self_companion = CompanionMarkerPath(marker_path, target->monitor_device_path);
+        std::error_code ec;
+        if (self_companion != marker_path && std::filesystem::exists(self_companion, ec) && !ec) {
+            MarkerFileLock self_companion_lock{self_companion, true};
+            if (!self_companion_lock.Locked()) {
+                return false;
+            }
+            const auto companion_recovery =
+                RecoverSingleMarkerWithLockHeld(self_companion, backend, true);
+            if (companion_recovery != MarkerRecoveryOutcome::RestoredToSdr &&
+                companion_recovery != MarkerRecoveryOutcome::ClearedAlreadySdr) {
+                return false;
+            }
+        }
+    }
+
+    const auto cap = backend.query_state(*target);
+    if (!cap || !cap->hdr_supported || cap->hdr_enabled) {
         return false;
     }
     HdrRestoreRecord record{.target = *target};
@@ -865,72 +1067,60 @@ std::optional<DisplayHdrTarget> WindowsHdrSwitchController::ActiveTarget() const
     return active_target;
 }
 
-bool WindowsHdrSwitchController::RecoverPendingRestore(const std::filesystem::path& marker_path,
-                                                       const DisplayHdrSwitchBackend& backend) {
+bool WindowsHdrSwitchController::RecoverPendingRestore(
+    const std::filesystem::path& marker_path, const DisplayHdrSwitchBackend& recovery_backend) {
     if (marker_path.empty()) {
         return false;
     }
-    MarkerFileLock file_lock{marker_path, true};
-    if (!file_lock.Locked()) {
-        return false;
-    }
-    const auto parsed = ReadHdrRestoreMarkerState(marker_path);
-    if (parsed.status == HdrRestoreMarkerStatus::MissingOrCompleted ||
-        parsed.status == HdrRestoreMarkerStatus::IoError) {
-        return false;
-    }
-    if (parsed.status == HdrRestoreMarkerStatus::Malformed || !parsed.record) {
-        InvalidateAndRemoveHdrRestoreMarker(marker_path);
-        return false;
-    }
-    const HdrRestoreRecord& record = *parsed.record;
-    if (record.owner_pid != 0 && backend.is_process_alive &&
-        backend.is_process_alive(record.owner_pid, record.owner_start_time)) {
-        return false;
+    bool restored_any = false;
+    {
+        MarkerFileLock file_lock{marker_path, true};
+        if (file_lock.Locked() &&
+            RecoverSingleMarkerWithLockHeld(marker_path, recovery_backend, false) ==
+                MarkerRecoveryOutcome::RestoredToSdr) {
+            restored_any = true;
+        }
     }
 
-    DisplayHdrTarget resolved = record.target;
-    if (!record.target.monitor_device_path.empty()) {
-        if (!backend.enumerate_targets) {
-            return false;
+    const auto dir = MarkerDirectory(marker_path);
+    std::error_code dir_ec;
+    if (std::filesystem::exists(dir, dir_ec) && !dir_ec &&
+        std::filesystem::is_directory(dir, dir_ec) && !dir_ec) {
+        std::vector<std::filesystem::path> companion_paths;
+        const auto marker_filename = marker_path.filename();
+        for (std::filesystem::directory_iterator it(dir, dir_ec), end; !dir_ec && it != end;
+             it.increment(dir_ec)) {
+            std::error_code entry_ec;
+            if (!it->is_regular_file(entry_ec) || entry_ec) {
+                continue;
+            }
+            const auto filename = it->path().filename();
+            if (filename == marker_filename || !IsCompanionMarkerFilename(filename)) {
+                continue;
+            }
+            companion_paths.push_back(it->path());
         }
-        std::optional<DisplayHdrTarget> found;
-        for (const auto& candidate : backend.enumerate_targets()) {
-            if (candidate.monitor_device_path == record.target.monitor_device_path) {
-                if (found) {
-                    return false;
-                }
-                found = candidate;
+        std::sort(companion_paths.begin(), companion_paths.end());
+        for (const auto& companion_path : companion_paths) {
+            MarkerFileLock companion_lock{companion_path, true};
+            if (companion_lock.Locked() &&
+                RecoverSingleMarkerWithLockHeld(companion_path, recovery_backend, false) ==
+                    MarkerRecoveryOutcome::RestoredToSdr) {
+                restored_any = true;
             }
         }
-        if (!found) {
-            return false;
-        }
-        resolved = *found;
     }
-
-    if (!backend.query_state || !backend.set_state) {
-        return false;
-    }
-    const auto cap = backend.query_state(resolved);
-    if (!cap) {
-        return false;
-    }
-    if (!cap->hdr_enabled) {
-        InvalidateAndRemoveHdrRestoreMarker(marker_path);
-        return false;
-    }
-    if (!backend.set_state(resolved, false)) {
-        return false;
-    }
-    InvalidateAndRemoveHdrRestoreMarker(marker_path);
-    return true;
+    return restored_any;
 }
 
 DisplayHdrMonitor::DisplayHdrMonitor() : hdr_switch{NativeDisplayHdrSwitchBackend()} {}
 
 DisplayHdrMonitor::~DisplayHdrMonitor() {
-    ReleaseAutoHdr();
+    thread.request_stop();
+    if (thread.joinable()) {
+        thread.join();
+    }
+    hdr_switch.Release();
 }
 
 bool DisplayHdrMonitor::AcquireAutoHdr(void* target_window, Settings::HdrMode mode,
@@ -967,16 +1157,12 @@ void DisplayHdrMonitor::ReleaseAutoHdr() {
 #endif
 }
 
+void DisplayHdrMonitor::ReleaseAutoHdrWithoutSample() {
+    hdr_switch.Release();
+}
+
 void DisplayHdrMonitor::TryReleaseAutoHdr() {
-    if (!hdr_switch.TryRelease()) {
-        return;
-    }
-#ifdef _WIN32
-    if (void* const current_window = window.load(); current_window != nullptr) {
-        const auto [info, target] = SampleWindowDisplay(current_window);
-        Update(info, target);
-    }
-#endif
+    hdr_switch.TryRelease();
 }
 
 bool DisplayHdrMonitor::HasPendingAutoHdr() const {
