@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <utility>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
@@ -13,6 +14,7 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QTimer>
@@ -556,11 +558,18 @@ QString ConfigureInputPlayer::AnalogToText(const Common::ParamPackage& param,
         if (dir == "modifier") {
             return ButtonToText(Common::ParamPackage{fallback.Get("modifier", "")});
         }
+        const bool invert_x = param.Get("invert_x", "+") == "-";
+        const bool invert_y = param.Get("invert_y", "+") == "-";
+        const bool is_inverted =
+            ((dir == "left" || dir == "right") && invert_x) ||
+            ((dir == "up" || dir == "down") && invert_y);
+        const QString prefix = is_inverted ? QStringLiteral("-") : QString{};
         const std::string dir_param = fallback.Get(dir, "");
         if (!dir_param.empty()) {
-            return QObject::tr("Any (%1)").arg(ButtonToText(Common::ParamPackage{dir_param}));
+            return QObject::tr("%1Any (%2)").arg(prefix,
+                                                 ButtonToText(Common::ParamPackage{dir_param}));
         }
-        return QObject::tr("Any");
+        return QObject::tr("%1Any").arg(prefix);
     }
 
     if (!param.Has("axis_x") || !param.Has("axis_y")) {
@@ -903,6 +912,25 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                         Spotlight::Menu context_menu;
                         Common::ParamPackage param = emulated_controller->GetStickParam(analog_id);
                         context_menu.addAction(MenuIcon("x"), tr("Clear"), [&] {
+                            if (param.Get("engine", "") == "any") {
+                                Common::ParamPackage fallback{param.Get("fallback", "")};
+                                if (fallback.Get("engine", "") == "analog_from_button") {
+                                    fallback.Erase(analog_sub_buttons[sub_button_id]);
+                                    if (!fallback.Has("up") && !fallback.Has("down") &&
+                                        !fallback.Has("left") && !fallback.Has("right") &&
+                                        !fallback.Has("modifier")) {
+                                        param.Erase("fallback");
+                                    } else {
+                                        param.Set("fallback", fallback.Serialize());
+                                    }
+                                } else {
+                                    param.Erase("fallback");
+                                }
+                                emulated_controller->SetStickParam(analog_id, param);
+                                analog_map_buttons[analog_id][sub_button_id]->setText(
+                                    AnalogToText(param, analog_sub_buttons[sub_button_id]));
+                                return;
+                            }
                             if (param.Get("engine", "") != "analog_from_button") {
                                 emulated_controller->SetStickParam(analog_id, {});
                                 for (auto button : analog_map_buttons[analog_id]) {
@@ -910,20 +938,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                                 }
                                 return;
                             }
-                            switch (sub_button_id) {
-                            case 0:
-                                param.Erase("up");
-                                break;
-                            case 1:
-                                param.Erase("down");
-                                break;
-                            case 2:
-                                param.Erase("left");
-                                break;
-                            case 3:
-                                param.Erase("right");
-                                break;
-                            }
+                            param.Erase(analog_sub_buttons[sub_button_id]);
                             emulated_controller->SetStickParam(analog_id, param);
                             analog_map_buttons[analog_id][sub_button_id]->setText(tr("[not set]"));
                         });
@@ -1435,25 +1450,31 @@ void ConfigureInputPlayer::UpdateUI() {
         const auto range_groupbox = analog_map_range_groupbox[analog_id];
         const auto range_spinbox = analog_map_range_spinbox[analog_id];
 
-        int slider_value;
-        const bool is_controller = input_subsystem->IsController(param);
+        const bool is_any = param.Get("engine", "") == "any";
+        const bool is_controller = is_any || input_subsystem->IsController(param);
+        const bool has_modifier = is_any || !is_controller;
 
         if (is_controller) {
-            slider_value = static_cast<int>(param.Get("deadzone", 0.15f) * 100);
-            deadzone_label->setText(tr("Deadzone: %1%").arg(slider_value));
-            deadzone_slider->setValue(slider_value);
+            const int dz_value = static_cast<int>(param.Get("deadzone", 0.15f) * 100);
+            deadzone_label->setText(tr("Deadzone: %1%").arg(dz_value));
+            deadzone_slider->setValue(dz_value);
             range_spinbox->setValue(static_cast<int>(param.Get("range", 0.95f) * 100));
-        } else {
-            slider_value = static_cast<int>(modifier_source.Get("modifier_scale", 0.5f) * 100);
-            modifier_label->setText(tr("Modifier Range: %1%").arg(slider_value));
-            modifier_slider->setValue(slider_value);
+        }
+        if (has_modifier) {
+            const int mod_value = static_cast<int>(modifier_source.Get("modifier_scale", 0.5f) * 100);
+            modifier_label->setText(tr("Modifier Range: %1%").arg(mod_value));
+            const std::optional<QSignalBlocker> blocker =
+                (is_any && !modifier_source.Has("engine"))
+                    ? std::optional<QSignalBlocker>{std::in_place, modifier_slider}
+                    : std::nullopt;
+            modifier_slider->setValue(mod_value);
         }
 
         deadzone_label->setVisible(is_controller);
         deadzone_slider->setVisible(is_controller);
-        modifier_groupbox->setVisible(!is_controller);
-        modifier_label->setVisible(!is_controller);
-        modifier_slider->setVisible(!is_controller);
+        modifier_groupbox->setVisible(has_modifier);
+        modifier_label->setVisible(has_modifier);
+        modifier_slider->setVisible(has_modifier);
         range_groupbox->setVisible(is_controller);
     }
 }

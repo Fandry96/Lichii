@@ -124,8 +124,12 @@ struct AnyDeviceProvider {
             next_order.reserve(devices.size());
 
             for (const auto& device : devices) {
-                if (!device.Has("engine") || device.Get("engine", "") == "any" ||
-                    !is_controller(device)) {
+                if (!device.Has("engine")) {
+                    continue;
+                }
+                const std::string engine = device.Get("engine", "");
+                if (engine == "any" || engine == "mouse" || engine == "keyboard" ||
+                    engine == "tas" || engine == "virtual_gamepad" || !is_controller(device)) {
                     continue;
                 }
                 const std::string id_key = BuildIdentityKey(device);

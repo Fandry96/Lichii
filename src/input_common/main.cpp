@@ -105,6 +105,12 @@ struct InputSubsystem::Impl {
         any_provider = std::make_shared<AnyDeviceProvider>();
         any_provider->get_devices = [this] { return GetInputDevices(); };
         any_provider->is_controller = [this](const Common::ParamPackage& params) {
+            const std::string engine = params.Get("engine", "");
+            if (engine == mouse->GetEngineName() || engine == keyboard->GetEngineName() ||
+                engine == tas_input->GetEngineName() ||
+                engine == virtual_gamepad->GetEngineName()) {
+                return false;
+            }
             return IsController(params);
         };
         any_provider->get_button_mapping = [this](const Common::ParamPackage& params) {
@@ -407,9 +413,9 @@ struct InputSubsystem::Impl {
         RefreshAnyDevices();
     }
 
-    void RefreshAnyDevices() const {
+    void RefreshAnyDevices(bool force = false) const {
         if (any_provider) {
-            any_provider->NotifyRefresh();
+            any_provider->NotifyRefresh(force);
         }
     }
 
@@ -559,6 +565,7 @@ std::string InputSubsystem::GetDeviceWarning(const Common::ParamPackage& device)
 
 void InputSubsystem::ReloadInputDevices() {
     impl->udp_client.get()->ReloadSockets();
+    impl->RefreshAnyDevices(true);
 }
 
 void InputSubsystem::BeginMapping(Polling::InputType type) {
@@ -579,8 +586,8 @@ void InputSubsystem::PumpEvents() const {
     impl->PumpEvents();
 }
 
-void InputSubsystem::RefreshAnyDevices() const {
-    impl->RefreshAnyDevices();
+void InputSubsystem::RefreshAnyDevices(bool force) const {
+    impl->RefreshAnyDevices(force);
 }
 
 std::string GenerateKeyboardParam(int key_code) {

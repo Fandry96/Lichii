@@ -3,18 +3,21 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
 
 #include "common/input.h"
 #include "common/param_package.h"
 #include "common/scope_exit.h"
 #include "common/settings_input.h"
 #include "hid_core/frontend/input_converter.h"
+#include "input_common/drivers/mouse.h"
 #include "input_common/helpers/any_device.h"
 #include "input_common/main.h"
 
@@ -189,11 +192,15 @@ public:
         const Common::ParamPackage& params) override {
         const bool vib = params.Get("vib", true);
         const bool streamed = params.Get("streamed", false);
+        ++create_calls;
+        created_guids.push_back(params.Get("guid", ""));
         return std::make_unique<MockOutputDevice>(vib, streamed, led_calls, vib_calls);
     }
 
     int led_calls{0};
     int vib_calls{0};
+    int create_calls{0};
+    std::vector<std::string> created_guids;
 };
 
 } // namespace
@@ -987,4 +994,306 @@ TEST_CASE("InputSubsystem provides default mappings and button name for engine '
     CHECK(motions.at(Settings::NativeMotion::MotionLeft).Get("engine", "") == "any");
     CHECK(subsystem.GetButtonName(buttons.at(Settings::NativeButton::A)) ==
           Common::Input::ButtonNames::Engine);
+
+    // Desktop "mouse" must never be attached as an "Any" physical controller (nor opened as output)
+    const auto devices = subsystem.GetInputDevices();
+    bool saw_mouse = false;
+    for (const auto& d : devices) {
+        if (d.Get("engine", "") == "mouse") {
+            saw_mouse = true;
+        }
+    }
+    CHECK(saw_mouse);
+
+    auto any_rstick = Common::Input::CreateInputDevice(analogs.at(Settings::NativeAnalog::RStick));
+    REQUIRE(any_rstick);
+    int rstick_non_zero = 0;
+    any_rstick->SetCallback({
+        .on_change = [&](const Common::Input::CallbackStatus& status) {
+            if (status.type == Common::Input::InputType::Stick &&
+                (status.stick_status.x.raw_value != 0.0f ||
+                 status.stick_status.y.raw_value != 0.0f)) {
+                ++rstick_non_zero;
+            }
+        },
+    });
+    subsystem.GetMouse()->PressButton(0, 0, InputCommon::MouseButton::Left);
+    subsystem.GetMouse()->Move(50, 50, 0, 0);
+    subsystem.GetMouse()->NotifyChanged();
+    subsystem.GetMouse()->ReleaseButton(InputCommon::MouseButton::Left);
+    any_rstick->ForceUpdate();
+    CHECK(rstick_non_zero == 0);
+}
+
+TEST_CASE("AnyDeviceProvider filters non-controller engines, deduplicates Dual Joy-Con outputs, "
+          "fixes analog offset/inverted trigger fallback, and suppresses released motion ForceUpdate",
+          "[input_common][any_device]") {
+    constexpr const char* MockEngine = "mock_any_fixes_test";
+    constexpr const char* TestAnyEngine = "any_test_fixes_factory";
+
+    auto mock_in = std::make_shared<MockInputFactory>();
+    auto mock_out = std::make_shared<MockOutputFactory>();
+    Common::Input::RegisterInputFactory(MockEngine, mock_in);
+    Common::Input::RegisterOutputFactory(MockEngine, mock_out);
+
+    std::vector<Common::ParamPackage> active_devices = {
+        Common::ParamPackage{{"engine", "mouse"}, {"display", "Keyboard/Mouse"}},
+        Common::ParamPackage{{"engine", "keyboard"}, {"display", "Keyboard"}},
+        Common::ParamPackage{{"engine", "tas"}, {"display", "TAS"}},
+        Common::ParamPackage{{"engine", "virtual_gamepad"}, {"display", "Virtual"}},
+        Common::ParamPackage{{"engine", MockEngine}, {"guid", "joycon_l"}, {"port", "0"}, {"vib", "1"}},
+        Common::ParamPackage{{"engine", MockEngine}, {"guid", "joycon_r"}, {"port", "0"}, {"vib", "1"}},
+        Common::ParamPackage{{"engine", MockEngine},
+                             {"guid", "joycon_r"},
+                             {"guid2", "joycon_l"},
+                             {"port", "0"},
+                             {"vib", "1"}},
+    };
+
+    auto provider = std::make_shared<InputCommon::AnyDeviceProvider>();
+    provider->get_devices = [&] { return active_devices; };
+    provider->is_controller = [](const Common::ParamPackage&) {
+        // Deliberately permissive to verify NotifyRefresh itself rejects mouse/keyboard/tas/virtual
+        return true;
+    };
+    provider->get_button_mapping = [&](const Common::ParamPackage& dev) {
+        InputCommon::ButtonMapping map;
+        const std::string guid = dev.Get("guid", "");
+        const std::string suffix = dev.Has("guid2") ? "_dual" : "";
+        map[Settings::NativeButton::ZL] =
+            Common::ParamPackage{{"engine", MockEngine}, {"id", guid + suffix + "_zl"}};
+        return map;
+    };
+    provider->get_analog_mapping = [&](const Common::ParamPackage& dev) {
+        InputCommon::AnalogMapping map;
+        const std::string guid = dev.Get("guid", "");
+        map[Settings::NativeAnalog::LStick] =
+            Common::ParamPackage{{"engine", MockEngine}, {"id", guid + "_lstick"}};
+        return map;
+    };
+    provider->get_motion_mapping = [&](const Common::ParamPackage& dev) {
+        InputCommon::MotionMapping map;
+        const std::string guid = dev.Get("guid", "");
+        map[Settings::NativeMotion::MotionLeft] =
+            Common::ParamPackage{{"engine", MockEngine}, {"id", guid + "_motion"}};
+        return map;
+    };
+    provider->NotifyRefresh(true);
+
+    Common::Input::RegisterInputFactory(TestAnyEngine,
+                                        std::make_shared<InputCommon::AnyInputFactory>(provider));
+    Common::Input::RegisterOutputFactory(TestAnyEngine,
+                                         std::make_shared<InputCommon::AnyOutputFactory>(provider));
+    SCOPE_EXIT {
+        provider->Invalidate();
+        Common::Input::UnregisterInputFactory(TestAnyEngine);
+        Common::Input::UnregisterOutputFactory(TestAnyEngine);
+        Common::Input::UnregisterInputFactory(MockEngine);
+        Common::Input::UnregisterOutputFactory(MockEngine);
+    };
+
+    SECTION("Excludes mouse/keyboard/tas/virtual_gamepad and deduplicates Dual Joy-Con outputs") {
+        const auto snap = provider->GetSnapshot();
+        REQUIRE(snap);
+        for (const auto& entry : *snap) {
+            CHECK(entry.device_param.Get("engine", "") == MockEngine);
+        }
+
+        auto out = Common::Input::CreateOutputDevice(Common::ParamPackage{{"engine", TestAnyEngine}});
+        REQUIRE(out);
+        CHECK(out->SetVibration({}) == Common::Input::DriverResult::Success);
+        // joycon_r appears both standalone and as primary guid in Dual Joy-Con: must open only once
+        CHECK(mock_out->create_calls == 2);
+        CHECK(mock_out->created_guids == std::vector<std::string>{"joycon_l", "joycon_r"});
+        CHECK(mock_out->vib_calls == 2);
+    }
+
+    SECTION("SanitizeAnalogValue subtracts offset matching Core::HID::SanitizeAnalog") {
+        active_devices = {
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad1"}, {"port", "0"}},
+        };
+        provider->NotifyRefresh(true);
+
+        auto zl = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::ZL)},
+        });
+        REQUIRE(zl);
+
+        bool pressed = false;
+        zl->SetCallback({.on_change = [&](const Common::Input::CallbackStatus& status) {
+            pressed = status.button_status.value;
+        }});
+
+        const auto emit_analog = [&](float raw, float offset) {
+            Common::Input::CallbackStatus cb{};
+            cb.type = Common::Input::InputType::Analog;
+            cb.analog_status.raw_value = raw;
+            cb.analog_status.properties.offset = offset;
+            cb.analog_status.properties.deadzone = 0.1f;
+            cb.analog_status.properties.range = 1.0f;
+            cb.analog_status.properties.threshold = 0.5f;
+            mock_in->Emit("pad1_zl", cb);
+        };
+
+        // With offset=0.25: 0.35 - 0.25 = 0.10 <= deadzone (0.10) -> must stay released
+        emit_analog(0.35f, 0.25f);
+        CHECK_FALSE(pressed);
+
+        // 0.90 - 0.25 = 0.65 -> (0.65 - 0.10) / 0.90 = 0.611 > 0.5 -> pressed
+        emit_analog(0.90f, 0.25f);
+        CHECK(pressed);
+
+        // Negative offset: -0.25 - (-0.25) = 0.0 -> released
+        emit_analog(-0.25f, -0.25f);
+        CHECK_FALSE(pressed);
+    }
+
+    SECTION("Inverted=1 trigger + digital fallback converts consistently via TransformToTrigger") {
+        active_devices = {
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad1"}, {"port", "0"}},
+        };
+        provider->NotifyRefresh(true);
+
+        const std::string kb_zl =
+            Common::ParamPackage{{"engine", MockEngine}, {"id", "kb_inv_zl"}}.Serialize();
+        auto inv_zl = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"button", std::to_string(Settings::NativeButton::ZL)},
+            {"fallback", kb_zl},
+            {"inverted", "1"},
+        });
+        REQUIRE(inv_zl);
+
+        Common::Input::CallbackStatus latest{};
+        inv_zl->SetCallback({.on_change = [&](const Common::Input::CallbackStatus& status) {
+            latest = status;
+        }});
+
+        Common::Input::CallbackStatus idle_gc{.type = Common::Input::InputType::Trigger};
+        idle_gc.trigger_status.analog.raw_value = 0.0f;
+        idle_gc.trigger_status.analog.properties.range = 1.0f;
+        idle_gc.trigger_status.pressed.value = false;
+        mock_in->Emit("pad1_zl", idle_gc);
+
+        // Released physical fallback with inverted=1 -> logically pressed (full 1.0 travel)
+        auto transformed_released = Core::HID::TransformToTrigger(latest);
+        CHECK_THAT(transformed_released.analog.value, Catch::Matchers::WithinAbs(1.0f, 1e-4f));
+        CHECK(transformed_released.pressed.value == true);
+        CHECK(Core::HID::TransformToButton(latest).value == true);
+
+        // Pressed physical fallback with inverted=1 -> logically released (0.0 travel)
+        mock_in->Emit("kb_inv_zl", Common::Input::CallbackStatus{
+                                       .type = Common::Input::InputType::Button,
+                                       .button_status = {.value = true},
+                                   });
+        auto transformed_pressed = Core::HID::TransformToTrigger(latest);
+        CHECK_THAT(transformed_pressed.analog.value, Catch::Matchers::WithinAbs(0.0f, 1e-4f));
+        CHECK(transformed_pressed.pressed.value == false);
+        CHECK(Core::HID::TransformToButton(latest).value == false);
+
+        // Release physical fallback -> logically pressed again (full 1.0 travel)
+        mock_in->Emit("kb_inv_zl", Common::Input::CallbackStatus{
+                                       .type = Common::Input::InputType::Button,
+                                       .button_status = {.value = false},
+                                   });
+        transformed_released = Core::HID::TransformToTrigger(latest);
+        CHECK_THAT(transformed_released.analog.value, Catch::Matchers::WithinAbs(1.0f, 1e-4f));
+        CHECK(transformed_released.pressed.value == true);
+        CHECK(Core::HID::TransformToButton(latest).value == true);
+    }
+
+    SECTION("Released keyboard motion ForceUpdate does not interfere with physical gyro") {
+        active_devices = {
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad1"}, {"port", "0"}},
+        };
+        provider->NotifyRefresh(true);
+
+        mock_in->SetInitialButton("kb_mot_rel", Common::Input::ButtonStatus{.value = false});
+        const std::string kb_mot =
+            Common::ParamPackage{{"engine", MockEngine},
+                                 {"id", "kb_mot_rel"},
+                                 {"emit_btn_force", "1"}}
+                .Serialize();
+        auto motion = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"motion", std::to_string(Settings::NativeMotion::MotionLeft)},
+            {"fallback", kb_mot},
+            {"threshold", "0.025"},
+        });
+        REQUIRE(motion);
+
+        std::vector<bool> button_events;
+        std::vector<float> gyro_x_events;
+        float last_threshold = 0.0f;
+        motion->SetCallback({
+            .on_change =
+                [&](const Common::Input::CallbackStatus& status) {
+                    if (status.type == Common::Input::InputType::Button) {
+                        button_events.push_back(status.button_status.value);
+                    } else if (status.type == Common::Input::InputType::Motion) {
+                        gyro_x_events.push_back(status.motion_status.gyro.x.raw_value);
+                        last_threshold = status.motion_status.gyro.x.properties.threshold;
+                    }
+                },
+        });
+
+        Common::Input::CallbackStatus gyro_sample{.type = Common::Input::InputType::Motion};
+        gyro_sample.motion_status.gyro.x.raw_value = 0.75f;
+        mock_in->Emit("pad1_motion", gyro_sample);
+        CHECK(gyro_x_events == std::vector<float>{0.75f});
+        CHECK_THAT(last_threshold, Catch::Matchers::WithinAbs(0.025f, 1e-5f));
+
+        // 60 Hz ForceUpdate while keyboard motion is released must NOT emit Button{false}
+        motion->ForceUpdate();
+        motion->ForceUpdate();
+        CHECK(button_events.empty());
+
+        // Press and release keyboard motion -> emits true then false once, then stays silent
+        mock_in->Emit("kb_mot_rel", Common::Input::CallbackStatus{
+                                         .type = Common::Input::InputType::Button,
+                                         .button_status = {.value = true},
+                                     });
+        mock_in->Emit("kb_mot_rel", Common::Input::CallbackStatus{
+                                         .type = Common::Input::InputType::Button,
+                                         .button_status = {.value = false},
+                                     });
+        CHECK(button_events == std::vector<bool>{true, false});
+
+        motion->ForceUpdate();
+        CHECK(button_events == std::vector<bool>{true, false});
+    }
+
+    SECTION("AnyInputFactory forwards outer stick offset_x/offset_y and invert_x/invert_y") {
+        active_devices = {
+            Common::ParamPackage{{"engine", MockEngine}, {"guid", "pad1"}, {"port", "0"}},
+        };
+        provider->NotifyRefresh(true);
+
+        auto stick = Common::Input::CreateInputDevice(Common::ParamPackage{
+            {"engine", TestAnyEngine},
+            {"analog", std::to_string(Settings::NativeAnalog::LStick)},
+            {"offset_x", "0.12"},
+            {"offset_y", "-0.08"},
+            {"invert_x", "-"},
+            {"invert_y", "-"},
+        });
+        REQUIRE(stick);
+
+        Common::Input::StickStatus latest{};
+        stick->SetCallback({.on_change = [&](const Common::Input::CallbackStatus& status) {
+            latest = status.stick_status;
+        }});
+
+        Common::Input::CallbackStatus sample{.type = Common::Input::InputType::Stick};
+        sample.stick_status.x.raw_value = 0.5f;
+        sample.stick_status.y.raw_value = 0.3f;
+        sample.stick_status.y.properties.inverted = true;
+        mock_in->Emit("pad1_lstick", sample);
+
+        CHECK_THAT(latest.x.properties.offset, Catch::Matchers::WithinAbs(0.12f, 1e-5f));
+        CHECK_THAT(latest.y.properties.offset, Catch::Matchers::WithinAbs(-0.08f, 1e-5f));
+        CHECK(latest.x.properties.inverted == true);
+        CHECK(latest.y.properties.inverted == false); // toggled from true
+    }
 }

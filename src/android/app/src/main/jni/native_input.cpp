@@ -281,13 +281,16 @@ void Java_io_github_zortos293_lichii_features_input_NativeInput_onDeviceMotionEv
 
 void Java_io_github_zortos293_lichii_features_input_NativeInput_reloadInputDevices(JNIEnv* env,
                                                                            jobject j_obj) {
+    EmulationSession::GetInstance().GetInputSubsystem().RefreshAnyDevices(true);
     EmulationSession::GetInstance().System().HIDCore().ReloadInputDevices();
 }
 
 void Java_io_github_zortos293_lichii_features_input_NativeInput_registerController(JNIEnv* env,
                                                                            jobject j_obj,
                                                                            jobject j_device) {
-    EmulationSession::GetInstance().GetInputSubsystem().GetAndroid()->RegisterController(j_device);
+    auto& input_subsystem = EmulationSession::GetInstance().GetInputSubsystem();
+    input_subsystem.GetAndroid()->RegisterController(j_device);
+    input_subsystem.RefreshAnyDevices(true);
 }
 
 jobjectArray Java_io_github_zortos293_lichii_features_input_NativeInput_getInputDevices(JNIEnv* env,

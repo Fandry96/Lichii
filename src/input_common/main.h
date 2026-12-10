@@ -171,7 +171,7 @@ public:
     void PumpEvents() const;
 
     /// Refreshes the cached controller snapshot for "Any" bindings from the UI/main thread
-    void RefreshAnyDevices() const;
+    void RefreshAnyDevices(bool force = false) const;
 
 private:
     struct Impl;

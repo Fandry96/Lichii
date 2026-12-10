@@ -7,6 +7,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -32,6 +33,10 @@ struct ButtonOptions {
 struct StickOverrides {
     std::optional<float> deadzone;
     std::optional<float> range;
+    std::optional<float> offset_x;
+    std::optional<float> offset_y;
+    bool invert_x{false};
+    bool invert_y{false};
 };
 
 bool IsSafeNonAnyParam(const Common::ParamPackage& param) {
@@ -41,7 +46,7 @@ bool IsSafeNonAnyParam(const Common::ParamPackage& param) {
 float SanitizeAnalogValue(const Common::Input::AnalogStatus& analog) {
     const auto& props = analog.properties;
     float value = std::isnormal(analog.raw_value) ? analog.raw_value : 0.0f;
-    value += props.offset;
+    value -= props.offset;
 
     const float abs_val = std::abs(value);
     if (abs_val <= props.deadzone || props.deadzone >= 1.0f || props.range == 0.0f) {
@@ -110,17 +115,19 @@ float StickActiveScore(const Common::Input::StickStatus& stick,
                        const StickOverrides& overrides) {
     const auto& props_x = stick.x.properties;
     const auto& props_y = stick.y.properties;
+    const float offset_x = overrides.offset_x.value_or(props_x.offset);
+    const float offset_y = overrides.offset_y.value_or(props_y.offset);
     float x = std::isnormal(stick.x.raw_value) ? stick.x.raw_value : 0.0f;
     float y = std::isnormal(stick.y.raw_value) ? stick.y.raw_value : 0.0f;
 
-    x += props_x.offset;
-    y += props_y.offset;
+    x += offset_x;
+    y += offset_y;
 
-    if (std::abs(props_x.offset) < 0.75f) {
-        x /= (x > 0.0f) ? (1.0f + props_x.offset) : (1.0f - props_x.offset);
+    if (std::abs(offset_x) < 0.75f) {
+        x /= (x > 0.0f) ? (1.0f + offset_x) : (1.0f - offset_x);
     }
-    if (std::abs(props_y.offset) < 0.75f) {
-        y /= (y > 0.0f) ? (1.0f + props_y.offset) : (1.0f - props_y.offset);
+    if (std::abs(offset_y) < 0.75f) {
+        y /= (y > 0.0f) ? (1.0f + offset_y) : (1.0f - offset_y);
     }
 
     const float dz_x = overrides.deadzone.value_or(props_x.deadzone);
@@ -147,6 +154,18 @@ Common::Input::StickStatus ApplyStickOverrides(Common::Input::StickStatus stick,
     if (overrides.range.has_value()) {
         stick.x.properties.range = *overrides.range;
         stick.y.properties.range = *overrides.range;
+    }
+    if (overrides.offset_x.has_value()) {
+        stick.x.properties.offset = *overrides.offset_x;
+    }
+    if (overrides.offset_y.has_value()) {
+        stick.y.properties.offset = *overrides.offset_y;
+    }
+    if (overrides.invert_x) {
+        stick.x.properties.inverted = !stick.x.properties.inverted;
+    }
+    if (overrides.invert_y) {
+        stick.y.properties.inverted = !stick.y.properties.inverted;
     }
     return stick;
 }
@@ -185,6 +204,11 @@ std::vector<Common::ParamPackage> CollectControllerParamsFromSnapshot(
     return result;
 }
 
+std::string BuildOutputIdentityKey(const Common::ParamPackage& device) {
+    return device.Get("engine", "") + "|" + device.Get("guid", "") + "|" +
+           std::to_string(device.Get("port", 0)) + "|" + std::to_string(device.Get("pad", 0));
+}
+
 std::string BuildSignature(const std::vector<Common::ParamPackage>& params) {
     std::string sig;
     for (const auto& param : params) {
@@ -198,10 +222,11 @@ class AnyInputDevice final : public Common::Input::InputDevice {
 public:
     AnyInputDevice(std::shared_ptr<AnyDeviceProvider> provider_, AnyKind kind_, int index_,
                    std::string fallback_param_, ButtonOptions button_options_,
-                   StickOverrides stick_overrides_)
+                   StickOverrides stick_overrides_,
+                   std::optional<float> motion_threshold_ = std::nullopt)
         : provider{std::move(provider_)}, kind{kind_}, index{index_},
           fallback_param{std::move(fallback_param_)}, button_options{button_options_},
-          stick_overrides{stick_overrides_} {
+          stick_overrides{stick_overrides_}, motion_threshold{motion_threshold_} {
         // Subscribe before reading the initial snapshot so no refresh between snapshot read
         // and hook registration can be missed; rebuild_mutex serializes any concurrent delivery.
         if (provider) {
@@ -398,6 +423,8 @@ private:
                                    .range = 1.0f,
                                    .inverted = button_options.inverted},
                 };
+            } else if (button_options.inverted) {
+                combined.analog.properties.inverted = !combined.analog.properties.inverted;
             }
             combined.pressed = MakeButtonStatus(combined_pressed);
             return Common::Input::CallbackStatus{
@@ -446,6 +473,19 @@ private:
             .type = Common::Input::InputType::Stick,
             .stick_status = ApplyStickOverrides(best, stick_overrides),
         };
+    }
+
+    Common::Input::MotionStatus ApplyMotionOverrides(Common::Input::MotionStatus motion) const {
+        if (motion_threshold.has_value()) {
+            const float threshold = *motion_threshold;
+            motion.accel.x.properties.threshold = threshold;
+            motion.accel.y.properties.threshold = threshold;
+            motion.accel.z.properties.threshold = threshold;
+            motion.gyro.x.properties.threshold = threshold;
+            motion.gyro.y.properties.threshold = threshold;
+            motion.gyro.z.properties.threshold = threshold;
+        }
+        return motion;
     }
 
     void EmitOrdered(u64 seq, const Common::Input::CallbackStatus& status) {
@@ -602,7 +642,7 @@ private:
                     !keyboard_motion_active) {
                     status_to_emit = Common::Input::CallbackStatus{
                         .type = Common::Input::InputType::Motion,
-                        .motion_status = {},
+                        .motion_status = ApplyMotionOverrides(Common::Input::MotionStatus{}),
                     };
                     seq = ++emit_sequence;
                 }
@@ -727,15 +767,28 @@ private:
             }
             case AnyKind::Motion: {
                 if (status.type == Common::Input::InputType::Button) {
+                    const bool was_active = keyboard_motion_active;
                     entry.pressed = CallbackToPressed(status);
                     keyboard_motion_active = std::any_of(
                         sources.begin(), sources.end(),
                         [](const SourceEntry& s) { return s.pressed; });
-                    if (entry.pressed) {
-                        ++keyboard_motion_emit_count;
+                    if (keyboard_motion_active) {
+                        if (entry.pressed) {
+                            ++keyboard_motion_emit_count;
+                            to_emit = status;
+                            seq = ++emit_sequence;
+                        } else {
+                            return;
+                        }
+                    } else if (was_active) {
+                        to_emit = Common::Input::CallbackStatus{
+                            .type = Common::Input::InputType::Button,
+                            .button_status = {.value = false},
+                        };
+                        seq = ++emit_sequence;
+                    } else {
+                        return;
                     }
-                    to_emit = status;
-                    seq = ++emit_sequence;
                 } else if (status.type == Common::Input::InputType::Motion) {
                     entry.has_motion = true;
                     if (keyboard_motion_active) {
@@ -753,7 +806,10 @@ private:
                     } else {
                         return;
                     }
-                    to_emit = status;
+                    to_emit = Common::Input::CallbackStatus{
+                        .type = Common::Input::InputType::Motion,
+                        .motion_status = ApplyMotionOverrides(status.motion_status),
+                    };
                     seq = ++emit_sequence;
                 } else {
                     return;
@@ -774,6 +830,7 @@ private:
     std::string fallback_param;
     ButtonOptions button_options{};
     StickOverrides stick_overrides{};
+    std::optional<float> motion_threshold;
 
     std::mutex rebuild_mutex;
     mutable std::mutex state_mutex;
@@ -860,11 +917,15 @@ public:
 private:
     void RefreshFromSnapshotLocked() {
         std::vector<Common::ParamPackage> controller_devices;
+        std::unordered_set<std::string> seen_output_keys;
         if (provider) {
             if (const auto snap = provider->GetSnapshot()) {
                 controller_devices.reserve(snap->size());
                 for (const auto& entry : *snap) {
-                    if (IsSafeNonAnyParam(entry.device_param)) {
+                    if (!IsSafeNonAnyParam(entry.device_param)) {
+                        continue;
+                    }
+                    if (seen_output_keys.insert(BuildOutputIdentityKey(entry.device_param)).second) {
                         controller_devices.push_back(entry.device_param);
                     }
                 }
@@ -917,17 +978,30 @@ std::unique_ptr<Common::Input::InputDevice> AnyInputFactory::Create(
     if (params.Has("analog")) {
         StickOverrides overrides{};
         if (params.Has("deadzone")) {
-            overrides.deadzone = params.Get("deadzone", 0.15f);
+            overrides.deadzone = std::clamp(params.Get("deadzone", 0.15f), 0.0f, 1.0f);
         }
         if (params.Has("range")) {
-            overrides.range = params.Get("range", 0.95f);
+            overrides.range = std::clamp(params.Get("range", 0.95f), 0.25f, 1.50f);
         }
+        if (params.Has("offset_x")) {
+            overrides.offset_x = std::clamp(params.Get("offset_x", 0.0f), -1.0f, 1.0f);
+        }
+        if (params.Has("offset_y")) {
+            overrides.offset_y = std::clamp(params.Get("offset_y", 0.0f), -1.0f, 1.0f);
+        }
+        overrides.invert_x = params.Get("invert_x", "+") == "-";
+        overrides.invert_y = params.Get("invert_y", "+") == "-";
         return std::make_unique<AnyInputDevice>(provider, AnyKind::Stick, params.Get("analog", 0),
                                                 fallback, ButtonOptions{}, overrides);
     }
     if (params.Has("motion")) {
+        std::optional<float> motion_threshold;
+        if (params.Has("threshold")) {
+            motion_threshold = std::clamp(params.Get("threshold", 0.007f), 0.0f, 1.0f);
+        }
         return std::make_unique<AnyInputDevice>(provider, AnyKind::Motion, params.Get("motion", 0),
-                                                fallback, ButtonOptions{}, StickOverrides{});
+                                                fallback, ButtonOptions{}, StickOverrides{},
+                                                motion_threshold);
     }
 
     return std::make_unique<Common::Input::InputDevice>();
