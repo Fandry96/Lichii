@@ -92,6 +92,7 @@
 #include "video_core/shader_warm/shader_warm_builder.h"
 #include "video_core/surface.h"
 #include "video_core/vulkan_common/push_descriptor_policy.h"
+#include "video_core/vulkan_common/shader_float16_policy.h"
 #include "video_core/vulkan_common/vk_enum_string_helper.h"
 #include "video_core/vulkan_common/vulkan_device.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
@@ -739,23 +740,27 @@ PipelineCache::PipelineCache(Tegra::MaxwellDeviceMemoryManager& device_memory_,
         LOG_INFO(Render_Vulkan, "No formatless storage image reads: typeless reads declare the "
                                 "format of the image bound at translation");
     }
-    const auto guest_float16 = [&]() {
-        if (device.IsFloat16Supported()) {
-            return true;
-        }
-        if (device.IsHostFloat16Supported() &&
-            device.GetDriverID() == VK_DRIVER_ID_NVIDIA_PROPRIETARY &&
-            Settings::CurrentProgramIsSwitch2()) {
-            const char* env = std::getenv("EDEN_NX2_NVIDIA_FP16");
-            if (env != nullptr && env[0] == '1') {
-                LOG_INFO(Render_Vulkan,
-                         "Enabling experimental native shaderFloat16 for Switch 2 on NVIDIA "
-                         "Ampere+ (EDEN_NX2_NVIDIA_FP16=1)");
-                return true;
-            }
-        }
-        return false;
-    }();
+    const auto allow_float16_env = InspectAllowFloat16Env(std::getenv("EDEN_NX2_ALLOW_FLOAT16"));
+    const auto nvidia_nx2_fp16_env = InspectAllowFloat16Env(std::getenv("EDEN_NX2_NVIDIA_FP16"));
+    if (nvidia_nx2_fp16_env.state == AllowFloat16EnvState::Invalid) {
+        LOG_WARNING(Render_Vulkan, "Ignoring unrecognized EDEN_NX2_NVIDIA_FP16={}",
+                    nvidia_nx2_fp16_env.raw);
+    }
+    const auto guest_float16_decision = ResolvePipelineGuestFloat16({
+        .device_guest_float16 = device.IsFloat16Supported(),
+        .device_host_float16 = device.IsHostFloat16Supported(),
+        .nvidia_proprietary = driver_id == VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+        .is_switch2 = Settings::CurrentProgramIsSwitch2(),
+        .mode = Settings::values.shader_float16_mode.GetValue(),
+        .env_allow = allow_float16_env.AsOptional(),
+        .env_nvidia_nx2_fp16 = nvidia_nx2_fp16_env.AsOptional().value_or(false),
+    });
+    const bool guest_float16 = guest_float16_decision.guest_float16;
+    if (guest_float16_decision.enabled_by_nvidia_nx2_fp16) {
+        LOG_INFO(Render_Vulkan,
+                 "Enabling experimental native shaderFloat16 for Switch 2 on NVIDIA "
+                 "Ampere+ (EDEN_NX2_NVIDIA_FP16=1)");
+    }
     profile = Shader::Profile{
         .supported_spirv = device.SupportedSpirvVersion(),
         .unified_descriptor_binding = true,
@@ -2636,7 +2641,7 @@ void PipelineCache::PrecacheShaders(u64 title_id, std::stop_token stop_loading,
         return ShaderWarm::CurrentWarmStamp(warm_file, entries, device.GetDriverVersion(),
                                             device.GetDeviceID(), CACHE_VERSION,
                                             WarmVariant(persisted, device,
-                                                        device.IsFloat16Supported()));
+                                                        host_info.support_float16));
     };
     // Compute programs of the precache file, unless a matching marker says they were built.
     size_t file_entries = 0;
