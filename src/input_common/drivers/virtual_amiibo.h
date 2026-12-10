@@ -52,6 +52,9 @@ public:
                                            Common::Input::MifareRequest& out_data) override;
     Common::Input::NfcState WriteMifareData(const PadIdentifier& identifier_,
                                             const Common::Input::MifareRequest& data) override;
+    Common::Input::NfcState WriteMifareData(
+        const PadIdentifier& identifier_,
+        std::span<const Common::Input::MifareData> commands) override;
 
     State GetCurrentState() const;
 
