@@ -137,12 +137,52 @@ TEST_CASE("NfcDevice ReadMifare and WriteMifare handle 18-block Creation Crystal
         CHECK(verify_out[i].data == write_params[i].data);
     }
 
-    // Verify full 16-byte writes persisted to the .sky file on disk.
+    // Verify full 16-byte writes persisted to the .sky file on disk with no leftover temp files.
     const auto persisted = ReadFileBytes(crystal_path);
     REQUIRE(persisted.size() == kMifare1kSize);
     for (std::size_t i = 0; i < kBatchBlocks; ++i) {
         CHECK(std::memcmp(persisted.data() + (i + 4) * kBlockSize, write_params[i].data.data(),
                           kBlockSize) == 0);
+    }
+    for (const auto& entry : std::filesystem::directory_iterator(temp.Path())) {
+        CHECK(entry.path() == crystal_path);
+    }
+
+    // 2b. Sparse >16 ReadMifare preserves exact output indices around MifareCmd::None holes.
+    constexpr std::size_t kSparseCount = 19;
+    std::vector<Service::NFC::MifareReadBlockParameter> sparse_params(kSparseCount);
+    for (std::size_t i = 0; i < kSparseCount; ++i) {
+        sparse_params[i].sector_key.unknown = 1;
+        if (i == 2 || i == 17) {
+            sparse_params[i].sector_key.command = Service::NFC::MifareCmd::None;
+            continue;
+        }
+        sparse_params[i].sector_number = static_cast<u8>(i + 4);
+        sparse_params[i].sector_key.command = Service::NFC::MifareCmd::Read;
+    }
+    std::vector<Service::NFC::MifareReadBlockData> sparse_out(kSparseCount);
+    REQUIRE(device.ReadMifare(sparse_params, sparse_out).IsSuccess());
+    CHECK(sparse_out[2].sector_number == 0);
+    CHECK(sparse_out[17].sector_number == 0);
+    CHECK(sparse_out[18].sector_number == static_cast<u8>(18 + 4));
+    CHECK(std::memcmp(sparse_out[18].data.data(), persisted.data() + (18 + 4) * kBlockSize,
+                      kBlockSize) == 0);
+
+    // 2c. Multi-batch (>16) WriteMifare with an invalid later block fails atomically without
+    // modifying earlier blocks in memory or on disk.
+    std::vector<Service::NFC::MifareWriteBlockParameter> atomic_fail_params(kBatchBlocks);
+    for (std::size_t i = 0; i < kBatchBlocks; ++i) {
+        atomic_fail_params[i].sector_number = (i == kBatchBlocks - 1) ? 64 : static_cast<u8>(i + 4);
+        atomic_fail_params[i].sector_key.command = Service::NFC::MifareCmd::Write;
+        atomic_fail_params[i].sector_key.unknown = 1;
+        atomic_fail_params[i].data.fill(0xCC);
+    }
+    CHECK(device.WriteMifare(atomic_fail_params) == Service::NFC::ResultMifareError288);
+    CHECK(ReadFileBytes(crystal_path) == persisted);
+    std::vector<Service::NFC::MifareReadBlockData> after_fail_out(kBatchBlocks);
+    REQUIRE(device.ReadMifare(read_params, after_fail_out).IsSuccess());
+    for (std::size_t i = 0; i < kBatchBlocks; ++i) {
+        CHECK(after_fail_out[i].data == write_params[i].data);
     }
 
     // 3. Reject empty, oversized (> MaxMifareCommands), and short output buffers.
