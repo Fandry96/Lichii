@@ -4,6 +4,8 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstring>
+#include <tuple>
 
 #include "common/input.h"
 #include "common/logging.h"
@@ -247,32 +249,73 @@ Common::Input::DriverResult NfcProtocol::WriteMifare(
     std::span<const MifareWriteChunk> write_request) {
     LOG_DEBUG(Input, "Write mifare");
     ScopedSetBlocking sb(this);
-    Common::Input::DriverResult result{Common::Input::DriverResult::Success};
-    TagFoundData tag_data{};
-    MifareUUID tag_uuid{};
 
-    if (result == Common::Input::DriverResult::Success) {
-        result = IsTagInRange(tag_data, 7);
-    }
-    if (result == Common::Input::DriverResult::Success) {
-        memcpy(tag_uuid.data(), tag_data.uuid.data(), sizeof(MifareUUID));
-        result = WriteMifareData(tag_uuid, write_request);
-    }
-    if (result == Common::Input::DriverResult::Success) {
+    constexpr std::size_t MaxChunksPerBatch =
+        std::tuple_size_v<decltype(MifareWritePackage::data_chunks)>;
+
+    const auto reset_polling_for_next_write = [this]() -> Common::Input::DriverResult {
         MCUCommandResponse output{};
-        result = SendStopPollingRequest(output);
-    }
-    if (result == Common::Input::DriverResult::Success) {
+        auto result = SendStopPollingRequest(output);
+        if (result != Common::Input::DriverResult::Success) {
+            return result;
+        }
         result = WaitUntilNfcIs(NFCStatus::Ready);
-    }
-    if (result == Common::Input::DriverResult::Success) {
-        MCUCommandResponse output{};
+        if (result != Common::Input::DriverResult::Success) {
+            return result;
+        }
         result = SendStartPollingRequest(output, true);
+        if (result != Common::Input::DriverResult::Success) {
+            return result;
+        }
+        return WaitUntilNfcIs(NFCStatus::WriteReady);
+    };
+
+    if (write_request.empty()) {
+        TagFoundData tag_data{};
+        auto result = IsTagInRange(tag_data, 7);
+        if (result != Common::Input::DriverResult::Success) {
+            return result;
+        }
+        return reset_polling_for_next_write();
     }
-    if (result == Common::Input::DriverResult::Success) {
-        result = WaitUntilNfcIs(NFCStatus::WriteReady);
+
+    MifareUUID pinned_uuid{};
+    TagUUID pinned_tag_uuid{};
+    u8 pinned_uuid_size{};
+
+    for (std::size_t offset = 0; offset < write_request.size(); offset += MaxChunksPerBatch) {
+        TagFoundData tag_data{};
+        auto result = IsTagInRange(tag_data, 7);
+        if (result != Common::Input::DriverResult::Success) {
+            return result;
+        }
+
+        MifareUUID batch_uuid{};
+        std::memcpy(batch_uuid.data(), tag_data.uuid.data(), sizeof(MifareUUID));
+
+        if (offset == 0) {
+            pinned_uuid = batch_uuid;
+            pinned_tag_uuid = tag_data.uuid;
+            pinned_uuid_size = tag_data.uuid_size;
+        } else if (tag_data.uuid_size != pinned_uuid_size || batch_uuid != pinned_uuid ||
+                   tag_data.uuid != pinned_tag_uuid) {
+            return Common::Input::DriverResult::ErrorWritingData;
+        }
+
+        const auto batch = write_request.subspan(
+            offset, (std::min)(MaxChunksPerBatch, write_request.size() - offset));
+        result = WriteMifareData(batch_uuid, batch);
+        if (result != Common::Input::DriverResult::Success) {
+            return result;
+        }
+
+        result = reset_polling_for_next_write();
+        if (result != Common::Input::DriverResult::Success) {
+            return result;
+        }
     }
-    return result;
+
+    return Common::Input::DriverResult::Success;
 }
 
 bool NfcProtocol::HasAmiibo() {

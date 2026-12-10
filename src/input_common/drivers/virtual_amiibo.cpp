@@ -109,8 +109,23 @@ bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
     }
 #else
     struct stat target_stat{};
-    const mode_t target_mode =
-        (::stat(target_path.c_str(), &target_stat) == 0) ? (target_stat.st_mode & 0777) : 0644;
+    const bool had_target = (::stat(target_path.c_str(), &target_stat) == 0);
+    if (had_target) {
+        // Reject read-only files (including when running as root in CI containers where open()
+        // bypasses 0444 mode bits) without truncating existing writable targets.
+        if ((target_stat.st_mode & 0222) == 0) {
+            return false;
+        }
+        int check_fd = -1;
+        do {
+            check_fd = ::open(target_path.c_str(), O_WRONLY);
+        } while (check_fd < 0 && errno == EINTR);
+        if (check_fd < 0) {
+            return false;
+        }
+        ::close(check_fd);
+    }
+    const mode_t target_mode = had_target ? (target_stat.st_mode & 0777) : 0644;
 
     int fd = -1;
     for (int attempt = 0; attempt < MaxCreateAttempts; ++attempt) {
