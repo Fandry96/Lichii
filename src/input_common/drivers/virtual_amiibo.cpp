@@ -91,7 +91,7 @@ Common::Input::NfcState VirtualAmiibo::WriteNfcData(
         return Common::Input::NfcState::WriteFailed;
     }
 
-    if (!nfc_file.Write(data)) {
+    if (nfc_file.Write(data) != data.size() || !nfc_file.Flush()) {
         LOG_ERROR(Service_NFP, "Error writing to file");
         return Common::Input::NfcState::WriteFailed;
     }
@@ -144,23 +144,39 @@ Common::Input::NfcState VirtualAmiibo::WriteMifareData(
         return Common::Input::NfcState::InvalidTagType;
     }
 
+    constexpr std::size_t BlockSize = sizeof(Common::Input::MifareData::data);
+    const std::size_t block_count = nfc_data.size() / BlockSize;
+    std::vector<u8> updated = nfc_data;
+
     for (std::size_t i = 0; i < request.data.size(); i++) {
         if (request.data[i].command == 0) {
             continue;
         }
 
-        const std::size_t sector_index =
-            request.data[i].sector * sizeof(Common::Input::MifareData::data);
-
-        if (nfc_data.size() < sector_index + sizeof(Common::Input::MifareData::data)) {
+        if (static_cast<std::size_t>(request.data[i].sector) >= block_count) {
             return Common::Input::NfcState::WriteFailed;
         }
 
+        const std::size_t sector_index = static_cast<std::size_t>(request.data[i].sector) * BlockSize;
+
         // Ignore the sector key as we don't support it
-        memcpy(nfc_data.data() + sector_index, request.data[i].data.data(),
-               sizeof(Common::Input::MifareData::data));
+        memcpy(updated.data() + sector_index, request.data[i].data.data(), BlockSize);
     }
 
+    if (!file_path.empty()) {
+        const Common::FS::IOFile nfc_file{file_path, Common::FS::FileAccessMode::ReadWrite,
+                                          Common::FS::FileType::BinaryFile};
+        if (!nfc_file.IsOpen()) {
+            LOG_ERROR(Core, "Could not open the MIFARE file for writing");
+            return Common::Input::NfcState::WriteFailed;
+        }
+        if (nfc_file.Write(updated) != updated.size() || !nfc_file.Flush()) {
+            LOG_ERROR(Service_NFC, "Error writing MIFARE data to file");
+            return Common::Input::NfcState::WriteFailed;
+        }
+    }
+
+    nfc_data = std::move(updated);
     return Common::Input::NfcState::Success;
 }
 
@@ -201,11 +217,15 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(const std::string& filename) {
         return Info::NotAnAmiibo;
     }
 
-    file_path = filename;
-    return LoadAmiibo(data);
+    return LoadAmiiboData(data, filename);
 }
 
 VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(std::span<u8> data) {
+    return LoadAmiiboData(data, {});
+}
+
+VirtualAmiibo::Info VirtualAmiibo::LoadAmiiboData(std::span<u8> data,
+                                                  const std::string& next_file_path) {
     if (state != State::WaitingForAmiibo) {
         return Info::WrongDeviceState;
     }
@@ -227,6 +247,7 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiibo(std::span<u8> data) {
         return Info::NotAnAmiibo;
     }
 
+    file_path = next_file_path;
     status.uuid = {};
     status.protocol = 1;
     state = State::TagNearby;

@@ -6564,7 +6564,8 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     }
 }
 
-static const QString AmiiboFilePatterns = QStringLiteral("*.bin *.BIN *.nfc *.NFC");
+static const QString AmiiboFilePatterns =
+    QStringLiteral("*.bin *.BIN *.nfc *.NFC *.dump *.DUMP *.sky *.SKY");
 
 void MainWindow::OnLoadAmiibo() {
     if (QtCommon::emu_thread == nullptr || !QtCommon::emu_thread->IsRunning() ||
@@ -6586,7 +6587,8 @@ void MainWindow::OnLoadAmiibo() {
     }
 
     is_amiibo_file_select_active = true;
-    const QString file_filter = tr("Raw amiibo images (%1);;All Files (*)").arg(AmiiboFilePatterns);
+    const QString file_filter =
+        tr("Raw amiibo and MIFARE images (%1);;All Files (*)").arg(AmiiboFilePatterns);
     const QString filename =
         QtCommon::FilePicker::ChooseOpenFile(this, tr("Load Amiibo"), {}, file_filter);
     is_amiibo_file_select_active = false;
@@ -6633,9 +6635,10 @@ void MainWindow::LoadAmiibo(const QString& filename) {
 
     switch (virtual_amiibo->LoadAmiibo(filename.toStdString())) {
     case InputCommon::VirtualAmiibo::Info::NotAnAmiibo:
-        QMessageBox::warning(this, title,
-                             tr("Select a raw amiibo image (532, 540 or 572 bytes). "
-                                "Text-based NFC files are not supported."));
+        QMessageBox::warning(
+            this, title,
+            tr("Select a raw amiibo image (532, 540 or 572 bytes) or MIFARE 1K image (1024 bytes). "
+               "Text-based NFC files are not supported."));
         break;
     case InputCommon::VirtualAmiibo::Info::UnableToLoad:
         QMessageBox::warning(this, title, tr("The selected file could not be opened"));
