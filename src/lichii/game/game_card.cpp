@@ -9,6 +9,7 @@
 #include "lichii/game/artwork_image.h"
 #include "lichii/game/folder_badge.h"
 #include "lichii/game/game_card.h"
+#include "lichii/game/wireless_badge.h"
 #include "lichii/spotlight/nextendo_live.h"
 #include "lichii/spotlight/theme.h"
 #include "qt_common/config/uisettings.h"
@@ -127,6 +128,20 @@ QRect GameCard::OnlineBadgeRect(const QRect& tile, u64 program_id, bool favorite
     return {QPoint(tile.right() - 12 - (favorite ? 22 : 0) - size.width(), tile.top() + 12), size};
 }
 
+QRect GameCard::WirelessBadgeRect(const QRect& tile, const QRect& online, bool favorite,
+                                  bool local_wireless) const {
+    if (!local_wireless || icon_size < 60) {
+        return {};
+    }
+    const int size = WirelessBadge::Height;
+    const int x = online.isEmpty() ? tile.right() - 12 - (favorite ? 22 : 0) - size
+                                   : online.left() - 6 - size;
+    if (x < tile.left() + 8) {
+        return {};
+    }
+    return {x, tile.top() + 12, size, size};
+}
+
 QRect GameCard::FolderBadgeRect(const QRect& cell, const QModelIndex& index, bool hover) const {
     const QString name = FolderBadge::Name(index);
     if (name.isEmpty()) {
@@ -150,8 +165,13 @@ QRect GameCard::FolderBadgeRect(const QRect& cell, const QModelIndex& index, boo
 QString GameCard::ToolTip(const QPoint& point, const QRect& cell, const QModelIndex& index) const {
     const auto program_id = index.data(GameListItemPath::ProgramIdRole).toULongLong();
     const bool favorite = program_id != 0 && UISettings::values.favorited_ids.contains(program_id);
-    if (OnlineBadgeRect(CardRect(cell), program_id, favorite).contains(point)) {
+    const QRect tile = CardRect(cell);
+    const QRect online = OnlineBadgeRect(tile, program_id, favorite);
+    if (online.contains(point)) {
         return Spotlight::OnlineBadgeToolTip(program_id);
+    }
+    if (WirelessBadgeRect(tile, online, favorite, WirelessBadge::Shown(index)).contains(point)) {
+        return WirelessBadge::ToolTip();
     }
     if (FolderBadgeRect(cell, index, true).contains(point)) {
         return FolderBadge::ToolTip(index);
@@ -235,6 +255,8 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
     }
     const QRect online = OnlineBadgeRect(tile, program_id, favorite);
     PaintOnlineBadge(*painter, online, program_id);
+    const QRect wireless = WirelessBadgeRect(tile, online, favorite, WirelessBadge::Shown(index));
+    WirelessBadge::Paint(*painter, wireless);
     FolderBadge::Paint(*painter, FolderBadgeRect(option.rect, index, hover),
                        FolderBadge::Name(index));
     painter->setFont(Font(12));
@@ -248,8 +270,10 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
 
     if (hover && icon_size >= 60) {
         painter->setFont(Font(12, 600));
-        const int max_width =
-            (online.isEmpty() ? tile.right() - 9 : online.left() - 6) - tile.x() - 30;
+        const int right_edge = !wireless.isEmpty() ? wireless.left() - 6
+                               : !online.isEmpty() ? online.left() - 6
+                                                   : tile.right() - 9;
+        const int max_width = std::max(0, right_edge - tile.x() - 30);
         const QString label = painter->fontMetrics().elidedText(title, Qt::ElideRight, max_width);
         const QRect title_pill(tile.x() + 10, tile.y() + 10,
                                painter->fontMetrics().horizontalAdvance(label) + 20, 26);

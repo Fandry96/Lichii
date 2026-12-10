@@ -33,6 +33,7 @@
 #include "core/crypto/xts_encryption_layer.h"
 #include "core/file_sys/card_image.h"
 #include "core/file_sys/content_archive.h"
+#include "core/file_sys/control_metadata.h"
 #include "core/file_sys/decrypted_nca.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fssystem/fssystem_aes_ctr_counter_extended_storage.h"
@@ -2134,6 +2135,44 @@ TEST_CASE("NAND install of a card image with only its base game reports the base
     CHECK(ContentManager::InstallContainer(nand.cache, file, &VfsRawCopy) ==
           ContentManager::InstallResult::BaseInstallAttempted);
     CHECK_FALSE(nand.cache.HasEntry(Base, ContentRecordType::Meta));
+}
+
+TEST_CASE("NACP detects local wireless communication IDs", "[core][file_sys][nacp]") {
+    static_assert(offsetof(RawNACP, local_communication) == 0x30B0);
+
+    SECTION("All-zero local communication IDs report false") {
+        const NACP nacp;
+        CHECK_FALSE(nacp.HasLocalCommunication());
+    }
+
+    SECTION("Non-zero ID in slot 0 reports true") {
+        std::vector<u8> bytes(sizeof(RawNACP), 0);
+        Put<u64_le>(bytes, 0x30B0, 0x0100152000022000ULL);
+        const NACP nacp{MakeFile(std::move(bytes))};
+        CHECK(nacp.HasLocalCommunication());
+    }
+
+    SECTION("Non-zero ID in slot 7 reports true") {
+        std::vector<u8> bytes(sizeof(RawNACP), 0);
+        Put<u64_le>(bytes, 0x30B0 + 7 * sizeof(u64_le), 0x01006A800016E000ULL);
+        const NACP nacp{MakeFile(std::move(bytes))};
+        CHECK(nacp.HasLocalCommunication());
+    }
+
+    SECTION("Uninitialized sentinel IDs report false") {
+        std::vector<u8> bytes(sizeof(RawNACP), 0);
+        for (size_t i = 0; i < 8; ++i) {
+            Put<u64_le>(bytes, 0x30B0 + i * sizeof(u64_le), std::numeric_limits<u64>::max());
+        }
+        const NACP nacp{MakeFile(std::move(bytes))};
+        CHECK_FALSE(nacp.HasLocalCommunication());
+    }
+
+    SECTION("Truncated NACP file shorter than local_communication offset reports false") {
+        std::vector<u8> bytes(0x1000, 0x55);
+        const NACP nacp{MakeFile(std::move(bytes))};
+        CHECK_FALSE(nacp.HasLocalCommunication());
+    }
 }
 
 } // namespace

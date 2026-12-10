@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstring>
@@ -214,6 +215,12 @@ u32 NACP::GetParentalControlFlag() const {
 
 const std::array<u8, 0x20>& NACP::GetRatingAge() const {
     return raw.rating_age;
+}
+
+bool NACP::HasLocalCommunication() const {
+    return std::ranges::any_of(raw.local_communication, [](u64 id) {
+        return id != 0 && id != std::numeric_limits<u64>::max();
+    });
 }
 
 std::vector<u8> NACP::GetRawBytes() const {

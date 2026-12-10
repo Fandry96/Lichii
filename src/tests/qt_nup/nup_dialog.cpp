@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <QDataStream>
 #include <QFile>
 #include <QLineEdit>
 #include <QTemporaryDir>
@@ -8,6 +9,7 @@
 #include <QtEndian>
 
 #include "lichii/nup_dialogs.h"
+#include "qt_common/game_list/scan_cache.h"
 
 namespace {
 
@@ -42,6 +44,7 @@ private slots:
     void renamePreservesBuildIds();
     void publisherEdits_data();
     void publisherEdits();
+    void scanCacheLocalWirelessRoundTrip();
 };
 
 void NupDialogTest::renamePreservesBuildIds() {
@@ -124,6 +127,51 @@ void NupDialogTest::publisherEdits() {
         QCOMPARE(ReadRecord(path, 0, 0x0007), ReadRecord(fixture, 0, 0x0007));
         QCOMPARE(ReadRecord(path, 1, 0x0007), ReadRecord(fixture, 1, 0x0007));
     }
+}
+
+void NupDialogTest::scanCacheLocalWirelessRoundTrip() {
+    QTemporaryDir temp;
+    QVERIFY(temp.isValid());
+    const QString cache_path = temp.filePath(QStringLiteral("scan.v1"));
+
+    GameListScanCache::Row wireless_row;
+    wireless_row.path = QStringLiteral("/games/kart.nsp");
+    wireless_row.name = QStringLiteral("Kart");
+    wireless_row.program_id = 0x0100152000022000ULL;
+    wireless_row.switch2 = false;
+    wireless_row.local_wireless = true;
+
+    GameListScanCache::Row single_row;
+    single_row.path = QStringLiteral("/games/solo.nsp");
+    single_row.name = QStringLiteral("Solo");
+    single_row.program_id = 0x0100000000010000ULL;
+    single_row.switch2 = true;
+    single_row.local_wireless = false;
+
+    GameListScanCache::Source source;
+    source.path = QStringLiteral("/games");
+    source.installed_rows = {wireless_row, single_row};
+
+    GameListScanCache::Cache saved;
+    saved.sources = {source};
+    QVERIFY(saved.Save(cache_path));
+
+    const auto loaded = GameListScanCache::Cache::Load(cache_path);
+    QCOMPARE(loaded, saved);
+    QCOMPARE(loaded.sources.size(), 1);
+    QCOMPARE(loaded.sources[0].installed_rows.size(), 2);
+    QVERIFY(loaded.sources[0].installed_rows[0].local_wireless);
+    QVERIFY(!loaded.sources[0].installed_rows[1].local_wireless);
+
+    // An older v5 cache header must be cleanly rejected so existing libraries rescan.
+    const QString stale_path = temp.filePath(QStringLiteral("stale.v1"));
+    QFile stale(stale_path);
+    QVERIFY(stale.open(QIODevice::WriteOnly));
+    QDataStream out(&stale);
+    out.setVersion(QDataStream::Qt_6_0);
+    out << quint32{0x4c58474c} << quint32{5};
+    stale.close();
+    QVERIFY(GameListScanCache::Cache::Load(stale_path).sources.isEmpty());
 }
 
 } // namespace

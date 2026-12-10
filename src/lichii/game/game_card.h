@@ -28,6 +28,9 @@ public:
     bool HitTest(const QPoint& point, const QRect& cell) const;
     /// The Nextendo player pill in the tile's top-right corner; empty when it shows none.
     QRect OnlineBadgeRect(const QRect& tile, u64 program_id, bool favorite) const;
+    /// The local wireless (LDN) pill in the tile's top-right corner; empty when it shows none.
+    QRect WirelessBadgeRect(const QRect& tile, const QRect& online, bool favorite,
+                            bool local_wireless) const;
     /// The library folder badge: on the artwork of large tiles, in a row below smaller ones. Empty
     /// when the game shows no folder or the badge does not fit.
     QRect FolderBadgeRect(const QRect& cell, const QModelIndex& index, bool hover) const;

@@ -201,6 +201,7 @@ add_executable(lichii
     game/game_tree.h game/game_tree.cpp
     game/game_card.h game/game_card.cpp
     game/folder_badge.h game/folder_badge.cpp
+    game/wireless_badge.h game/wireless_badge.cpp
     game/search_field.h game/search_field.cpp
 
     hotkeys.cpp

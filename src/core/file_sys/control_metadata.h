@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <string>
 #include <vector>
 #include "common/common_funcs.h"
@@ -262,6 +263,8 @@ struct RawNACP {
     std::array<u8, 0x400> platform_specific_region;
 };
 static_assert(sizeof(RawNACP) == 0x4000, "RawNACP has incorrect size.");
+static_assert(offsetof(RawNACP, local_communication) == 0x30B0,
+              "RawNACP::local_communication has incorrect offset.");
 
 extern const std::array<const char*, size_t(Language::Count)> LANGUAGE_NAMES;
 
@@ -288,6 +291,7 @@ public:
     [[nodiscard]] u64 GetDeviceSaveDataSize() const;
     [[nodiscard]] u32 GetParentalControlFlag() const;
     [[nodiscard]] const std::array<u8, 0x20>& GetRatingAge() const;
+    [[nodiscard]] bool HasLocalCommunication() const;
 
     RawNACP raw{};
     std::vector<LanguageEntry> language_entries;

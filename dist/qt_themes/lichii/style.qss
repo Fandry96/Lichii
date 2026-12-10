@@ -61,6 +61,14 @@ QLabel[spotlightPlatform="true"] {
     padding: 0 10px;
 }
 
+QLabel[spotlightTag="true"] {
+    color: @textSoft@;
+    background: @fill@;
+    border: 1px solid @stroke@;
+    border-radius: 12px;
+    padding: 0 10px;
+}
+
 QToolButton[spotlightView="true"] {
     background: transparent;
     border: 1px solid transparent;

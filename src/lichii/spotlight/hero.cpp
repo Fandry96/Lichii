@@ -86,7 +86,8 @@ private:
 
 Hero::Hero(QWidget* parent)
     : QWidget(parent), details(new QWidget(this)), platform(new QLabel(this)),
-      playtime(new QLabel(this)), version(new QLabel(this)), online(new NextendoGameLine(this)),
+      local_wireless(new QLabel(this)), playtime(new QLabel(this)), version(new QLabel(this)),
+      online(new NextendoGameLine(this)),
       title(new QLabel(this)),
       play(new PillButton(tr("Play"), QStringLiteral("play-fill"), PillButton::Kind::Accent, 44,
                           this)),
@@ -111,6 +112,13 @@ Hero::Hero(QWidget* parent)
     platform->setFixedHeight(24);
     platform->setProperty("spotlightPlatform", true);
     metadata->addWidget(platform);
+    local_wireless->setFont(Font(12, 600));
+    local_wireless->setAlignment(Qt::AlignCenter);
+    local_wireless->setFixedHeight(24);
+    local_wireless->setProperty("spotlightTag", true);
+    local_wireless->setText(tr("Local wireless"));
+    local_wireless->setToolTip(tr("Supports local wireless multiplayer (LDN)"));
+    metadata->addWidget(local_wireless);
     playtime->setFont(Font(14));
     playtime->setProperty("spotlightInk", QStringLiteral("soft"));
     metadata->addWidget(playtime);
@@ -151,11 +159,12 @@ Hero::Hero(QWidget* parent)
 }
 
 void Hero::SetGame(const QString& name, Lichii::LibraryPlatform console, u64 seconds,
-                   u64 program_id, const QString& game_version) {
+                   u64 program_id, const QString& game_version, bool has_local_wireless) {
     online->SetProgramId(program_id);
     using enum Lichii::LibraryPlatform;
     platform->setText(console == Switch2 ? tr("Switch 2") : tr("Switch 1"));
     platform->setVisible(console != All);
+    local_wireless->setVisible(has_local_wireless);
     if (seconds == 0) {
         playtime->setText(tr("Not played yet"));
     } else if (seconds >= 3600) {
@@ -177,6 +186,7 @@ void Hero::SetGame(const QString& name, Lichii::LibraryPlatform console, u64 sec
 void Hero::SetEmpty(bool has_library, bool filtered) {
     online->SetProgramId(0);
     platform->hide();
+    local_wireless->hide();
     playtime->hide();
     version->hide();
     play->hide();

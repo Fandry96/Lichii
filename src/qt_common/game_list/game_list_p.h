@@ -117,6 +117,8 @@ public:
     /// The library folder's short name, set only when the same game is also in another folder.
     static constexpr int LibraryFolderNameRole = SortRole + 8;
     static constexpr int VersionRole = SortRole + 9;
+    /// True when the game's control.nacp declares a local wireless communication ID (LDN).
+    static constexpr int LocalWirelessRole = SortRole + 10;
 
     GameListItemPath() = default;
     GameListItemPath(const QString& game_path, const std::vector<u8>& picture_data,

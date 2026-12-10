@@ -230,7 +230,8 @@ QString FormatPatchNameVersions(const FileSys::PatchManager& patch_manager,
 Scan::Row MakeRow(const QString& path, const std::string& name, u64 size,
                   const std::vector<u8>& icon, Loader::AppLoader& loader, u64 program_id,
                   Core::System& system, const FileSys::PatchManager& patch,
-                  GameListPatchCache& patch_cache) {
+                  GameListPatchCache& patch_cache,
+                  const FileSys::NACP* control_nacp = nullptr) {
     const auto file_type = loader.GetFileType();
     QString patch_versions = patch_cache.Get(
         patch.GetTitleID(),
@@ -242,6 +243,18 @@ Scan::Row MakeRow(const QString& path, const std::string& name, u64 size,
     auto switch2 = loader.ReadSwitch2ProgramId(program_id);
     if (loader.BootsInstalledUpdate()) {
         switch2 = patch.GetSwitch2ProgramId(switch2);
+    }
+
+    bool local_wireless = false;
+    if (control_nacp != nullptr) {
+        local_wireless = control_nacp->HasLocalCommunication();
+    } else {
+        FileSys::NACP nacp;
+        if (loader.ReadControlData(nacp) == Loader::ResultStatus::Success) {
+            local_wireless = nacp.HasLocalCommunication();
+        } else if (const auto metadata = patch.GetControlMetadata(); metadata.first != nullptr) {
+            local_wireless = metadata.first->HasLocalCommunication();
+        }
     }
 
     if (const auto version = loader.ReadContainerUpdateVersion(); version && !version->empty()) {
@@ -261,6 +274,7 @@ Scan::Row MakeRow(const QString& path, const std::string& name, u64 size,
         .program_id = program_id,
         .size = size,
         .switch2 = switch2.has_value(),
+        .local_wireless = local_wireless,
     };
 }
 
@@ -290,6 +304,7 @@ QList<QStandardItem*> MakeGameListEntry(const Scan::Row& row,
             Qt::ToolTipRole);
     } else {
         path_item->setData(row.switch2, GameListItemPath::Switch2Role);
+        path_item->setData(row.local_wireless, GameListItemPath::LocalWirelessRole);
     }
     auto* size_item = new GameListItemSize(row.size);
     if (row.loose) {
@@ -689,18 +704,20 @@ QList<Scan::Row> GameListWorker::ScanInstalledTitles(GameListItemType type) {
 
         std::vector<u8> icon;
         std::string name;
+        std::unique_ptr<NACP> control_nacp;
         const PatchManager patch{id, system.GetFileSystemController(), content};
         if (const auto control = installed->GetEntry(game.title_id, ContentRecordType::Control)) {
-            const auto [nacp, icon_file] = patch.ParseControlNCA(*control);
+            auto [nacp, icon_file] = patch.ParseControlNCA(*control);
             if (nacp) {
                 name = nacp->GetApplicationName();
+                control_nacp = std::move(nacp);
             }
             if (icon_file) {
                 icon = icon_file->ReadAllBytes();
             }
         }
         auto row = MakeRow(QString::fromStdString(file->GetFullPath()), name, file->GetSize(),
-                           icon, *loader, id, system, patch, patch_cache);
+                           icon, *loader, id, system, patch, patch_cache, control_nacp.get());
         row.configuration = TitleConfiguration(id);
         rows.append(std::move(row));
     }

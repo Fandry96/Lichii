@@ -12,6 +12,7 @@
 #include "lichii/game/artwork_image.h"
 #include "lichii/game/folder_badge.h"
 #include "lichii/game/game_tree.h"
+#include "lichii/game/wireless_badge.h"
 #include "lichii/spotlight/menu.h"
 #include "lichii/spotlight/nextendo_live.h"
 #include "lichii/spotlight/theme.h"
@@ -95,11 +96,16 @@ public:
         if (!folder.isEmpty()) {
             FolderBadge::Paint(*painter, folder, FolderBadge::Name(index));
         }
+        const QRect wireless = WirelessRect(option, index, folder);
+        if (!wireless.isEmpty()) {
+            WirelessBadge::Paint(*painter, wireless);
+        }
         if (lines.size() > 1) {
             rect.setTop(primary.bottom() + 1);
-            const int right = !folder.isEmpty()  ? folder.left() - 10
-                              : online.isEmpty() ? rect.right()
-                                                 : rect.right() - online.width() - 10;
+            const int right = !wireless.isEmpty() ? wireless.left() - 10
+                              : !folder.isEmpty() ? folder.left() - 10
+                              : online.isEmpty()  ? rect.right()
+                                                  : rect.right() - online.width() - 10;
             painter->setFont(Font(12));
             painter->setPen(Color::TextMuted());
             painter->drawText(rect, Qt::AlignLeft | Qt::AlignTop,
@@ -112,9 +118,16 @@ public:
 
     bool helpEvent(QHelpEvent* event, QAbstractItemView* view, const QStyleOptionViewItem& option,
                    const QModelIndex& index) override {
-        if (event->type() == QEvent::ToolTip && FolderRect(option, index).contains(event->pos())) {
-            QToolTip::showText(event->globalPos(), FolderBadge::ToolTip(index), view);
-            return true;
+        if (event->type() == QEvent::ToolTip) {
+            const QRect folder = FolderRect(option, index);
+            if (folder.contains(event->pos())) {
+                QToolTip::showText(event->globalPos(), FolderBadge::ToolTip(index), view);
+                return true;
+            }
+            if (WirelessRect(option, index, folder).contains(event->pos())) {
+                QToolTip::showText(event->globalPos(), WirelessBadge::ToolTip(), view);
+                return true;
+            }
         }
         return QStyledItemDelegate::helpEvent(event, view, option, index);
     }
@@ -160,6 +173,40 @@ private:
         const int width = FolderBadge::Width(name, right - title_end - 10);
         return {right + 1 - width, rect.center().y() - FolderBadge::Height / 2, width,
                 FolderBadge::Height};
+    }
+
+    QRect WirelessRect(const QStyleOptionViewItem& option, const QModelIndex& index,
+                       const QRect& folder) const {
+        using namespace Spotlight;
+        const auto type =
+            index.siblingAtColumn(0).data(GameListItem::TypeRole).value<GameListItemType>();
+        if (index.column() != GameListModel::COLUMN_NAME || type != GameListItemType::Game ||
+            !WirelessBadge::Shown(index)) {
+            return {};
+        }
+        auto rect = option.rect.adjusted(6, 0, -8, 0);
+        if (icon_size > 0) {
+            rect.setLeft(rect.x() + icon_size + 13);
+        }
+        const u64 id = index.data(GameListItemPath::ProgramIdRole).toULongLong();
+        const bool favorite = UISettings::values.favorited_ids.contains(id);
+        const QSize online = OnlineBadgeSize(id);
+        const int extra = (favorite ? 21 : 0) + (online.isEmpty() ? 0 : online.width() + 10);
+        const QFontMetrics metrics(Font(14, 600));
+        const QString title = index.data().toString().section(QLatin1Char('\n'), 0, 0);
+        const int title_end = rect.x() +
+                              metrics.horizontalAdvance(metrics.elidedText(
+                                  title, Qt::ElideRight, std::max(0, rect.width() - extra))) +
+                              (favorite ? 21 : 0);
+        const int right = !folder.isEmpty()  ? folder.left() - 8
+                          : online.isEmpty() ? rect.right()
+                                             : rect.right() - online.width() - 10;
+        const int width = WirelessBadge::Width(right - title_end - 10);
+        if (width <= 0) {
+            return {};
+        }
+        return {right + 1 - width, rect.center().y() - WirelessBadge::Height / 2, width,
+                WirelessBadge::Height};
     }
 
     int icon_size = 0;
