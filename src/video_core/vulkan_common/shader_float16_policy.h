@@ -9,6 +9,8 @@
 #include <optional>
 #include <string_view>
 
+#include "common/cityhash.h"
+#include "common/common_types.h"
 #include "common/settings_enums.h"
 
 namespace Vulkan {
@@ -23,6 +25,19 @@ enum class AllowFloat16EnvState {
 struct AllowFloat16Env {
     AllowFloat16EnvState state{AllowFloat16EnvState::Unset};
     std::string_view raw{};
+
+    [[nodiscard]] constexpr std::optional<bool> AsOptional() const noexcept {
+        switch (state) {
+        case AllowFloat16EnvState::ForceOn:
+            return true;
+        case AllowFloat16EnvState::ForceOff:
+            return false;
+        case AllowFloat16EnvState::Unset:
+        case AllowFloat16EnvState::Invalid:
+            return std::nullopt;
+        }
+        return std::nullopt;
+    }
 };
 
 inline std::string_view TrimAsciiWhitespace(std::string_view value) {
@@ -66,16 +81,7 @@ inline bool EqualsIgnoreCaseAscii(std::string_view lhs, std::string_view rhs) {
 }
 
 [[nodiscard]] inline std::optional<bool> ParseAllowFloat16Env(const char* raw_value) {
-    switch (InspectAllowFloat16Env(raw_value).state) {
-    case AllowFloat16EnvState::ForceOn:
-        return true;
-    case AllowFloat16EnvState::ForceOff:
-        return false;
-    case AllowFloat16EnvState::Unset:
-    case AllowFloat16EnvState::Invalid:
-        return std::nullopt;
-    }
-    return std::nullopt;
+    return InspectAllowFloat16Env(raw_value).AsOptional();
 }
 
 struct ShaderFloat16PolicyInput {
@@ -129,6 +135,77 @@ struct ShaderFloat16Decision {
         .workaround_bypassed = workaround_bypassed,
         .disabled_by_override = disabled_by_override,
     };
+}
+
+struct PipelineFloat16PolicyInput {
+    bool device_guest_float16{};
+    bool device_host_float16{};
+    bool nvidia_proprietary{};
+    bool is_switch2{};
+    Settings::ShaderFloat16Mode mode{Settings::ShaderFloat16Mode::Auto};
+    std::optional<bool> env_allow{};
+    bool env_nvidia_nx2_fp16{};
+};
+
+struct PipelineFloat16Decision {
+    bool guest_float16{};
+    bool enabled_by_nvidia_nx2_fp16{};
+};
+
+/// Resolves guest SPIR-V float16 translation for the pipeline cache, keeping explicit
+/// `EDEN_NX2_ALLOW_FLOAT16` and `shader_float16_mode` overrides authoritative over the Switch-2
+/// NVIDIA `EDEN_NX2_NVIDIA_FP16` opt-in under `Auto`.
+[[nodiscard]] inline PipelineFloat16Decision ResolvePipelineGuestFloat16(
+    const PipelineFloat16PolicyInput& input) {
+    if (input.env_allow.has_value()) {
+        if (!*input.env_allow) {
+            return {};
+        }
+        return {.guest_float16 = input.device_guest_float16};
+    }
+    if (input.mode == Settings::ShaderFloat16Mode::Off) {
+        return {};
+    }
+    if (input.mode == Settings::ShaderFloat16Mode::On) {
+        return {.guest_float16 = input.device_guest_float16};
+    }
+    if (input.device_guest_float16) {
+        return {.guest_float16 = true};
+    }
+    if (input.device_host_float16 && input.nvidia_proprietary && input.is_switch2 &&
+        input.env_nvidia_nx2_fp16) {
+        return {.guest_float16 = true, .enabled_by_nvidia_nx2_fp16 = true};
+    }
+    return {};
+}
+
+struct WarmVariantInput {
+    u64 emission_stamp{};
+    bool resolution_active{};
+    u32 resolution_up_scale{};
+    u32 resolution_down_shift{};
+    bool disable_shader_loop_safety_checks{};
+    bool fix_bloom_effects{};
+    bool renderer_debug{};
+    bool persisted{};
+    bool float16_supported{};
+};
+
+/// Computes the precache marker variant hash from the emission stamp and effective pipeline
+/// translation/build flags so `.warm` markers invalidate whenever effective float16 changes.
+[[nodiscard]] inline u64 ComputeWarmVariant(const WarmVariantInput& input) {
+    const std::array<u64, 9> inputs{
+        input.emission_stamp,
+        input.resolution_active ? 1ULL : 0ULL,
+        input.resolution_up_scale,
+        input.resolution_down_shift,
+        input.disable_shader_loop_safety_checks ? 1ULL : 0ULL,
+        input.fix_bloom_effects ? 1ULL : 0ULL,
+        input.renderer_debug ? 1ULL : 0ULL,
+        input.persisted ? 1ULL : 0ULL,
+        input.float16_supported ? 1ULL : 0ULL,
+    };
+    return Common::CityHash64(reinterpret_cast<const char*>(inputs.data()), sizeof(inputs));
 }
 
 } // namespace Vulkan

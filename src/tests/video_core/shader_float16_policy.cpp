@@ -9,9 +9,37 @@ namespace {
 
 using Settings::ShaderFloat16Mode;
 using Vulkan::AllowFloat16EnvState;
+using Vulkan::ComputeWarmVariant;
 using Vulkan::InspectAllowFloat16Env;
 using Vulkan::ParseAllowFloat16Env;
+using Vulkan::PipelineFloat16Decision;
+using Vulkan::ResolvePipelineGuestFloat16;
 using Vulkan::ResolveShaderFloat16;
+using Vulkan::WarmVariantInput;
+
+PipelineFloat16Decision ResolveNvidiaAmperePipeline(ShaderFloat16Mode mode,
+                                                    std::optional<bool> env_allow,
+                                                    bool env_nvidia_nx2_fp16,
+                                                    bool is_switch2 = true,
+                                                    bool nvidia_proprietary = true,
+                                                    bool hw_float16 = true) {
+    const auto device_decision = ResolveShaderFloat16({
+        .hw_float16 = hw_float16,
+        .nvidia_ampere_workaround = nvidia_proprietary,
+        .amd_driver_workaround = !nvidia_proprietary,
+        .mode = mode,
+        .env_allow = env_allow,
+    });
+    return ResolvePipelineGuestFloat16({
+        .device_guest_float16 = device_decision.guest_float16,
+        .device_host_float16 = device_decision.host_float16,
+        .nvidia_proprietary = nvidia_proprietary,
+        .is_switch2 = is_switch2,
+        .mode = mode,
+        .env_allow = env_allow,
+        .env_nvidia_nx2_fp16 = env_nvidia_nx2_fp16,
+    });
+}
 
 TEST_CASE("shaderFloat16 environment variable parser handles valid and invalid values",
           "[video_core][shader_float16]") {
@@ -144,6 +172,121 @@ TEST_CASE("shaderFloat16 policy resolves Auto, On, Off, and env overrides",
     CHECK_FALSE(env_wins_off.host_float16);
     CHECK_FALSE(env_wins_off.workaround_bypassed);
     CHECK(env_wins_off.disabled_by_override);
+}
+
+TEST_CASE("EDEN_NX2_NVIDIA_FP16 interacts deterministically with shaderFloat16 overrides",
+          "[video_core][shader_float16]") {
+    // Under Auto with EDEN_NX2_ALLOW_FLOAT16 unset, Switch 2 on NVIDIA Ampere+ enables
+    // guest_float16 only when EDEN_NX2_NVIDIA_FP16=1 is active.
+    const auto nx2_auto_off =
+        ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, std::nullopt, false);
+    CHECK_FALSE(nx2_auto_off.guest_float16);
+    CHECK_FALSE(nx2_auto_off.enabled_by_nvidia_nx2_fp16);
+
+    const auto nx2_auto_on =
+        ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, std::nullopt, true);
+    CHECK(nx2_auto_on.guest_float16);
+    CHECK(nx2_auto_on.enabled_by_nvidia_nx2_fp16);
+
+    // Switch 1 titles and non-NVIDIA drivers never activate EDEN_NX2_NVIDIA_FP16 under Auto.
+    const auto nx1_auto =
+        ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, std::nullopt, true, false, true);
+    CHECK_FALSE(nx1_auto.guest_float16);
+    CHECK_FALSE(nx1_auto.enabled_by_nvidia_nx2_fp16);
+
+    const auto non_nvidia_auto =
+        ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, std::nullopt, true, true, false);
+    CHECK_FALSE(non_nvidia_auto.guest_float16);
+    CHECK_FALSE(non_nvidia_auto.enabled_by_nvidia_nx2_fp16);
+
+    // Hardware without float16 remains disabled even if EDEN_NX2_NVIDIA_FP16=1.
+    const auto no_hw =
+        ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, std::nullopt, true, true, true, false);
+    CHECK_FALSE(no_hw.guest_float16);
+    CHECK_FALSE(no_hw.enabled_by_nvidia_nx2_fp16);
+
+    // Explicit shader_float16_mode=Off blocks EDEN_NX2_NVIDIA_FP16=1.
+    const auto mode_off = ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Off, std::nullopt, true);
+    CHECK_FALSE(mode_off.guest_float16);
+    CHECK_FALSE(mode_off.enabled_by_nvidia_nx2_fp16);
+
+    // Explicit shader_float16_mode=On enables guest_float16 regardless of EDEN_NX2_NVIDIA_FP16.
+    const auto mode_on = ResolveNvidiaAmperePipeline(ShaderFloat16Mode::On, std::nullopt, false);
+    CHECK(mode_on.guest_float16);
+    CHECK_FALSE(mode_on.enabled_by_nvidia_nx2_fp16);
+
+    // Explicit EDEN_NX2_ALLOW_FLOAT16=0 blocks EDEN_NX2_NVIDIA_FP16=1 and shader_float16_mode=On.
+    const auto allow_zero_auto = ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, false, true);
+    CHECK_FALSE(allow_zero_auto.guest_float16);
+    CHECK_FALSE(allow_zero_auto.enabled_by_nvidia_nx2_fp16);
+
+    const auto allow_zero_on = ResolveNvidiaAmperePipeline(ShaderFloat16Mode::On, false, true);
+    CHECK_FALSE(allow_zero_on.guest_float16);
+    CHECK_FALSE(allow_zero_on.enabled_by_nvidia_nx2_fp16);
+
+    // Explicit EDEN_NX2_ALLOW_FLOAT16=1 enables guest_float16 even with shader_float16_mode=Off.
+    const auto allow_one_off = ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Off, true, false);
+    CHECK(allow_one_off.guest_float16);
+    CHECK_FALSE(allow_one_off.enabled_by_nvidia_nx2_fp16);
+
+    // Defensive check: even if device_host_float16 is true, explicit Off or allow=0 blocks
+    // guest_float16 directly at the pipeline policy layer.
+    const auto direct_off = ResolvePipelineGuestFloat16({
+        .device_guest_float16 = false,
+        .device_host_float16 = true,
+        .nvidia_proprietary = true,
+        .is_switch2 = true,
+        .mode = ShaderFloat16Mode::Off,
+        .env_allow = std::nullopt,
+        .env_nvidia_nx2_fp16 = true,
+    });
+    CHECK_FALSE(direct_off.guest_float16);
+
+    const auto direct_allow_zero = ResolvePipelineGuestFloat16({
+        .device_guest_float16 = true,
+        .device_host_float16 = true,
+        .nvidia_proprietary = true,
+        .is_switch2 = true,
+        .mode = ShaderFloat16Mode::On,
+        .env_allow = false,
+        .env_nvidia_nx2_fp16 = true,
+    });
+    CHECK_FALSE(direct_allow_zero.guest_float16);
+}
+
+TEST_CASE("WarmVariant changes whenever effective float16 translation changes",
+          "[video_core][shader_float16]") {
+    const WarmVariantInput base{
+        .emission_stamp = 0x123456789ABCDEF0ULL,
+        .resolution_active = true,
+        .resolution_up_scale = 2,
+        .resolution_down_shift = 0,
+        .disable_shader_loop_safety_checks = false,
+        .fix_bloom_effects = true,
+        .renderer_debug = false,
+        .persisted = true,
+        .float16_supported = false,
+    };
+
+    const auto auto_off =
+        ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, std::nullopt, false);
+    const auto auto_nx2_fp16 =
+        ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, std::nullopt, true);
+    const auto mode_off = ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Off, std::nullopt, true);
+    const auto allow_zero = ResolveNvidiaAmperePipeline(ShaderFloat16Mode::Auto, false, true);
+
+    auto with_float16 = [&](bool float16_supported, bool persisted = true) {
+        auto input = base;
+        input.persisted = persisted;
+        input.float16_supported = float16_supported;
+        return ComputeWarmVariant(input);
+    };
+
+    CHECK(with_float16(auto_off.guest_float16) == with_float16(mode_off.guest_float16));
+    CHECK(with_float16(auto_off.guest_float16) == with_float16(allow_zero.guest_float16));
+    CHECK(with_float16(auto_nx2_fp16.guest_float16) != with_float16(auto_off.guest_float16));
+    CHECK(with_float16(auto_nx2_fp16.guest_float16, false) !=
+          with_float16(auto_off.guest_float16, false));
 }
 
 } // namespace
