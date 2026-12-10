@@ -216,6 +216,26 @@ TEST_CASE("VirtualAmiibo preserves preexisting .tmp files and 572-byte amiibo tr
     CHECK(std::memcmp(persisted_signed.data() + kAmiiboSize, signed_dump.data() + kAmiiboSize,
                       kSignedAmiiboSize - kAmiiboSize) == 0);
 
+    // 2b. If the backing signed amiibo file cannot be inspected (removed/unreadable), WriteNfcData
+    // fails rather than writing a truncated 540-byte replacement.
+    REQUIRE(std::filesystem::remove(amiibo_path));
+    CHECK(signed_amiibo.WriteNfcData(kPad, updated_payload) == Common::Input::NfcState::WriteFailed);
+    CHECK_FALSE(std::filesystem::exists(amiibo_path));
+
+#ifndef _WIN32
+    // 2c. Long (240-byte) dump basenames stay under NAME_MAX=255 because the sibling temp name is
+    // short and independent of the dump basename.
+    const std::string long_name = std::string(236, 'a') + ".sky";
+    const auto long_path = WriteTempFile(temp.Path(), long_name.c_str(), MakeMifareImage(0x66));
+    InputCommon::VirtualAmiibo long_amiibo{"virtual_amiibo_long"};
+    StartPolling(long_amiibo);
+    REQUIRE(long_amiibo.LoadAmiibo(Common::FS::PathToUTF8String(long_path)) ==
+            InputCommon::VirtualAmiibo::Info::Success);
+    REQUIRE(long_amiibo.WriteMifareData(kPad, req) == Common::Input::NfcState::Success);
+    const auto long_after = ReadFileBytes(long_path);
+    CHECK(std::memcmp(long_after.data() + 4 * kBlockSize, req.data[0].data.data(), kBlockSize) == 0);
+#endif
+
 #ifndef _WIN32
     // 3. On POSIX, writing through a symlink updates the target and keeps the symlink intact.
     const auto target_path = WriteTempFile(temp.Path(), "real_crystal.sky", MakeMifareImage(0x55));
