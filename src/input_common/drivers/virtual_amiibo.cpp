@@ -24,6 +24,7 @@
 #else
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -107,6 +108,10 @@ bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
         return false;
     }
 #else
+    struct stat target_stat{};
+    const mode_t target_mode =
+        (::stat(target_path.c_str(), &target_stat) == 0) ? (target_stat.st_mode & 0777) : 0644;
+
     int fd = -1;
     for (int attempt = 0; attempt < MaxCreateAttempts; ++attempt) {
         temp_path =
@@ -143,6 +148,9 @@ bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
             break;
         }
         total_written += static_cast<std::size_t>(written);
+    }
+    if (ok && ::fchmod(fd, target_mode) != 0) {
+        ok = false;
     }
     if (ok && ::fsync(fd) != 0) {
         ok = false;
@@ -337,6 +345,7 @@ Common::Input::NfcState VirtualAmiibo::WriteMifareData(
     constexpr std::size_t BlockSize = sizeof(Common::Input::MifareData::data);
     const std::size_t block_count = nfc_data.size() / BlockSize;
     std::vector<u8> updated = nfc_data;
+    bool wrote_any = false;
 
     for (const auto& cmd : commands) {
         if (cmd.command == 0) {
@@ -351,6 +360,11 @@ Common::Input::NfcState VirtualAmiibo::WriteMifareData(
 
         // Ignore the sector key as we don't support it
         memcpy(updated.data() + sector_index, cmd.data.data(), BlockSize);
+        wrote_any = true;
+    }
+
+    if (!wrote_any) {
+        return Common::Input::NfcState::Success;
     }
 
     if (!file_path.empty() && !WriteFileAtomically(file_path, updated)) {
@@ -421,7 +435,7 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiiboData(std::span<u8> data,
         status.uuid_length = 7;
         break;
     case MifareSize:
-        nfc_data.resize(MifareSize);
+        nfc_data.assign(MifareSize, 0);
         status.tag_type = 1U << 6;
         status.uuid_length = 4;
         break;
@@ -435,8 +449,8 @@ VirtualAmiibo::Info VirtualAmiibo::LoadAmiiboData(std::span<u8> data,
     state = State::TagNearby;
     status.state = Common::Input::NfcState::NewAmiibo;
     // The optional signature follows the tag payload and is not stored.
-    memcpy(nfc_data.data(), data.data(), std::min(nfc_data.size(), data.size_bytes()));
-    memcpy(status.uuid.data(), nfc_data.data(), status.uuid_length);
+    std::memcpy(nfc_data.data(), data.data(), (std::min)(nfc_data.size(), data.size_bytes()));
+    std::memcpy(status.uuid.data(), nfc_data.data(), status.uuid_length);
     SetNfc(identifier, status);
     return Info::Success;
 }

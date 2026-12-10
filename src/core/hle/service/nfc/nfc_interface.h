@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/nfc/nfc_types.h"
 #include "core/hle/service/service.h"
@@ -18,7 +20,8 @@ class DeviceManager;
 
 class NfcInterface : public ServiceFramework<NfcInterface> {
 public:
-    explicit NfcInterface(Core::System& system_, const char* name, BackendType service_backend);
+    explicit NfcInterface(Core::System& system_, const char* name, BackendType service_backend,
+                          std::shared_ptr<Service::Set::ISystemSettingsServer> set_sys_ = nullptr);
     ~NfcInterface();
 
     void Initialize(HLERequestContext& ctx);
