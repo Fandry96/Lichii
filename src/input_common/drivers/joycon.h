@@ -48,12 +48,14 @@ public:
                                            std::vector<u8>& out_data) override;
     Common::Input::NfcState WriteNfcData(const PadIdentifier& identifier,
                                          const std::vector<u8>& data) override;
-    using InputEngine::WriteMifareData;
     Common::Input::NfcState ReadMifareData(const PadIdentifier& identifier,
                                            const Common::Input::MifareRequest& request,
                                            Common::Input::MifareRequest& out_data) override;
     Common::Input::NfcState WriteMifareData(const PadIdentifier& identifier,
                                             const Common::Input::MifareRequest& request) override;
+    Common::Input::NfcState WriteMifareData(
+        const PadIdentifier& identifier,
+        std::span<const Common::Input::MifareData> commands) override;
 
     Common::Input::DriverResult SetPollingMode(
         const PadIdentifier& identifier, const Common::Input::PollingMode polling_mode) override;

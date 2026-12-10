@@ -312,4 +312,44 @@ TEST_CASE("Empty-span WriteMifareData respects base NotSupported and WrongDevice
           Common::Input::NfcState::WrongDeviceState);
 }
 
+#ifndef _WIN32
+TEST_CASE("VirtualAmiibo preserves POSIX 0444 read-only protection and 0644 mode",
+          "[input_common][nfc][mifare]") {
+    Tests::TempDir temp{"virtual-amiibo-posix-perms"};
+    const auto initial = MakeMifareImage(0x88);
+    const auto ro_path = WriteTempFile(temp.Path(), "readonly.sky", initial);
+    const auto utf8_path = Common::FS::PathToUTF8String(ro_path);
+
+    REQUIRE(::chmod(ro_path.c_str(), 0444) == 0);
+
+    InputCommon::VirtualAmiibo amiibo{"virtual_amiibo_ro"};
+    StartPolling(amiibo);
+    REQUIRE(amiibo.LoadAmiibo(utf8_path) == InputCommon::VirtualAmiibo::Info::Success);
+
+    Common::Input::MifareRequest write_req{};
+    write_req.data[0].command = 0xA0;
+    write_req.data[0].sector = 4;
+    write_req.data[0].data.fill(0xCD);
+
+    CHECK(amiibo.WriteMifareData(kPad, write_req) == Common::Input::NfcState::WriteFailed);
+    CHECK(amiibo.WriteNfcData(kPad, MakeMifareImage(0x99)) == Common::Input::NfcState::WriteFailed);
+
+    struct stat ro_stat{};
+    REQUIRE(::stat(ro_path.c_str(), &ro_stat) == 0);
+    CHECK((ro_stat.st_mode & 0777) == 0444);
+    CHECK(ReadFileBytes(ro_path) == initial);
+
+    REQUIRE(::chmod(ro_path.c_str(), 0644) == 0);
+    REQUIRE(amiibo.WriteMifareData(kPad, write_req) == Common::Input::NfcState::Success);
+
+    struct stat rw_stat{};
+    REQUIRE(::stat(ro_path.c_str(), &rw_stat) == 0);
+    CHECK((rw_stat.st_mode & 0777) == 0644);
+    const auto after = ReadFileBytes(ro_path);
+    REQUIRE(after.size() == kMifare1kSize);
+    CHECK(std::memcmp(after.data() + 4 * kBlockSize, write_req.data[0].data.data(), kBlockSize) ==
+          0);
+}
+#endif
+
 } // namespace
