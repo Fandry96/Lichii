@@ -176,4 +176,61 @@ TEST_CASE("VirtualAmiibo span load clears prior file_path and supports repeated 
     }
 }
 
+TEST_CASE("VirtualAmiibo preserves preexisting .tmp files and 572-byte amiibo trailers",
+          "[input_common][nfc][mifare]") {
+    Tests::TempDir temp{"virtual-amiibo-preserve"};
+
+    // 1. Preexisting .tmp.1 sentinel file must not be overwritten or deleted by atomic save.
+    const auto crystal_path = WriteTempFile(temp.Path(), "crystal.sky", MakeMifareImage(0x44));
+    const std::vector<u8> sentinel_bytes = {'S', 'E', 'N', 'T', 'I', 'N', 'E', 'L'};
+    const auto sentinel_path = WriteTempFile(temp.Path(), "crystal.sky.tmp.1", sentinel_bytes);
+
+    InputCommon::VirtualAmiibo mifare{"virtual_amiibo_sentinel"};
+    StartPolling(mifare);
+    REQUIRE(mifare.LoadAmiibo(Common::FS::PathToUTF8String(crystal_path)) ==
+            InputCommon::VirtualAmiibo::Info::Success);
+    Common::Input::MifareRequest req{};
+    req.data[0].command = 0xA0;
+    req.data[0].sector = 4;
+    req.data[0].data.fill(0xAB);
+    REQUIRE(mifare.WriteMifareData(kPad, req) == Common::Input::NfcState::Success);
+    CHECK(ReadFileBytes(sentinel_path) == sentinel_bytes);
+
+    // 2. Writing 540 bytes to a 572-byte signed amiibo dump preserves its 32-byte trailer.
+    constexpr std::size_t kAmiiboSize = 0x21C;
+    constexpr std::size_t kSignedAmiiboSize = 0x23C;
+    std::vector<u8> signed_dump(kSignedAmiiboSize, 0x10);
+    for (std::size_t i = kAmiiboSize; i < kSignedAmiiboSize; ++i) {
+        signed_dump[i] = static_cast<u8>(0xC0 + (i - kAmiiboSize));
+    }
+    const auto amiibo_path = WriteTempFile(temp.Path(), "signed_amiibo.bin", signed_dump);
+    InputCommon::VirtualAmiibo signed_amiibo{"virtual_amiibo_signed"};
+    StartPolling(signed_amiibo);
+    REQUIRE(signed_amiibo.LoadAmiibo(Common::FS::PathToUTF8String(amiibo_path)) ==
+            InputCommon::VirtualAmiibo::Info::Success);
+    std::vector<u8> updated_payload(kAmiiboSize, 0x5A);
+    REQUIRE(signed_amiibo.WriteNfcData(kPad, updated_payload) == Common::Input::NfcState::Success);
+    const auto persisted_signed = ReadFileBytes(amiibo_path);
+    REQUIRE(persisted_signed.size() == kSignedAmiiboSize);
+    CHECK(std::memcmp(persisted_signed.data(), updated_payload.data(), kAmiiboSize) == 0);
+    CHECK(std::memcmp(persisted_signed.data() + kAmiiboSize, signed_dump.data() + kAmiiboSize,
+                      kSignedAmiiboSize - kAmiiboSize) == 0);
+
+#ifndef _WIN32
+    // 3. On POSIX, writing through a symlink updates the target and keeps the symlink intact.
+    const auto target_path = WriteTempFile(temp.Path(), "real_crystal.sky", MakeMifareImage(0x55));
+    const auto link_path = temp.Path() / "linked_crystal.sky";
+    std::filesystem::create_symlink(target_path, link_path);
+    InputCommon::VirtualAmiibo sym_amiibo{"virtual_amiibo_symlink"};
+    StartPolling(sym_amiibo);
+    REQUIRE(sym_amiibo.LoadAmiibo(Common::FS::PathToUTF8String(link_path)) ==
+            InputCommon::VirtualAmiibo::Info::Success);
+    REQUIRE(sym_amiibo.WriteMifareData(kPad, req) == Common::Input::NfcState::Success);
+    CHECK(std::filesystem::is_symlink(link_path));
+    const auto target_after = ReadFileBytes(target_path);
+    CHECK(std::memcmp(target_after.data() + 4 * kBlockSize, req.data[0].data.data(), kBlockSize) ==
+          0);
+#endif
+}
+
 } // namespace
