@@ -50,6 +50,8 @@ bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
         target_path = resolved;
     }
 
+    const auto parent_dir =
+        target_path.has_parent_path() ? target_path.parent_path() : std::filesystem::path{"."};
     std::random_device rd;
     const u64 random_seed = (static_cast<u64>(rd()) << 32) ^ static_cast<u64>(rd());
     std::filesystem::path temp_path;
@@ -58,9 +60,10 @@ bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
     for (int attempt = 0; attempt < MaxCreateAttempts; ++attempt) {
-        temp_path = target_path;
-        temp_path += Common::FS::ToU8String(
-            fmt::format(".tmp.{:016x}.{}", random_seed ^ static_cast<u64>(attempt), ++temp_counter));
+        temp_path =
+            parent_dir / Common::FS::ToU8String(fmt::format(
+                             ".lichii-nfc-{:016x}-{}.tmp",
+                             random_seed ^ static_cast<u64>(attempt), ++temp_counter));
         handle = CreateFileW(temp_path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW,
                              FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle != INVALID_HANDLE_VALUE) {
@@ -106,9 +109,10 @@ bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
 #else
     int fd = -1;
     for (int attempt = 0; attempt < MaxCreateAttempts; ++attempt) {
-        temp_path = target_path;
-        temp_path += Common::FS::ToU8String(
-            fmt::format(".tmp.{:016x}.{}", random_seed ^ static_cast<u64>(attempt), ++temp_counter));
+        temp_path =
+            parent_dir / Common::FS::ToU8String(fmt::format(
+                             ".lichii-nfc-{:016x}-{}.tmp",
+                             random_seed ^ static_cast<u64>(attempt), ++temp_counter));
         fd = ::open(temp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
         if (fd >= 0) {
             break;
@@ -154,6 +158,20 @@ bool WriteFileAtomically(const std::string& path, std::span<const u8> data) {
     if (ec) {
         cleanup_temp();
         return false;
+    }
+    // Sync the containing directory so the atomic rename is durable across power loss. Because
+    // the target file is already replaced on disk, log any post-rename directory fsync error
+    // rather than failing after the replacement has already taken effect.
+    const int dir_fd = ::open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY);
+    if (dir_fd >= 0) {
+        if (::fsync(dir_fd) != 0 && errno != EINVAL && errno != EROFS) {
+            LOG_WARNING(Service_NFC, "Failed to fsync NFC directory after rename (errno={})",
+                        errno);
+        }
+        ::close(dir_fd);
+    } else {
+        LOG_WARNING(Service_NFC, "Failed to open NFC directory for fsync after rename (errno={})",
+                    errno);
     }
 #endif
     return true;
@@ -237,7 +255,16 @@ Common::Input::NfcState VirtualAmiibo::WriteNfcData(
     if (data.size() == AmiiboSize) {
         const Common::FS::IOFile existing{file_path, Common::FS::FileAccessMode::Read,
                                           Common::FS::FileType::BinaryFile};
-        if (existing.IsOpen() && existing.GetSize() == AmiiboSizeWithSignature) {
+        if (!existing.IsOpen()) {
+            LOG_ERROR(Service_NFP, "Could not inspect existing amiibo file before writing");
+            return Common::Input::NfcState::WriteFailed;
+        }
+        const u64 existing_size = existing.GetSize();
+        if (existing_size == 0) {
+            LOG_ERROR(Service_NFP, "Could not determine existing amiibo file size before writing");
+            return Common::Input::NfcState::WriteFailed;
+        }
+        if (existing_size == AmiiboSizeWithSignature) {
             constexpr std::size_t TrailerSize = AmiiboSizeWithSignature - AmiiboSize;
             std::vector<u8> trailer(TrailerSize);
             if (!existing.Seek(static_cast<s64>(AmiiboSize)) ||
