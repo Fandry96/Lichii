@@ -840,10 +840,7 @@ Device::Device(VkInstance instance_, vk::PhysicalDevice physical_, VkSurfaceKHR 
         .amd_driver_workaround = amd_driver_float16_workaround,
         .intel_windows_workaround = intel_windows_float16_workaround,
         .mode = Settings::values.shader_float16_mode.GetValue(),
-        .env_allow = allow_float16_env.state == AllowFloat16EnvState::ForceOn ? std::optional{true}
-                     : allow_float16_env.state == AllowFloat16EnvState::ForceOff
-                         ? std::optional{false}
-                         : std::nullopt,
+        .env_allow = allow_float16_env.AsOptional(),
     });
     features.shader_float16_int8.shaderFloat16 =
         float16_decision.guest_float16 ? VK_TRUE : VK_FALSE;
