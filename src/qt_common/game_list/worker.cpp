@@ -252,7 +252,9 @@ Scan::Row MakeRow(const QString& path, const std::string& name, u64 size,
         FileSys::NACP nacp;
         if (loader.ReadControlData(nacp) == Loader::ResultStatus::Success) {
             local_wireless = nacp.HasLocalCommunication();
-        } else if (const auto metadata = patch.GetControlMetadata(); metadata.first != nullptr) {
+        } else if (const auto metadata =
+                       FileSys::PatchManager::GetMetadataFromBaseOrUpdate(system, program_id);
+                   metadata.first != nullptr) {
             local_wireless = metadata.first->HasLocalCommunication();
         }
     }

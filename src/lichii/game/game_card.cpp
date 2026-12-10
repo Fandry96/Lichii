@@ -273,15 +273,17 @@ void GameCard::paint(QPainter* painter, const QStyleOptionViewItem& option,
         const int right_edge = !wireless.isEmpty() ? wireless.left() - 6
                                : !online.isEmpty() ? online.left() - 6
                                                    : tile.right() - 9;
-        const int max_width = std::max(0, right_edge - tile.x() - 30);
-        const QString label = painter->fontMetrics().elidedText(title, Qt::ElideRight, max_width);
-        const QRect title_pill(tile.x() + 10, tile.y() + 10,
-                               painter->fontMetrics().horizontalAdvance(label) + 20, 26);
-        painter->setPen(Qt::NoPen);
-        painter->setBrush(light);
-        painter->drawRoundedRect(title_pill, Radius::Row, Radius::Row);
-        painter->setPen(Color::InverseInk());
-        painter->drawText(title_pill, Qt::AlignCenter, label);
+        const int max_width = right_edge - tile.x() - 30;
+        if (max_width > 0) {
+            const QString label = painter->fontMetrics().elidedText(title, Qt::ElideRight, max_width);
+            const QRect title_pill(tile.x() + 10, tile.y() + 10,
+                                   painter->fontMetrics().horizontalAdvance(label) + 20, 26);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(light);
+            painter->drawRoundedRect(title_pill, Radius::Row, Radius::Row);
+            painter->setPen(Color::InverseInk());
+            painter->drawText(title_pill, Qt::AlignCenter, label);
+        }
 
         const QRect play = PlayRect(option.rect);
         PaintShadow(*painter, play, play.width() / 2.0, 12, 4,
