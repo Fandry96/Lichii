@@ -21,11 +21,14 @@
 
 namespace Service::NFC {
 
-NfcInterface::NfcInterface(Core::System& system_, const char* name, BackendType service_backend)
+NfcInterface::NfcInterface(Core::System& system_, const char* name, BackendType service_backend,
+                           std::shared_ptr<Service::Set::ISystemSettingsServer> set_sys_)
     : ServiceFramework{system_, name}, service_context{system_, service_name},
       backend_type{service_backend} {
-    m_set_sys =
-        system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>("set:sys", true);
+    m_set_sys = set_sys_ != nullptr
+                    ? std::move(set_sys_)
+                    : system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>(
+                          "set:sys", true);
 }
 
 NfcInterface ::~NfcInterface() = default;
@@ -319,7 +322,7 @@ void NfcInterface::SendCommandByPassThrough(HLERequestContext& ctx) {
 
 std::shared_ptr<DeviceManager> NfcInterface::GetManager() {
     if (device_manager == nullptr) {
-        device_manager = std::make_shared<DeviceManager>(system, service_context);
+        device_manager = std::make_shared<DeviceManager>(system, service_context, m_set_sys);
     }
     return device_manager;
 }

@@ -22,7 +22,8 @@
 
 namespace Service::NFC {
 
-DeviceManager::DeviceManager(Core::System& system_, KernelHelpers::ServiceContext& service_context_)
+DeviceManager::DeviceManager(Core::System& system_, KernelHelpers::ServiceContext& service_context_,
+                             std::shared_ptr<Service::Set::ISystemSettingsServer> set_sys_)
     : system{system_}, service_context{service_context_} {
 
     availability_change_event =
@@ -36,8 +37,10 @@ DeviceManager::DeviceManager(Core::System& system_, KernelHelpers::ServiceContex
 
     is_initialized = false;
 
-    m_set_sys =
-        system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>("set:sys", true);
+    m_set_sys = set_sys_ != nullptr
+                    ? std::move(set_sys_)
+                    : system.ServiceManager().GetService<Service::Set::ISystemSettingsServer>(
+                          "set:sys", true);
 }
 
 DeviceManager ::~DeviceManager() {

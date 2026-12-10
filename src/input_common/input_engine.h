@@ -199,6 +199,9 @@ public:
 
     virtual Common::Input::NfcState WriteMifareData(
         const PadIdentifier& identifier_, std::span<const Common::Input::MifareData> commands) {
+        if (commands.empty()) {
+            return WriteMifareData(identifier_, Common::Input::MifareRequest{});
+        }
         constexpr std::size_t BatchSize =
             std::tuple_size_v<decltype(Common::Input::MifareRequest::data)>;
         for (std::size_t offset = 0; offset < commands.size(); offset += BatchSize) {

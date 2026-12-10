@@ -432,6 +432,9 @@ public:
     // Physical Joy-Con MCU packets carry at most 16 commands; virtual backends override this to
     // commit larger requests atomically in a single transaction.
     virtual NfcState WriteMifareData(std::span<const MifareData> commands) {
+        if (commands.empty()) {
+            return WriteMifareData(MifareRequest{});
+        }
         constexpr std::size_t BatchSize = std::tuple_size_v<decltype(MifareRequest::data)>;
         for (std::size_t offset = 0; offset < commands.size(); offset += BatchSize) {
             MifareRequest request{};
