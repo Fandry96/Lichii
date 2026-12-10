@@ -5862,8 +5862,9 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
 
     if (result != QDialog::Accepted && !UISettings::values.configuration_applied) {
         // Artwork saved before a failed save of the rest stays saved after Cancel: show it.
-        Settings::RestoreGlobalState(QtCommon::system->IsPoweredOn());
-        if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+        const bool is_powered_on = QtCommon::system->IsPoweredOn();
+        Settings::RestoreGlobalState(is_powered_on);
+        if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
             game_list->PopulateAsync(UISettings::values.game_dirs);
         }
         return;
@@ -5880,7 +5881,7 @@ void MainWindow::OpenPerGameConfiguration(u64 title_id, const std::string& file_
     const bool is_powered_on = QtCommon::system->IsPoweredOn();
     Settings::RestoreGlobalState(is_powered_on);
     QtCommon::system->HIDCore().ReloadInputDevices();
-    if (UISettings::values.is_game_list_reload_pending.exchange(false)) {
+    if (!is_powered_on && UISettings::values.is_game_list_reload_pending.exchange(false)) {
         game_list->PopulateAsync(UISettings::values.game_dirs);
     }
 

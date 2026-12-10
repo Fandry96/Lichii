@@ -658,15 +658,17 @@ void ConfigurePerGame::BuildSettings() {
 #else
     constexpr bool kNxToolsEnabled = false;
 #endif
-    const auto archive_suffix = QString::fromStdString(file_path.extension().string()).toLower();
+    const auto game_file = Core::GetGameFileFromPath(system.GetFilesystem(),
+                                                     Common::FS::PathToUTF8String(file_path));
+    const auto initial_loader =
+        game_file != nullptr ? Loader::GetLoader(system, game_file, title_id) : nullptr;
+    const bool initial_nup =
+        initial_loader != nullptr && initial_loader->GetFileType() == Loader::FileType::NUP;
+    const bool initial_nx =
+        initial_loader != nullptr && initial_loader->GetFileType() == Loader::FileType::NX;
     const bool archive_icon_file =
-        PerGameArtworkPolicy::IsArchiveIconSuffix(archive_suffix, kNxToolsEnabled);
-    const bool is_switch_2 =
-        Core::FindSwitch2Program(system,
-                                 Core::GetGameFileFromPath(system.GetFilesystem(),
-                                                           Common::FS::PathToUTF8String(file_path)),
-                                 title_id, 0)
-            .has_value();
+        PerGameArtworkPolicy::IsArchiveIconFormat(initial_nup, initial_nx, kNxToolsEnabled);
+    const bool is_switch_2 = Core::FindSwitch2Program(system, game_file, title_id, 0).has_value();
     const QString global_subtitle = tr("Only what you change here differs from global.");
     const int info =
         settings_page->AddCategory(tr("Info"), tr("What Lichii knows about this game and its file"),
@@ -2040,6 +2042,11 @@ void ConfigurePerGame::LoadConfiguration() {
     const auto control = pm.GetControlMetadata();
     const auto loader = Loader::GetLoader(system, file, title_id);
 
+#ifdef LICHII_NX_TOOLS
+    constexpr bool kNxToolsEnabled = true;
+#else
+    constexpr bool kNxToolsEnabled = false;
+#endif
     is_nup_file = loader != nullptr && loader->GetFileType() == Loader::FileType::NUP;
 #ifdef LICHII_NX_TOOLS
     is_nx_file = loader != nullptr && loader->GetFileType() == Loader::FileType::NX;
@@ -2050,7 +2057,8 @@ void ConfigurePerGame::LoadConfiguration() {
         loader != nullptr
             ? QString::fromStdString(Loader::GetFileTypeString(loader->GetFileType()))
             : QString{};
-    icon_in_file = is_nup_file || is_nx_file;
+    icon_in_file =
+        PerGameArtworkPolicy::IsArchiveIconFormat(is_nup_file, is_nx_file, kNxToolsEnabled);
     if (save_icon_locally != nullptr) {
         save_icon_locally->setVisible(icon_in_file && title_id != 0);
     }

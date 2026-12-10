@@ -900,13 +900,20 @@ void GameList::SetGameTitle(u64 program_id, const QString& title) {
 void GameList::OnCustomArtworkChanged(u64 program_id) {
     // Artwork the user removed is not looked up again on its own.
     std::error_code ec;
-    SteamGridDb::SetArtworkDeclined(
-        program_id, !std::filesystem::exists(QtCommon::Game::CustomArtworkPath(program_id), ec));
+    const bool has_artwork =
+        std::filesystem::exists(QtCommon::Game::CustomArtworkPath(program_id), ec);
+    SteamGridDb::SetArtworkDeclined(program_id, !has_artwork);
     // A running lookup's result is dropped and a waiting one is not started.
     artwork_newest.remove(program_id);
     artwork_forced.remove(program_id);
     artwork_queue.removeIf(
         [program_id](const ArtworkLookup& queued) { return queued.program_id == program_id; });
+    if (has_artwork) {
+        artwork_saved.insert(program_id);
+        ShowCustomArtwork(program_id);
+    } else {
+        artwork_saved.remove(program_id);
+    }
 }
 
 void GameList::RefreshPresentation() {

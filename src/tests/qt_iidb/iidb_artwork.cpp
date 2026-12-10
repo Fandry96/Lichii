@@ -25,7 +25,6 @@
 #include <QNetworkReply>
 #include <QPointer>
 #include <QPushButton>
-#include <QScopeGuard>
 #include <QTabBar>
 #include <QTemporaryDir>
 #include <QTest>
@@ -36,6 +35,8 @@
 #include "lichii/game/iidb_client.h"
 
 #ifdef IIDB_TEST_ARTWORK_FILES
+#include <filesystem>
+#include <system_error>
 #include "common/fs/path_util.h"
 #include "lichii/configuration/per_game_artwork_policy.h"
 #include "qt_common/util/game.h"
@@ -631,12 +632,38 @@ void ArtworkTest::LazyGalleryAndPageLimit() {
 }
 
 #ifdef IIDB_TEST_ARTWORK_FILES
+struct ScopedTestEdenDir {
+    QTemporaryDir temp;
+    std::filesystem::path previous;
+    std::filesystem::path root;
+
+    ScopedTestEdenDir() : previous(Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir)) {
+        if (temp.isValid()) {
+            root = std::filesystem::path(temp.path().toStdU16String());
+            Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, root);
+        }
+    }
+
+    ~ScopedTestEdenDir() {
+        QtCommon::Game::ClearHomeMenuArtworkCache();
+        if (temp.isValid() && !previous.empty()) {
+            std::error_code ec;
+            std::filesystem::create_directories(previous, ec);
+            Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, previous);
+        }
+    }
+
+    ScopedTestEdenDir(const ScopedTestEdenDir&) = delete;
+    ScopedTestEdenDir& operator=(const ScopedTestEdenDir&) = delete;
+
+    [[nodiscard]] bool IsValid() const {
+        return temp.isValid() && Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) == root;
+    }
+};
+
 void ArtworkTest::InstallWritesOnlyExactLocalId() {
-    const QTemporaryDir user;
-    QVERIFY(user.isValid());
-    const std::filesystem::path root(user.path().toStdU16String());
-    Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, root);
-    QVERIFY(Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) == root);
+    const ScopedTestEdenDir test_dir;
+    QVERIFY(test_dir.IsValid());
     constexpr u64 chosen_id = 0x040000AABBCC0000;
     constexpr u64 other_id = 0x040000AABBCE0000;
     QImage old_image(64, 64, QImage::Format_RGB32);
@@ -691,16 +718,8 @@ void ArtworkTest::InstallWritesOnlyExactLocalId() {
 
 void ArtworkTest::HomeMenuArtworkUsesExactIdAndRefreshes() {
     using namespace QtCommon::Game;
-    const QTemporaryDir user;
-    QVERIFY(user.isValid());
-    const std::filesystem::path root(user.path().toStdU16String());
-    const auto previous = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
-    const auto cleanup = qScopeGuard([&] {
-        ClearHomeMenuArtworkCache();
-        Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, previous);
-    });
-    Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, root);
-    QVERIFY(Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) == root);
+    const ScopedTestEdenDir test_dir;
+    QVERIFY(test_dir.IsValid());
     constexpr u64 edition_id = 0x04004D300C5AE001;
     QImage artwork(48, 24, QImage::Format_RGB32);
     artwork.fill(Qt::red);
@@ -745,17 +764,16 @@ void ArtworkTest::HomeMenuArtworkUsesExactIdAndRefreshes() {
 void ArtworkTest::LocalSwitch2CustomIconRoundTrip() {
     using namespace QtCommon::Game;
     using namespace PerGameArtworkPolicy;
-    const QTemporaryDir user;
-    QVERIFY(user.isValid());
-    const std::filesystem::path root(user.path().toStdU16String());
-    const auto previous = Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir);
-    const auto cleanup = qScopeGuard([&] {
-        ClearHomeMenuArtworkCache();
-        Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, previous);
-    });
-    Common::FS::SetEdenPath(Common::FS::EdenPath::EdenDir, root);
+    const ScopedTestEdenDir test_dir;
+    QVERIFY(test_dir.IsValid());
 
-    // 1. Archive suffix gate respects #ifdef LICHII_NX_TOOLS and ignores non-archive formats.
+    // 1. Archive format & suffix gates respect #ifdef LICHII_NX_TOOLS and ignore non-archive formats.
+    QVERIFY(IsArchiveIconFormat(true, false, false));
+    QVERIFY(IsArchiveIconFormat(true, false, true));
+    QVERIFY(!IsArchiveIconFormat(false, true, false));
+    QVERIFY(IsArchiveIconFormat(false, true, true));
+    QVERIFY(!IsArchiveIconFormat(false, false, false));
+    QVERIFY(!IsArchiveIconFormat(false, false, true));
     QVERIFY(IsArchiveIconSuffix(u".nup", false));
     QVERIFY(IsArchiveIconSuffix(u".nup", true));
     QVERIFY(!IsArchiveIconSuffix(u".nx", false));
@@ -853,7 +871,8 @@ void ArtworkTest::LocalSwitch2CustomIconRoundTrip() {
     QVERIFY(!decoded.isNull());
     QCOMPARE(decoded.size(), QSize(128, 128));
 
-    // Archive-save destination clears pending and sets archive_icon when unchecked.
+    // Failed archive encoding (nullopt or empty QByteArray) returns SaveFailure::SaveArtwork,
+    // preserves pending_custom_icon, and leaves archive_icon unchanged.
     pending = QImage(128, 128, QImage::Format_RGBA8888);
     pending.fill(QColor(233, 69, 96));
     const MetadataSaveState archive_state{
@@ -870,10 +889,65 @@ void ArtworkTest::LocalSwitch2CustomIconRoundTrip() {
         .title_changed = title_changed,
         .renamed_title = renamed_title,
     };
+    const auto original_encoder = callbacks.encode_archive_icon;
+    callbacks.encode_archive_icon = [](const QImage&) -> std::optional<QByteArray> {
+        return std::nullopt;
+    };
+    QCOMPARE(CommitCustomMetadata(archive_state, callbacks), SaveFailure::SaveArtwork);
+    QVERIFY(!pending.isNull());
+    QVERIFY(!archive_icon.has_value());
+
+    callbacks.encode_archive_icon = [](const QImage&) -> std::optional<QByteArray> {
+        return QByteArray{};
+    };
+    QCOMPARE(CommitCustomMetadata(archive_state, callbacks), SaveFailure::SaveArtwork);
+    QVERIFY(!pending.isNull());
+    QVERIFY(!archive_icon.has_value());
+    callbacks.encode_archive_icon = original_encoder;
+
+    // Archive-save destination clears pending and sets archive_icon when unchecked.
     QCOMPARE(CommitCustomMetadata(archive_state, callbacks), SaveFailure::None);
     QVERIFY(pending.isNull());
     QCOMPARE(archive_icon.value_or(QByteArray{}), QByteArray("ARCHIVE_ICON"));
     QCOMPARE(artwork_changed_calls, 1);
+
+    // Failed empty-byte encode also preserves an already-populated archive_icon.
+    pending = QImage(64, 64, QImage::Format_RGBA8888);
+    pending.fill(QColor(16, 185, 129));
+    callbacks.encode_archive_icon = [](const QImage&) -> std::optional<QByteArray> {
+        return QByteArray{};
+    };
+    QCOMPARE(CommitCustomMetadata(archive_state, callbacks), SaveFailure::SaveArtwork);
+    QVERIFY(!pending.isNull());
+    QCOMPARE(archive_icon.value_or(QByteArray{}), QByteArray("ARCHIVE_ICON"));
+    pending = {};
+    callbacks.encode_archive_icon = original_encoder;
+
+    // Clearing a custom title when original_title is empty resets renamed_title and requests reload.
+    int reload_calls = 0;
+    callbacks.on_reload_needed = [&] { ++reload_calls; };
+    std::string clear_initial_title = "Temporary Custom Title";
+    bool clear_title_changed = false;
+    std::optional<QString> clear_renamed = u"Temporary Custom Title"_s;
+    const MetadataSaveState clear_empty_original_state{
+        .title_id = switch2_title_id,
+        .icon_in_file = false,
+        .save_icon_locally_checked = false,
+        .original_title = {},
+        .initial_title = clear_initial_title,
+        .new_title = {},
+        .remove_custom_icon = remove_custom_icon,
+        .has_custom_icon = has_custom_icon,
+        .pending_custom_icon = pending,
+        .archive_icon = archive_icon,
+        .title_changed = clear_title_changed,
+        .renamed_title = clear_renamed,
+    };
+    QCOMPARE(CommitCustomMetadata(clear_empty_original_state, callbacks), SaveFailure::None);
+    QVERIFY(clear_title_changed);
+    QVERIFY(!clear_renamed.has_value());
+    QCOMPARE(reload_calls, 1);
+    QVERIFY(ReadCustomTitle(switch2_title_id).empty());
 
     // Removal state clears custom artwork and resets has_custom_icon.
     remove_custom_icon = true;
