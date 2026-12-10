@@ -235,13 +235,22 @@ void NfcInterface::ReadMifare(HLERequestContext& ctx) {
     const auto device_handle{rp.Pop<u64>()};
     const auto buffer{ctx.ReadBuffer()};
     const auto number_of_commands{ctx.GetReadBufferNumElements<MifareReadBlockParameter>()};
-    std::vector<MifareReadBlockParameter> read_commands(number_of_commands);
-
-    memcpy(read_commands.data(), buffer.data(),
-           number_of_commands * sizeof(MifareReadBlockParameter));
+    const auto out_capacity{ctx.GetWriteBufferNumElements<MifareReadBlockData>()};
 
     LOG_INFO(Service_NFC, "called, device_handle={}, read_commands_size={}", device_handle,
              number_of_commands);
+
+    if (number_of_commands == 0 || number_of_commands > MaxMifareCommands ||
+        out_capacity < number_of_commands ||
+        number_of_commands * sizeof(MifareReadBlockParameter) > buffer.size()) {
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(TranslateResultToServiceError(ResultInvalidArgument));
+        return;
+    }
+
+    std::vector<MifareReadBlockParameter> read_commands(number_of_commands);
+    memcpy(read_commands.data(), buffer.data(),
+           number_of_commands * sizeof(MifareReadBlockParameter));
 
     std::vector<MifareReadBlockData> out_data(number_of_commands);
     auto result = GetManager()->ReadMifare(device_handle, read_commands, out_data);
@@ -260,13 +269,20 @@ void NfcInterface::WriteMifare(HLERequestContext& ctx) {
     const auto device_handle{rp.Pop<u64>()};
     const auto buffer{ctx.ReadBuffer()};
     const auto number_of_commands{ctx.GetReadBufferNumElements<MifareWriteBlockParameter>()};
-    std::vector<MifareWriteBlockParameter> write_commands(number_of_commands);
 
+    LOG_INFO(Service_NFC, "called, device_handle={}, write_commands_size={}", device_handle,
+             number_of_commands);
+
+    if (number_of_commands == 0 || number_of_commands > MaxMifareCommands ||
+        number_of_commands * sizeof(MifareWriteBlockParameter) > buffer.size()) {
+        IPC::ResponseBuilder rb{ctx, 2};
+        rb.Push(TranslateResultToServiceError(ResultInvalidArgument));
+        return;
+    }
+
+    std::vector<MifareWriteBlockParameter> write_commands(number_of_commands);
     memcpy(write_commands.data(), buffer.data(),
            number_of_commands * sizeof(MifareWriteBlockParameter));
-
-    LOG_INFO(Service_NFC, "(STUBBED) called, device_handle={}, write_commands_size={}",
-             device_handle, number_of_commands);
 
     auto result = GetManager()->WriteMifare(device_handle, write_commands);
     result = TranslateResultToServiceError(result);
@@ -325,7 +341,7 @@ Result NfcInterface::TranslateResultToServiceError(Result result) const {
 
     switch (backend) {
     case BackendType::Mifare:
-        return TranslateResultToNfp(result);
+        return TranslateResultToMifare(result);
     case BackendType::Nfp: {
         return TranslateResultToNfp(result);
     }
@@ -403,13 +419,13 @@ Result NfcInterface::TranslateResultToMifare(Result result) const {
     if (result == ResultWrongDeviceState) {
         return Mifare::ResultWrongDeviceState;
     }
-    if (result == ResultNfcDisabled) {
+    if (result == ResultNfcDisabled || result == ResultNfcNotInitialized) {
         return Mifare::ResultNfcDisabled;
     }
     if (result == ResultTagRemoved) {
         return Mifare::ResultTagRemoved;
     }
-    if (result == ResultInvalidTagType) {
+    if (result == ResultInvalidTagType || result == ResultMifareError288) {
         return Mifare::ResultNotAMifare;
     }
     LOG_WARNING(Service_NFC, "Result conversion not handled");

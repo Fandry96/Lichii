@@ -5911,7 +5911,7 @@ void MainWindow::OnLoadAmiibo() {
     }
 
     is_amiibo_file_select_active = true;
-    const QString extensions{QStringLiteral("*.bin")};
+    const QString extensions{QStringLiteral("*.bin *.dump *.sky")};
     const QString file_filter = tr("Amiibo File (%1);; All Files (*.*)").arg(extensions);
     const QString filename = QFileDialog::getOpenFileName(this, tr("Load Amiibo"), {}, file_filter);
     is_amiibo_file_select_active = false;
@@ -8173,7 +8173,10 @@ bool MainWindow::DropAction(QDropEvent* event) {
     const QMimeData* mime_data = event->mimeData();
     const QString& filename = mime_data->urls().at(0).toLocalFile();
 
-    if (emulation_running && QFileInfo(filename).suffix() == QStringLiteral("bin")) {
+    const QString suffix = QFileInfo(filename).suffix().toLower();
+    if (emulation_running &&
+        (suffix == QStringLiteral("bin") || suffix == QStringLiteral("dump") ||
+         suffix == QStringLiteral("sky"))) {
         // Amiibo
         LoadAmiibo(filename);
     } else {
