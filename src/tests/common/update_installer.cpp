@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <random>
 #include <set>
 #ifndef _WIN32
 #include <unistd.h>
@@ -19,17 +20,17 @@ namespace {
 
 struct TempDir {
     TempDir() {
-        path = fs::temp_directory_path() /
-               ("lichii-update-installer-" + std::to_string(std::rand()) + "-" +
-                std::to_string(counter++));
-        fs::create_directories(path);
+        std::random_device random;
+        do {
+            path = fs::temp_directory_path() /
+                   ("lichii-update-installer-" + std::to_string(random()));
+        } while (!fs::create_directory(path));
     }
     ~TempDir() {
         std::error_code ec;
         fs::remove_all(path, ec);
     }
     fs::path path;
-    static inline int counter = 0;
 };
 
 void Write(const fs::path& file, const std::string& content) {

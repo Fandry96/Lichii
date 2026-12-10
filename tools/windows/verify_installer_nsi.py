@@ -190,10 +190,28 @@ class InstallerScriptInvariantsTests(unittest.TestCase):
         self.assertNotIn('"$INSTDIR\\lichii.exe" %1', self.nsi)
         self.assertIn("DeleteRegKey /ifempty HKCU", self.nsi)
         self.assertIn("OpenWithProgids", self.nsi)
+        for ext in (".nsp", ".xci", ".nro", ".kip", ".nx", ".nup"):
+            self.assertIn(ext, self.nsi)
+            self.assertIn(f'WriteRegStr HKCU "Software\\Classes\\{ext}" "" "${{PRODUCT_PROGID}}"', self.nsi)
+            self.assertIn(
+                f'WriteRegStr HKCU "Software\\Classes\\{ext}\\OpenWithProgids" "${{PRODUCT_PROGID}}" ""',
+                self.nsi,
+            )
+            self.assertIn(f'!insertmacro UNREGISTER_EXTENSION "{ext}"', self.nsi)
 
     def test_safe_prior_uninstall_guard_and_running_check(self) -> None:
         self.assertIn("Call EnsureNotRunning", self.nsi)
         self.assertIn("Call un.EnsureNotRunning", self.nsi)
+        self.assertNotRegex(self.nsi, r'FileOpen\s+\$\d+\s+"\$INSTDIR\\lichii\.exe"\s+a')
+        self.assertRegex(
+            self.nsi,
+            r"kernel32::CreateFileW\([^)]*0x80000000,\s*i\s+0,",
+        )
+        self.assertIn("kernel32::CloseHandle(", self.nsi)
+        self.assertIn("$1 == 32", self.nsi)
+        self.assertIn("$1 == 5", self.nsi)
+        for exe in ("lichii.exe", "eden-cli.exe", "lichii-updater.exe"):
+            self.assertIn(f'"$INSTDIR\\{exe}"', self.nsi)
         self.assertRegex(
             self.nsi,
             r'ClearErrors\s+ExecWait\s+\'"\$INSTDIR\\uninst\.exe" /S _\?=\$INSTDIR\' \$0',
@@ -201,12 +219,24 @@ class InstallerScriptInvariantsTests(unittest.TestCase):
         self.assertIn("${If} ${Errors}", self.nsi)
         self.assertIn("${If} $0 != 0", self.nsi)
 
+    def test_upgrade_preserves_preferences_in_oninit(self) -> None:
+        oninit_match = re.search(r"(?s)Function \.onInit\b.*?FunctionEnd", self.nsi)
+        self.assertIsNotNone(oninit_match)
+        oninit = oninit_match.group(0)
+        self.assertIn('${FileExists} "$INSTDIR\\uninst.exe"', oninit)
+        self.assertIn('ReadRegStr $0 HKCU "${PRODUCT_UNINST_KEY}" "InstallLocation"', oninit)
+        self.assertIn('${FileExists} "$DESKTOP\\${PRODUCT_NAME}.lnk"', oninit)
+        self.assertIn('ReadRegStr $1 HKCU "Software\\Classes\\.nsp" ""', oninit)
+        self.assertIn("${PRODUCT_PROGID}", oninit)
+
     def test_manifest_driven_uninstall_matches_updater_and_never_rmdirs_instdir(self) -> None:
         self.assertIn("install-manifest.txt", self.nsi)
         self.assertIn("Call un.RemoveManifestFile", self.nsi)
         self.assertIn("Call un.ConvertUtf8ManifestToUtf16", self.nsi)
         self.assertIn("MultiByteToWideChar(i 65001", self.nsi)
         self.assertIn("FileReadUTF16LE $0 $1", self.nsi)
+        self.assertIn("Exch $0", self.nsi)
+        self.assertIn("$2 >= 1023", self.nsi)
         # Only updater-owned dot-folders may use RMDir /r; never $INSTDIR or user/.
         rmdir_r_targets = re.findall(r'(?im)^\s*RMDir\s+/r\s+"([^"]+)"', self.nsi)
         self.assertEqual(

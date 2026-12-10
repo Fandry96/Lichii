@@ -113,18 +113,42 @@ Var RegisterFileAssoc
 
 ; MUI end ------
 
-; Verify that lichii.exe in $INSTDIR is not locked by a running instance.
+; Verify that a shipped executable in $INSTDIR is not locked by a running instance.
+; Uses GENERIC_READ with exclusive sharing (dwShareMode=0) so read-only .exe files work cleanly.
 !macro ENSURE_NOT_RUNNING UNPREFIX
-Function ${UNPREFIX}EnsureNotRunning
-  IfFileExists "$INSTDIR\lichii.exe" 0 done
-    ClearErrors
-    FileOpen $0 "$INSTDIR\lichii.exe" a
-    ${If} ${Errors}
-      MessageBox MB_OK|MB_ICONSTOP "Lichii appears to be running in $INSTDIR.$\r$\nPlease close Lichii and try again."
-      Abort
+Function ${UNPREFIX}CheckExeNotRunning
+  Exch $2 ; executable path
+  Push $0
+  Push $1
+  ${If} ${FileExists} "$2"
+    ; ?e captures GetLastError() immediately (32 = ERROR_SHARING_VIOLATION, 5 = ERROR_ACCESS_DENIED).
+    System::Call 'kernel32::CreateFileW(w r2, i 0x80000000, i 0, p 0, i 3, i 0x80, p 0) p .r0 ?e'
+    Pop $1
+    ${If} $0 == -1
+      ${If} $1 == 32
+      ${OrIf} $1 == 5
+        Pop $1
+        Pop $0
+        Pop $2
+        MessageBox MB_OK|MB_ICONSTOP "Lichii appears to be running in $INSTDIR.$\r$\nPlease close Lichii and try again."
+        Abort
+      ${EndIf}
+    ${ElseIf} $0 != 0
+      System::Call 'kernel32::CloseHandle(p r0)'
     ${EndIf}
-    FileClose $0
-  done:
+  ${EndIf}
+  Pop $1
+  Pop $0
+  Pop $2
+FunctionEnd
+
+Function ${UNPREFIX}EnsureNotRunning
+  Push "$INSTDIR\lichii.exe"
+  Call ${UNPREFIX}CheckExeNotRunning
+  Push "$INSTDIR\eden-cli.exe"
+  Call ${UNPREFIX}CheckExeNotRunning
+  Push "$INSTDIR\lichii-updater.exe"
+  Call ${UNPREFIX}CheckExeNotRunning
 FunctionEnd
 !macroend
 
@@ -257,6 +281,34 @@ Function .onInit
   StrCpy $DesktopShortcut 1
   StrCpy $RegisterFileAssoc 0
 
+  ; On upgrade, preserve existing desktop shortcut and file-association choices.
+  StrCpy $0 ""
+  ClearErrors
+  ReadRegStr $0 HKCU "${PRODUCT_UNINST_KEY}" "InstallLocation"
+  ${If} ${Errors}
+    StrCpy $0 ""
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\uninst.exe"
+  ${OrIf} $0 != ""
+    ${If} ${FileExists} "$DESKTOP\${PRODUCT_NAME}.lnk"
+      StrCpy $DesktopShortcut 1
+    ${Else}
+      StrCpy $DesktopShortcut 0
+    ${EndIf}
+    StrCpy $1 ""
+    ClearErrors
+    ReadRegStr $1 HKCU "Software\Classes\.nsp" ""
+    ${If} ${Errors}
+      StrCpy $1 ""
+    ${EndIf}
+    ${If} $1 == "${PRODUCT_PROGID}"
+    ${OrIf} $1 == "${PRODUCT_NAME}"
+      StrCpy $RegisterFileAssoc 1
+    ${Else}
+      StrCpy $RegisterFileAssoc 0
+    ${EndIf}
+  ${EndIf}
+
   !insertmacro MUI_LANGDLL_DISPLAY
 FunctionEnd
 
@@ -276,7 +328,7 @@ Function optionsPageCreate
   Pop $DesktopShortcutCheckbox
   ${NSD_SetState} $DesktopShortcutCheckbox $DesktopShortcut
 
-  ${NSD_CreateCheckbox} 0u 18u 100% 12u "Register Switch file associations (.nsp, .xci, .nro, .kip) for current user"
+  ${NSD_CreateCheckbox} 0u 18u 100% 12u "Register Switch file associations (.nsp, .xci, .nro, .kip, .nx, .nup) for current user"
   Pop $FileAssocCheckbox
   ${NSD_SetState} $FileAssocCheckbox $RegisterFileAssoc
 
@@ -356,6 +408,10 @@ Section -Post
     WriteRegStr HKCU "Software\Classes\.nro\OpenWithProgids" "${PRODUCT_PROGID}" ""
     WriteRegStr HKCU "Software\Classes\.kip" "" "${PRODUCT_PROGID}"
     WriteRegStr HKCU "Software\Classes\.kip\OpenWithProgids" "${PRODUCT_PROGID}" ""
+    WriteRegStr HKCU "Software\Classes\.nx" "" "${PRODUCT_PROGID}"
+    WriteRegStr HKCU "Software\Classes\.nx\OpenWithProgids" "${PRODUCT_PROGID}" ""
+    WriteRegStr HKCU "Software\Classes\.nup" "" "${PRODUCT_PROGID}"
+    WriteRegStr HKCU "Software\Classes\.nup\OpenWithProgids" "${PRODUCT_PROGID}" ""
   ${EndIf}
 SectionEnd
 
@@ -363,6 +419,7 @@ SectionEnd
 ; so FileReadUTF16LE decodes non-ASCII paths losslessly regardless of the Windows ANSI code page.
 ; Pushes "1" on success, "0" on failure.
 Function un.ConvertUtf8ManifestToUtf16
+  Push $0
   Push $1
   Push $2
   Push $3
@@ -432,7 +489,7 @@ Function un.ConvertUtf8ManifestToUtf16
   Pop $3
   Pop $2
   Pop $1
-  Push $0
+  Exch $0
 FunctionEnd
 
 Section Uninstall
@@ -463,6 +520,33 @@ Section Uninstall
         ${EndIf}
         ${If} ${Errors}
           ${ExitDo}
+        ${EndIf}
+
+        ; Guard against NSIS's 1023-char FileRead limit splitting an overlong line into a fake half-path.
+        StrLen $2 $1
+        StrCpy $4 $1 1 -1
+        ${If} $2 >= 1023
+        ${AndIf} $4 != "$\r"
+        ${AndIf} $4 != "$\n"
+          ${Do}
+            ClearErrors
+            ${If} $3 == "1"
+              FileReadUTF16LE $0 $1
+            ${Else}
+              FileRead $0 $1
+            ${EndIf}
+            ${If} ${Errors}
+              ${ExitDo}
+            ${EndIf}
+            StrLen $2 $1
+            StrCpy $4 $1 1 -1
+            ${If} $4 == "$\r"
+            ${OrIf} $4 == "$\n"
+            ${OrIf} $2 < 1023
+              ${ExitDo}
+            ${EndIf}
+          ${Loop}
+          StrCpy $1 ""
         ${EndIf}
 
         ; Strip trailing CR/LF characters
@@ -507,6 +591,8 @@ Section Uninstall
   !insertmacro UNREGISTER_EXTENSION ".xci"
   !insertmacro UNREGISTER_EXTENSION ".nro"
   !insertmacro UNREGISTER_EXTENSION ".kip"
+  !insertmacro UNREGISTER_EXTENSION ".nx"
+  !insertmacro UNREGISTER_EXTENSION ".nup"
   DeleteRegKey HKCU "Software\Classes\${PRODUCT_PROGID}"
   DeleteRegKey HKCU "Software\Classes\${PRODUCT_NAME}"
 
