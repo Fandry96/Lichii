@@ -26,7 +26,8 @@ class NfcDevice;
 
 class DeviceManager {
 public:
-    explicit DeviceManager(Core::System& system_, KernelHelpers::ServiceContext& service_context_);
+    explicit DeviceManager(Core::System& system_, KernelHelpers::ServiceContext& service_context_,
+                           std::shared_ptr<Service::Set::ISystemSettingsServer> set_sys_ = nullptr);
     ~DeviceManager();
 
     // Nfc device manager

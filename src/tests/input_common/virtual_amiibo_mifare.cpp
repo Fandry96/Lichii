@@ -6,6 +6,10 @@
 #include <filesystem>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/fs/file.h"
@@ -239,6 +243,7 @@ TEST_CASE("VirtualAmiibo preserves preexisting .tmp files and 572-byte amiibo tr
 #ifndef _WIN32
     // 3. On POSIX, writing through a symlink updates the target and keeps the symlink intact.
     const auto target_path = WriteTempFile(temp.Path(), "real_crystal.sky", MakeMifareImage(0x55));
+    REQUIRE(::chmod(target_path.c_str(), 0644) == 0);
     const auto link_path = temp.Path() / "linked_crystal.sky";
     std::filesystem::create_symlink(target_path, link_path);
     InputCommon::VirtualAmiibo sym_amiibo{"virtual_amiibo_symlink"};
@@ -247,10 +252,64 @@ TEST_CASE("VirtualAmiibo preserves preexisting .tmp files and 572-byte amiibo tr
             InputCommon::VirtualAmiibo::Info::Success);
     REQUIRE(sym_amiibo.WriteMifareData(kPad, req) == Common::Input::NfcState::Success);
     CHECK(std::filesystem::is_symlink(link_path));
+    struct stat target_stat{};
+    REQUIRE(::stat(target_path.c_str(), &target_stat) == 0);
+    CHECK((target_stat.st_mode & 0777) == 0644);
     const auto target_after = ReadFileBytes(target_path);
     CHECK(std::memcmp(target_after.data() + 4 * kBlockSize, req.data[0].data.data(), kBlockSize) ==
           0);
 #endif
+}
+
+TEST_CASE("VirtualAmiibo span loads clamp 572-byte signed amiibos and zero 532-byte tails",
+          "[input_common][nfc][mifare]") {
+    constexpr std::size_t kAmiiboSize = 0x21C;
+    constexpr std::size_t kAmiiboNoPasswordSize = 0x214;
+    constexpr std::size_t kSignedAmiiboSize = 0x23C;
+
+    InputCommon::VirtualAmiibo amiibo{"virtual_amiibo_span_bounds"};
+    StartPolling(amiibo);
+
+    // First load a 1024-byte MIFARE tag filled with 0xFE so the internal vector grows to 0x400
+    // with non-zero trailing bytes.
+    auto mifare = MakeMifareImage(0xFE);
+    std::fill(mifare.begin(), mifare.end(), u8{0xFE});
+    REQUIRE(amiibo.LoadAmiibo(std::span<u8>{mifare}) == InputCommon::VirtualAmiibo::Info::Success);
+    REQUIRE(amiibo.CloseAmiibo() == InputCommon::VirtualAmiibo::Info::Success);
+
+    // Loading a 532-byte passwordless amiibo must zero [0x214..0x21C) instead of keeping MIFARE tail.
+    std::vector<u8> short_amiibo(kAmiiboNoPasswordSize, 0x33);
+    REQUIRE(amiibo.LoadAmiibo(std::span<u8>{short_amiibo}) ==
+            InputCommon::VirtualAmiibo::Info::Success);
+    std::vector<u8> read_short;
+    REQUIRE(amiibo.ReadAmiiboData(kPad, read_short) == Common::Input::NfcState::Success);
+    REQUIRE(read_short.size() == kAmiiboSize);
+    CHECK(std::all_of(read_short.begin(), read_short.begin() + kAmiiboNoPasswordSize,
+                      [](u8 b) { return b == 0x33; }));
+    CHECK(std::all_of(read_short.begin() + kAmiiboNoPasswordSize, read_short.end(),
+                      [](u8 b) { return b == 0x00; }));
+    REQUIRE(amiibo.CloseAmiibo() == InputCommon::VirtualAmiibo::Info::Success);
+
+    // Loading a 572-byte signed amiibo via span must clamp to 0x21C without heap overflow.
+    std::vector<u8> signed_amiibo(kSignedAmiiboSize, 0x7A);
+    std::fill(signed_amiibo.begin() + kAmiiboSize, signed_amiibo.end(), u8{0xEE});
+    REQUIRE(amiibo.LoadAmiibo(std::span<u8>{signed_amiibo}) ==
+            InputCommon::VirtualAmiibo::Info::Success);
+    std::vector<u8> read_signed;
+    REQUIRE(amiibo.ReadAmiiboData(kPad, read_signed) == Common::Input::NfcState::Success);
+    CHECK(read_signed == std::vector<u8>(kAmiiboSize, 0x7A));
+}
+
+TEST_CASE("Empty-span WriteMifareData respects base NotSupported and WrongDeviceState contracts",
+          "[input_common][nfc][mifare]") {
+    auto null_out = Common::Input::CreateOutputDeviceFromString("engine:null");
+    REQUIRE(null_out != nullptr);
+    CHECK(null_out->WriteMifareData(std::span<const Common::Input::MifareData>{}) ==
+          Common::Input::NfcState::NotSupported);
+
+    InputCommon::VirtualAmiibo idle_amiibo{"virtual_amiibo_empty_span"};
+    CHECK(idle_amiibo.WriteMifareData(kPad, std::span<const Common::Input::MifareData>{}) ==
+          Common::Input::NfcState::WrongDeviceState);
 }
 
 } // namespace

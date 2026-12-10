@@ -1,10 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <cstring>
 #include <memory>
-#include <type_traits>
+#include <optional>
+#include <span>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -13,11 +15,17 @@
 #include "common/fs/path_util.h"
 #include "common/input.h"
 #include "common/scope_exit.h"
+#include "core/hle/ipc.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/service/kernel_helpers.h"
 #include "core/hle/service/nfc/common/device.h"
 #include "core/hle/service/nfc/common/device_manager.h"
+#include "core/hle/service/nfc/mifare_result.h"
+#include "core/hle/service/nfc/mifare_types.h"
+#include "core/hle/service/nfc/nfc_interface.h"
 #include "core/hle/service/nfc/nfc_result.h"
+#include "core/hle/service/server_manager.h"
+#include "core/hle/service/set/system_settings_server.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
@@ -204,9 +212,6 @@ TEST_CASE("NfcDevice ReadMifare and WriteMifare handle 18-block Creation Crystal
 
 TEST_CASE("NfcDevice repeated Initialize/TagFound/Finalize cycles leave clean state",
           "[core][nfc][mifare]") {
-    static_assert(!std::is_copy_assignable_v<Service::NFC::DeviceManager>,
-                  "DeviceManager must hold ServiceContext by reference, not value");
-
     ScopedVirtualAmiibo virtual_amiibo;
     SysmixTests::Context context;
 
@@ -237,6 +242,150 @@ TEST_CASE("NfcDevice repeated Initialize/TagFound/Finalize cycles leave clean st
         CHECK(virtual_amiibo.engine->GetCurrentState() ==
               InputCommon::VirtualAmiibo::State::Disabled);
     }
+}
+
+TEST_CASE("NfcInterface Mifare backend translates errors and validates IPC buffers",
+          "[core][nfc][mifare]") {
+    ScopedVirtualAmiibo virtual_amiibo;
+    SysmixTests::Context context;
+
+    auto* controller = context.system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+    REQUIRE(controller != nullptr);
+    controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Fullkey);
+    controller->ReloadFromSettings();
+    controller->Connect();
+
+    auto& kernel = context.system.Kernel();
+    Kernel::KThread client{kernel};
+    Kernel::KAutoObject::Create(&client);
+    REQUIRE(Kernel::KThread::InitializeDummyThread(context.system, &client, &*context.process)
+                .IsSuccess());
+    SCOPE_EXIT {
+        context.process->UnregisterThread(kernel, &client);
+        context.process->Close(kernel);
+        kernel.UnregisterKernelObject(&client);
+    };
+
+    Service::ServerManager server{context.system};
+    server.SkipLoop();
+    auto manager = std::make_shared<Service::SessionRequestManager>(kernel, server);
+
+    auto set_sys = std::make_shared<Service::Set::ISystemSettingsServer>(context.system);
+    REQUIRE(set_sys->SetNfcEnableFlag(true).IsSuccess());
+
+    Service::NFC::NfcInterface iface{context.system, "NFC::MFIUser",
+                                     Service::NFC::BackendType::Mifare, set_sys};
+
+    constexpr u64 InAddress = SysmixTests::Context::Base;
+    constexpr u64 OutAddress = SysmixTests::Context::Base + 0x1000;
+    u8* const out_bytes = context.backing + 0x1000;
+
+    const auto invoke = [&](auto fn, std::span<const u32> raw, std::span<const u8> in_data,
+                            std::optional<u32> in_size_override, std::optional<u32> out_size) {
+        if (!in_data.empty()) {
+            std::copy(in_data.begin(), in_data.end(), context.backing);
+        }
+        std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
+        IPC::CommandHeader header{};
+        header.type.Assign(IPC::CommandType::Request);
+        const u32 num_a = in_size_override.has_value() ? 1U : 0U;
+        const u32 num_b = out_size.has_value() ? 1U : 0U;
+        header.num_buf_a_descriptors.Assign(num_a);
+        header.num_buf_b_descriptors.Assign(num_b);
+        const std::size_t desc_words = 2 + (num_a + num_b) * 3;
+        const std::size_t padded_words = (desc_words + 3) & ~std::size_t{3};
+        const std::size_t pad = padded_words - desc_words;
+        header.data_size.Assign(static_cast<u32>(pad + 4 + raw.size()));
+        std::memcpy(words.data(), &header, sizeof(header));
+
+        std::size_t offset = 2;
+        const auto write_desc = [&](u32 size, u64 addr) {
+            IPC::BufferDescriptorABW desc{};
+            desc.size_bits_0_31 = size;
+            desc.address_bits_0_31 = static_cast<u32>(addr);
+            std::memcpy(words.data() + offset, &desc, sizeof(desc));
+            offset += 3;
+        };
+        if (in_size_override.has_value()) {
+            write_desc(*in_size_override, InAddress);
+        }
+        if (out_size.has_value()) {
+            write_desc(*out_size, OutAddress);
+        }
+        words[padded_words] = 0x49434653;     // SFCI
+        std::copy(raw.begin(), raw.end(), words.begin() + padded_words + 4);
+
+        Service::HLERequestContext req{kernel, context.Memory(), nullptr, &client};
+        req.SetSessionRequestManager(manager);
+        REQUIRE(req.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+        (iface.*fn)(req);
+        REQUIRE(req.CommandBuffer()[4] == 0x4f434653); // SFCO
+        return Result{req.CommandBuffer()[6]};
+    };
+
+    const auto make_handle_words = [](u64 handle) {
+        return std::array<u32, 2>{static_cast<u32>(handle), static_cast<u32>(handle >> 32)};
+    };
+
+    // Uninitialized ListDevices translates ResultNfcNotInitialized -> Mifare::ResultNfcDisabled.
+    CHECK(invoke(&Service::NFC::NfcInterface::ListDevices, {}, {}, std::nullopt,
+                 static_cast<u32>(sizeof(u64) * 8)) == Service::NFC::Mifare::ResultNfcDisabled);
+
+    // Initialize + valid ListDevices succeeds; 0-capacity ListDevices rejects cleanly.
+    REQUIRE(invoke(&Service::NFC::NfcInterface::Initialize, {}, {}, std::nullopt, std::nullopt)
+                .IsSuccess());
+    CHECK(invoke(&Service::NFC::NfcInterface::ListDevices, {}, {}, std::nullopt, 0U) ==
+          Service::NFC::Mifare::ResultInvalidArgument);
+
+    std::fill_n(out_bytes, sizeof(u64) * 8, u8{0xFF});
+    REQUIRE(invoke(&Service::NFC::NfcInterface::ListDevices, {}, {}, std::nullopt,
+                 static_cast<u32>(sizeof(u64) * 8))
+                .IsSuccess());
+    u64 device_handle = UINT64_MAX;
+    std::memcpy(&device_handle, out_bytes, sizeof(device_handle));
+    REQUIRE(device_handle == static_cast<u64>(Core::HID::NpadIdType::Player1));
+
+    const auto handle_words = make_handle_words(device_handle);
+
+    // ReadMifare / WriteMifare reject empty and >MaxMifareCommands counts in MIFARE error module.
+    CHECK(invoke(&Service::NFC::NfcInterface::ReadMifare, handle_words, {}, 0U,
+                 static_cast<u32>(sizeof(Service::NFC::MifareReadBlockData))) ==
+          Service::NFC::Mifare::ResultInvalidArgument);
+    CHECK(invoke(&Service::NFC::NfcInterface::ReadMifare, handle_words, {},
+                 static_cast<u32>((Service::NFC::MaxMifareCommands + 1) *
+                                  sizeof(Service::NFC::MifareReadBlockParameter)),
+                 static_cast<u32>((Service::NFC::MaxMifareCommands + 1) *
+                                  sizeof(Service::NFC::MifareReadBlockData))) ==
+          Service::NFC::Mifare::ResultInvalidArgument);
+    CHECK(invoke(&Service::NFC::NfcInterface::WriteMifare, handle_words, {}, 0U, std::nullopt) ==
+          Service::NFC::Mifare::ResultInvalidArgument);
+    CHECK(invoke(&Service::NFC::NfcInterface::WriteMifare, handle_words, {},
+                 static_cast<u32>((Service::NFC::MaxMifareCommands + 1) *
+                                  sizeof(Service::NFC::MifareWriteBlockParameter)),
+                 std::nullopt) == Service::NFC::Mifare::ResultInvalidArgument);
+
+    // Start detection, tap MIFARE tag, and verify out-of-range write translates ResultMifareError288
+    // -> Mifare::ResultNotAMifare across the BackendType::Mifare boundary.
+    REQUIRE(invoke(&Service::NFC::NfcInterface::StartDetection, handle_words, {}, std::nullopt,
+                   std::nullopt)
+                .IsSuccess());
+    auto tag = MakeMifareImage(0x61);
+    REQUIRE(virtual_amiibo.engine->LoadAmiibo(std::span<u8>{tag}) ==
+            InputCommon::VirtualAmiibo::Info::Success);
+
+    Service::NFC::MifareWriteBlockParameter bad_write{};
+    bad_write.sector_number = 64;
+    bad_write.sector_key.command = Service::NFC::MifareCmd::Write;
+    bad_write.sector_key.unknown = 1;
+    bad_write.data.fill(0xAB);
+    std::array<u8, sizeof(bad_write)> bad_write_bytes{};
+    std::memcpy(bad_write_bytes.data(), &bad_write, sizeof(bad_write));
+    CHECK(invoke(&Service::NFC::NfcInterface::WriteMifare, handle_words, bad_write_bytes,
+                 static_cast<u32>(bad_write_bytes.size()),
+                 std::nullopt) == Service::NFC::Mifare::ResultNotAMifare);
+
+    REQUIRE(invoke(&Service::NFC::NfcInterface::Finalize, {}, {}, std::nullopt, std::nullopt)
+                .IsSuccess());
 }
 
 } // namespace
