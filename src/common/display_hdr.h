@@ -102,7 +102,7 @@ public:
     [[nodiscard]] std::optional<DisplayHdrTarget> ActiveTarget() const;
 
     static bool RecoverPendingRestore(const std::filesystem::path& marker_path,
-                                      const DisplayHdrSwitchBackend& backend);
+                                      const DisplayHdrSwitchBackend& recovery_backend);
 
 private:
     bool ReleaseLocked(bool blocking_lock);
@@ -173,7 +173,10 @@ public:
     /// Restores SDR on the monitor switched by AcquireAutoHdr (no-op if Lichii did not switch it).
     void ReleaseAutoHdr();
 
-    /// Non-blocking variant for unhandled-exception handlers.
+    /// Restores SDR via hdr_switch without sampling DXGI or updating cached display state.
+    void ReleaseAutoHdrWithoutSample();
+
+    /// Non-blocking variant for unhandled-exception and console-control handlers.
     void TryReleaseAutoHdr();
 
     [[nodiscard]] bool HasPendingAutoHdr() const;
