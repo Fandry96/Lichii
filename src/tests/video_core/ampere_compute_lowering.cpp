@@ -283,6 +283,9 @@ TEST_CASE("Ampere LEA.HI carry-out lowers across cbuf, register, immediate, unif
         const auto lowered_sext_zero = LowerToMaxwell(std::array{sext_zero_shift, Exit});
         INFO(lowered_sext_zero.error);
         REQUIRE(static_cast<bool>(lowered_sext_zero));
+        REQUIRE_FALSE(lowered_sext_zero.instructions.empty());
+        CHECK(((lowered_sext_zero.instructions[0] >> 48) & 0xffffULL) == 0x3829ULL);
+        CHECK(((lowered_sext_zero.instructions[0] >> 20) & 0x7ffffULL) == 31U);
 
         // Rc != RZ with non-zero shift (shift=4) and carry_out != 7: LEA.HI P1, R1, R2, R3, R4, 0x4
         const Instruction reg_shifted{{0x02017211, 0x00000003, 0x07832004, 0x000fe400}};
