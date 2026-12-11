@@ -659,3 +659,241 @@ TEST_CASE("Disconnected dead-owner monitor uses companion marker without blockin
     REQUIRE(controller.Release());
     CHECK_FALSE(hdr_a);
 }
+
+TEST_CASE("RecoverPendingRestore leaves unrelated hdr_restore_* files untouched",
+          "[common][display_hdr]") {
+    const Tests::TempDir temp_dir{"hdr_companion_strict_name"};
+    const auto marker = temp_dir / "marker.txt";
+    const auto notes = temp_dir / "hdr_restore_notes.txt";
+    const auto bad_hex = temp_dir / "hdr_restore_0123456789abcdeg.txt";
+    const auto short_hex = temp_dir / "hdr_restore_0123456789abcdef.dat";
+
+    const auto write_text = [](const std::filesystem::path& path, const std::string& content) {
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        REQUIRE(out.is_open());
+        out << content;
+    };
+    const auto read_text = [](const std::filesystem::path& path) {
+        std::ifstream in(path, std::ios::binary);
+        REQUIRE(in.is_open());
+        return std::string{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    };
+
+    write_text(notes, "user notes\n");
+    write_text(bad_hex, "not a companion marker\n");
+    write_text(short_hex, "wrong extension\n");
+
+    const DisplayHdrTarget monitor_a{0x1234U, 0, 10U, R"(\\?\DISPLAY#MON_A)"};
+    bool hdr_a = true;
+    REQUIRE(Common::WriteHdrRestoreMarker(
+        marker, HdrRestoreRecord{.target = monitor_a, .owner_pid = 1111U, .owner_start_time = 2222U}));
+
+    DisplayHdrSwitchBackend backend{
+        .resolve_target = {},
+        .enumerate_targets = [&]() -> std::vector<DisplayHdrTarget> { return {monitor_a}; },
+        .query_state = [&](const DisplayHdrTarget& t) -> std::optional<DisplayHdrCapability> {
+            if (t == monitor_a) {
+                return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_a};
+            }
+            return std::nullopt;
+        },
+        .set_state = [&](const DisplayHdrTarget& t, bool enable) {
+            if (t == monitor_a) {
+                hdr_a = enable;
+                return true;
+            }
+            return false;
+        },
+        .current_process_identity = {},
+        .is_process_alive = [](u64, u64) { return false; },
+    };
+
+    REQUIRE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK_FALSE(hdr_a);
+    CHECK(std::filesystem::exists(notes));
+    CHECK(read_text(notes) == "user notes\n");
+    CHECK(std::filesystem::exists(bad_hex));
+    CHECK(read_text(bad_hex) == "not a companion marker\n");
+    CHECK(std::filesystem::exists(short_hex));
+    CHECK(read_text(short_hex) == "wrong extension\n");
+}
+
+TEST_CASE("Release verifies monitor_device_path before toggling SDR and preserves marker when disconnected",
+          "[common][display_hdr]") {
+    const Tests::TempDir temp_dir{"hdr_release_device_path"};
+    const auto marker = temp_dir / "marker.txt";
+
+    const DisplayHdrTarget monitor_a{0x1234U, 0, 10U, R"(\\?\DISPLAY#MON_A)"};
+    const DisplayHdrTarget monitor_b_reused_id{0x1234U, 0, 10U, R"(\\?\DISPLAY#MON_B)"};
+    const DisplayHdrTarget monitor_a_new_id{0x1234U, 0, 77U, R"(\\?\DISPLAY#MON_A)"};
+    void* const win = reinterpret_cast<void*>(1);
+
+    enum class Topology {
+        OriginalA,
+        ReplacedWithBOnSameId,
+        BothWithAMovedToNewId,
+    };
+    Topology topology = Topology::OriginalA;
+    bool hdr_a = false;
+    bool hdr_b = true;
+    std::vector<std::pair<DisplayHdrTarget, bool>> set_calls;
+
+    DisplayHdrSwitchBackend backend{
+        .resolve_target = [&](void*) -> std::optional<DisplayHdrTarget> {
+            switch (topology) {
+            case Topology::OriginalA:
+                return monitor_a;
+            case Topology::ReplacedWithBOnSameId:
+                return monitor_b_reused_id;
+            case Topology::BothWithAMovedToNewId:
+                return monitor_a_new_id;
+            }
+            return std::nullopt;
+        },
+        .enumerate_targets = [&]() -> std::vector<DisplayHdrTarget> {
+            switch (topology) {
+            case Topology::OriginalA:
+                return {monitor_a};
+            case Topology::ReplacedWithBOnSameId:
+                return {monitor_b_reused_id};
+            case Topology::BothWithAMovedToNewId:
+                return {monitor_b_reused_id, monitor_a_new_id};
+            }
+            return {};
+        },
+        .query_state = [&](const DisplayHdrTarget& t) -> std::optional<DisplayHdrCapability> {
+            if (t.monitor_device_path == monitor_a.monitor_device_path) {
+                return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_a};
+            }
+            if (t.monitor_device_path == monitor_b_reused_id.monitor_device_path) {
+                return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_b};
+            }
+            return std::nullopt;
+        },
+        .set_state = [&](const DisplayHdrTarget& t, bool enable) {
+            set_calls.emplace_back(t, enable);
+            if (t.monitor_device_path == monitor_a.monitor_device_path) {
+                hdr_a = enable;
+                return true;
+            }
+            if (t.monitor_device_path == monitor_b_reused_id.monitor_device_path) {
+                hdr_b = enable;
+                return true;
+            }
+            return false;
+        },
+        .current_process_identity = []() -> std::pair<u64, u64> { return {4242U, 999999U}; },
+        .is_process_alive = [](u64, u64) { return false; },
+    };
+
+    WindowsHdrSwitchController controller{backend};
+    REQUIRE(controller.Acquire(win, HdrMode::Auto, true, marker));
+    REQUIRE(hdr_a);
+    set_calls.clear();
+
+    // Monitor A disconnected and Monitor B reused (0x1234, 0, 10U): Release must refuse to touch
+    // Monitor B and must preserve the pending restore marker for Monitor A.
+    topology = Topology::ReplacedWithBOnSameId;
+    CHECK_FALSE(controller.Release());
+    CHECK(set_calls.empty());
+    CHECK(hdr_b);
+    CHECK(hdr_a);
+    CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{monitor_a});
+    const auto pending = Common::ReadHdrRestoreMarker(marker);
+    REQUIRE(pending.has_value());
+    CHECK(pending->target == monitor_a);
+
+    // Monitor A reconnects at a new target_id while B holds the old target_id: Release restores A
+    // via its verified new target without touching B.
+    topology = Topology::BothWithAMovedToNewId;
+    REQUIRE(controller.Release());
+    REQUIRE(set_calls.size() == 1);
+    CHECK(set_calls[0].first == monitor_a_new_id);
+    CHECK_FALSE(set_calls[0].second);
+    CHECK_FALSE(hdr_a);
+    CHECK(hdr_b);
+    CHECK_FALSE(controller.ActiveTarget().has_value());
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status ==
+          HdrRestoreMarkerStatus::MissingOrCompleted);
+}
+
+TEST_CASE("Acquire re-resolves target window when window moves during crash recovery",
+          "[common][display_hdr]") {
+    const Tests::TempDir temp_dir{"hdr_acquire_reresolve"};
+    const auto marker = temp_dir / "marker.txt";
+
+    const DisplayHdrTarget monitor_a{0x1234U, 0, 10U, R"(\\?\DISPLAY#MON_A)"};
+    const DisplayHdrTarget monitor_b{0x1234U, 0, 20U, R"(\\?\DISPLAY#MON_B)"};
+    void* const win = reinterpret_cast<void*>(1);
+
+    bool hdr_a = true;
+    bool hdr_b = false;
+    bool window_on_b = false;
+    bool disappear_during_recovery = false;
+
+    REQUIRE(Common::WriteHdrRestoreMarker(
+        marker, HdrRestoreRecord{.target = monitor_a, .owner_pid = 1111U, .owner_start_time = 2222U}));
+
+    DisplayHdrSwitchBackend backend{
+        .resolve_target = [&](void*) -> std::optional<DisplayHdrTarget> {
+            if (disappear_during_recovery && !hdr_a) {
+                return std::nullopt;
+            }
+            return window_on_b ? monitor_b : monitor_a;
+        },
+        .enumerate_targets = [&]() -> std::vector<DisplayHdrTarget> {
+            return {monitor_a, monitor_b};
+        },
+        .query_state = [&](const DisplayHdrTarget& t) -> std::optional<DisplayHdrCapability> {
+            if (t == monitor_a) {
+                return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_a};
+            }
+            if (t == monitor_b) {
+                return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_b};
+            }
+            return std::nullopt;
+        },
+        .set_state = [&](const DisplayHdrTarget& t, bool enable) {
+            if (t == monitor_a) {
+                hdr_a = enable;
+                if (!enable) {
+                    // Simulate window moving from Monitor A to Monitor B during recovery.
+                    window_on_b = true;
+                }
+                return true;
+            }
+            if (t == monitor_b) {
+                hdr_b = enable;
+                return true;
+            }
+            return false;
+        },
+        .current_process_identity = []() -> std::pair<u64, u64> { return {3333U, 4444U}; },
+        .is_process_alive = [](u64, u64) { return false; },
+    };
+
+    WindowsHdrSwitchController controller{backend};
+    REQUIRE(controller.Acquire(win, HdrMode::Auto, true, marker));
+    CHECK_FALSE(hdr_a);
+    CHECK(hdr_b);
+    CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{monitor_b});
+    const auto rec = Common::ReadHdrRestoreMarker(marker);
+    REQUIRE(rec.has_value());
+    CHECK(rec->target == monitor_b);
+    CHECK(rec->owner_pid == 3333U);
+    REQUIRE(controller.Release());
+    CHECK_FALSE(hdr_b);
+
+    // If the window disappears (off-screen/minimized) during recovery, Acquire aborts cleanly.
+    hdr_a = true;
+    window_on_b = false;
+    disappear_during_recovery = true;
+    REQUIRE(Common::WriteHdrRestoreMarker(
+        marker, HdrRestoreRecord{.target = monitor_a, .owner_pid = 1111U, .owner_start_time = 2222U}));
+    CHECK_FALSE(controller.Acquire(win, HdrMode::Auto, true, marker));
+    CHECK_FALSE(hdr_a);
+    CHECK_FALSE(hdr_b);
+    CHECK_FALSE(controller.ActiveTarget().has_value());
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status ==
+          HdrRestoreMarkerStatus::MissingOrCompleted);
+}
