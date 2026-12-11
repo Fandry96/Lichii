@@ -297,3 +297,121 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
     CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), "01007EF00011E000", "fedcba9876543210",
                                        "DifferentPack") == 3);
 }
+
+TEST_CASE("CheatDb rejects multi-section catalog rows before TextCheatParser allocation",
+          "[frontend_common][cheat_db]") {
+    std::string huge_multi_section;
+    huge_multi_section.reserve(600000U * 5U);
+    for (int i = 0; i < 600000; ++i) {
+        huge_multi_section += "[A]\\n";
+    }
+
+    const std::string json =
+        std::string{R"({"ABCDEF0123456789":{)"} +
+        R"("{Master}":"{Master}\n04000000 00001000 11223344\n",)" +
+        R"("[Heal {HP}]":"[Heal {HP}]\n04000000 00001234 00000001\n",)" +
+        R"("[HugeSpam]":")" + huge_multi_section + R"(",)" +
+        R"("[InlineSpam]":"[A][B]\n04000000 00001234 00000001\n"})" + "}";
+
+    const auto parsed = ParseTitleCatalogJson(json, "01007EF00011E000");
+    REQUIRE(parsed.ok);
+    CHECK(parsed.skipped_invalid_cheats == 2);
+    REQUIRE(parsed.catalog.builds.size() == 1);
+    REQUIRE(parsed.catalog.builds[0].cheats.size() == 2);
+    CHECK(parsed.catalog.builds[0].cheats[0].is_master);
+    CHECK(parsed.catalog.builds[0].cheats[1].name == "Heal {HP}");
+}
+
+TEST_CASE("CheatDb matches exact .txt cheat filenames and deduplicates hardlinked files",
+          "[frontend_common][cheat_db]") {
+    Tests::TempDir tmp("lichii_cheat_db_ext_hardlink");
+    const std::filesystem::path title_dir = tmp.Path() / "01007EF00011E000";
+
+    const auto write_file = [](const std::filesystem::path& path, std::string_view text) {
+        std::filesystem::create_directories(path.parent_path());
+        std::ofstream out(path, std::ios::binary);
+        REQUIRE(out.good());
+        out.write(text.data(), static_cast<std::streamsize>(text.size()));
+    };
+
+    // Uppercase and mixed-case extensions must be ignored.
+    write_file(title_dir / "PackUpperExt" / "cheats" / "ABCDEF0123456789.TXT",
+               "[UpperExt]\n04000000 00001234 00000001\n");
+    write_file(title_dir / "PackMixedExt" / "cheats" / "abcdef0123456789.Txt",
+               "[MixedExt]\n04000000 00001234 00000001\n");
+    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), "01007EF00011E000", "ABCDEF0123456789",
+                                       "Excluded") == 0);
+
+    // Lowercase <build_id>.txt with lowercase .txt is counted.
+    write_file(title_dir / "PackLowerTxt" / "cheats" / "abcdef0123456789.txt",
+               "[LowerTxt]\n04000000 00001234 00000001\n04000000 00001238 00000002\n");
+    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), "01007EF00011E000", "ABCDEF0123456789",
+                                       "Excluded") == 6);
+
+    // Hardlinked uppercase + lowercase .txt inside the same pack must be counted once.
+    const std::filesystem::path hl_cheats_dir = title_dir / "PackHardlink" / "cheats";
+    const std::filesystem::path hl_upper = hl_cheats_dir / "11223344556677AA.txt";
+    const std::filesystem::path hl_lower = hl_cheats_dir / "11223344556677aa.txt";
+    write_file(hl_upper, "[Hardlinked]\n04000000 00001234 00000001\n");
+    std::error_code link_ec;
+    std::filesystem::create_hard_link(hl_upper, hl_lower, link_ec);
+    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), "01007EF00011E000", "11223344556677AA",
+                                       "Excluded") == 3);
+
+    // Distinct uppercase + lowercase .txt on case-sensitive volumes are both counted.
+    const std::filesystem::path distinct_dir = title_dir / "PackDistinctCase" / "cheats";
+    const std::filesystem::path dist_upper = distinct_dir / "22334455667788BB.txt";
+    const std::filesystem::path dist_lower = distinct_dir / "22334455667788bb.txt";
+    write_file(dist_upper, "[Upper]\n04000000 00001234 00000001\n");
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(dist_lower, exists_ec)) {
+        write_file(dist_lower,
+                   "[Lower]\n04000000 00001234 00000001\n04000000 00001238 00000002\n");
+        CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), "01007EF00011E000", "22334455667788BB",
+                                           "Excluded") == 9);
+    }
+}
+
+TEST_CASE("CheatDb fails cleanly before replacing if cheats directory cannot be enumerated",
+          "[frontend_common][cheat_db]") {
+    Tests::TempDir tmp("lichii_cheat_db_enum_err");
+    const std::vector<CheatItem> initial = {
+        CheatItem{
+            .name = "Initial",
+            .code = "[Initial]\n04000000 00001234 00000001\n",
+            .is_master = false,
+        },
+    };
+    const auto first_install = InstallSelectedCheats(
+        tmp.Path(), "01007EF00011E000", "FEDCBA9876543210", "ErrorPack", initial);
+    REQUIRE(first_install.ok);
+
+    const std::filesystem::path cheats_dir = first_install.installed_file.parent_path();
+    std::error_code perm_ec;
+    std::filesystem::permissions(cheats_dir, std::filesystem::perms::none,
+                                 std::filesystem::perm_options::replace, perm_ec);
+    if (!perm_ec) {
+        std::error_code probe_ec;
+        std::filesystem::directory_iterator probe(cheats_dir, probe_ec);
+        if (probe_ec) {
+            const std::vector<CheatItem> replacement = {
+                CheatItem{
+                    .name = "Replacement",
+                    .code = "[Replacement]\n04000000 00005678 00000002\n",
+                    .is_master = false,
+                },
+            };
+            const auto failed = InstallSelectedCheats(
+                tmp.Path(), "01007EF00011E000", "FEDCBA9876543210", "ErrorPack", replacement);
+            CHECK_FALSE(failed.ok);
+            CHECK_FALSE(failed.error.empty());
+
+            std::filesystem::permissions(cheats_dir, std::filesystem::perms::owner_all,
+                                         std::filesystem::perm_options::replace, perm_ec);
+            CHECK(ReadAllText(first_install.installed_file).find("[Initial]") != std::string::npos);
+        } else {
+            std::filesystem::permissions(cheats_dir, std::filesystem::perms::owner_all,
+                                         std::filesystem::perm_options::replace, perm_ec);
+        }
+    }
+}
