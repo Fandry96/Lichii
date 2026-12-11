@@ -288,6 +288,48 @@ namespace {
 #endif
 }
 
+[[nodiscard]] bool HasSingleCheatSection(std::string_view text) noexcept {
+    std::size_t section_count = 0;
+    std::size_t pos = 0;
+    while (pos < text.size()) {
+        const std::size_t nl = text.find('\n', pos);
+        const std::string_view line =
+            nl == std::string_view::npos ? text.substr(pos) : text.substr(pos, nl - pos);
+        pos = nl == std::string_view::npos ? text.size() : nl + 1;
+
+        std::size_t i = 0;
+        while (i < line.size()) {
+            while (i < line.size() &&
+                   std::isspace(static_cast<unsigned char>(line[i])) != 0) {
+                ++i;
+            }
+            if (i >= line.size()) {
+                break;
+            }
+            if (line[i] == '[' || line[i] == '{') {
+                const char close = line[i] == '[' ? ']' : '}';
+                ++section_count;
+                if (section_count > 1) {
+                    return false;
+                }
+                const std::size_t close_pos = line.find(close, i + 1);
+                if (close_pos == std::string_view::npos) {
+                    return false;
+                }
+                i = close_pos + 1;
+            } else {
+                ++i;
+            }
+        }
+    }
+    return section_count == 1;
+}
+
+[[nodiscard]] bool IsExactCheatFilename(std::string_view file_name, std::string_view upper_txt,
+                                        std::string_view lower_txt) noexcept {
+    return file_name == upper_txt || file_name == lower_txt;
+}
+
 [[nodiscard]] std::size_t CountOpcodesInFile(const std::filesystem::path& file_path) {
     std::ifstream in(file_path, std::ios::binary);
     if (!in) {
@@ -560,7 +602,7 @@ ParseResult ParseTitleCatalogJson(std::string_view json_text, std::string_view e
 
             std::string formatted =
                 EnsureCheatHeader(display_name, is_master, cheat_val.get<std::string>());
-            if (formatted.empty()) {
+            if (formatted.empty() || !HasSingleCheatSection(formatted)) {
                 ++result.skipped_invalid_cheats;
                 continue;
             }
@@ -729,6 +771,7 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
     const std::filesystem::path excluded_dir = title_dir / PathFromUtf8(excluded);
     std::error_code excl_exists_ec;
     const bool excluded_dir_exists = std::filesystem::is_directory(excluded_dir, excl_exists_ec);
+    const std::string upper_txt = *norm_bid + ".txt";
     const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
 
     std::size_t total_opcodes = 0;
@@ -766,6 +809,7 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
                 if (sub_name != "cheats") {
                     continue;
                 }
+                std::vector<std::filesystem::path> counted_files;
                 std::error_code cheat_iter_ec;
                 for (const auto& cheat_file :
                      std::filesystem::directory_iterator(sub.path(), cheat_iter_ec)) {
@@ -777,10 +821,22 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
                         continue;
                     }
                     const std::string file_name =
-                        ToLowerAscii(Common::FS::PathToUTF8String(cheat_file.path().filename()));
-                    if (file_name == lower_txt) {
-                        total_opcodes += CountOpcodesInFile(cheat_file.path());
+                        Common::FS::PathToUTF8String(cheat_file.path().filename());
+                    if (!IsExactCheatFilename(file_name, upper_txt, lower_txt)) {
+                        continue;
                     }
+                    const bool already_counted = std::ranges::any_of(
+                        counted_files, [&](const std::filesystem::path& seen_path) {
+                            std::error_code eq_ec;
+                            return std::filesystem::equivalent(cheat_file.path(), seen_path,
+                                                               eq_ec) &&
+                                   !eq_ec;
+                        });
+                    if (already_counted) {
+                        continue;
+                    }
+                    counted_files.push_back(cheat_file.path());
+                    total_opcodes += CountOpcodesInFile(cheat_file.path());
                 }
                 break;
             }
@@ -871,6 +927,29 @@ InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
         return result;
     }
 
+    // Enumerate stale differently-cased <build_id>.txt files before replacing the target file so
+    // any directory inspection failure aborts cleanly without leaving stale duplicates behind.
+    const std::string upper_txt = *norm_bid + ".txt";
+    const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
+    std::error_code cleanup_iter_ec;
+    std::vector<std::filesystem::path> stale_files;
+    for (auto it = std::filesystem::directory_iterator(cheats_dir, cleanup_iter_ec);
+         !cleanup_iter_ec && it != std::filesystem::directory_iterator{};
+         it.increment(cleanup_iter_ec)) {
+        std::error_code file_ec;
+        if (!it->is_regular_file(file_ec)) {
+            continue;
+        }
+        const std::string entry_name = Common::FS::PathToUTF8String(it->path().filename());
+        if (entry_name != upper_txt && ToLowerAscii(entry_name) == lower_txt) {
+            stale_files.push_back(it->path());
+        }
+    }
+    if (cleanup_iter_ec) {
+        result.error = "Failed to inspect cheats directory: " + cleanup_iter_ec.message();
+        return result;
+    }
+
     {
         std::ofstream out(temp_file, std::ios::binary | std::ios::trunc);
         if (!out) {
@@ -898,31 +977,29 @@ InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
     // On case-sensitive filesystems (e.g. Linux), remove any stale differently-cased
     // <build_id>.txt (such as lowercase) in the same cheats directory so PatchManager
     // never loads both files and exceeds the 1024-opcode VM limit.
-    const std::string upper_txt = *norm_bid + ".txt";
-    const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
-    std::error_code cleanup_iter_ec;
-    std::vector<std::filesystem::path> stale_files;
-    for (const auto& entry : std::filesystem::directory_iterator(cheats_dir, cleanup_iter_ec)) {
-        if (cleanup_iter_ec) {
-            break;
+    for (const auto& stale : stale_files) {
+        std::error_code eq_ec;
+        const bool same_file = std::filesystem::equivalent(stale, target_file, eq_ec);
+        if (eq_ec) {
+            if (eq_ec == std::errc::no_such_file_or_directory) {
+                continue;
+            }
+            result.error = "Failed to verify stale cheat file '" +
+                           Common::FS::PathToUTF8String(stale.filename()) +
+                           "': " + eq_ec.message();
+            return result;
         }
-        std::error_code file_ec;
-        if (!entry.is_regular_file(file_ec)) {
+        if (same_file) {
             continue;
         }
-        const std::string entry_name = Common::FS::PathToUTF8String(entry.path().filename());
-        if (entry_name != upper_txt && ToLowerAscii(entry_name) == lower_txt) {
-            std::error_code eq_ec;
-            const bool same_file =
-                std::filesystem::equivalent(entry.path(), target_file, eq_ec) && !eq_ec;
-            if (!same_file) {
-                stale_files.push_back(entry.path());
-            }
-        }
-    }
-    for (const auto& stale : stale_files) {
         std::error_code rm_ec;
         std::filesystem::remove(stale, rm_ec);
+        if (rm_ec) {
+            result.error = "Failed to remove stale cheat file '" +
+                           Common::FS::PathToUTF8String(stale.filename()) +
+                           "': " + rm_ec.message();
+            return result;
+        }
     }
 
     result.ok = true;
