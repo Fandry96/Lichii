@@ -7,6 +7,7 @@
 #include "qt_common/util/game.h"
 
 #include "common/fs/fs.h"
+#include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "frontend_common/content_manager.h"
@@ -498,8 +499,6 @@ void ExportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
 
 void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::string& user_id,
                    std::function<void()> callback) {
-    const std::string dir = FrontendCommon::DataManager::GetDataDirString(data_dir, user_id);
-
     using namespace QtCommon::Frontend;
 
     const QString zip_dump_location =
@@ -524,15 +523,20 @@ void ImportDataDir(FrontendCommon::DataManager::DataDir data_dir, const std::str
 
     RunDataTransfer(
         progress,
-        [data_dir, user_id, zip_dump_location, dir](const QtProgressCallback& report_progress) {
+        [data_dir, user_id, zip_dump_location](const QtProgressCallback& report_progress) {
             if (!report_progress(0, 0)) {
                 return false;
             }
-            FrontendCommon::DataManager::ClearDir(data_dir, user_id);
-            return report_progress(0, 0) &&
-                   !Compress::extractDir(zip_dump_location, QString::fromStdString(dir),
-                                         report_progress)
-                        .empty();
+            return FrontendCommon::DataManager::AtomicReplaceDataDir(
+                data_dir, user_id,
+                [&zip_dump_location, &report_progress](const std::filesystem::path& staging_dir) {
+                    return report_progress(0, 0) &&
+                           !Compress::extractDir(
+                                zip_dump_location,
+                                QString::fromStdString(Common::FS::PathToUTF8String(staging_dir)),
+                                report_progress)
+                                .empty();
+                });
         },
         [callback = std::move(callback)](bool succeeded, bool cancelled) {
             if (succeeded) {

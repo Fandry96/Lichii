@@ -57,6 +57,10 @@ public:
                                const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path);
     Result GetFileSystemAttribute(Out<FileSys::FileSystemAttribute> out_attribute);
 
+    FileSys::Fsa::IFileSystem& GetFsaFileSystem() const {
+        return *backend;
+    }
+
 private:
     std::unique_ptr<FileSys::Fsa::IFileSystem> backend;
     SizeGetter size_getter;

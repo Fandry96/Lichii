@@ -280,6 +280,12 @@ public:
     Result GetFileTimeStampRaw(FileSys::FileTimeStampRaw* out_time_stamp_raw,
                                const std::string& path) const;
 
+    Result CommitDirectory() const;
+    Result RollbackDirectory() const;
+    const FileSys::VirtualDir& GetBacking() const {
+        return backing;
+    }
+
 private:
     FileSys::VirtualDir backing;
 };
