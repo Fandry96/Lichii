@@ -7,8 +7,10 @@
 #include <array>
 #include <cstddef>
 #include <cstring>
+#include <filesystem>
 #include <optional>
 #include <span>
+#include <system_error>
 
 #include "common/assert.h"
 #include "common/hex_util.h"

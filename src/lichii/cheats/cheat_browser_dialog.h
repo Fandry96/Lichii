@@ -5,6 +5,7 @@
 
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <QDialog>
 #include <QPointer>
@@ -64,6 +65,8 @@ private:
     QTimer* timeout_timer{nullptr};
     QByteArray response_buffer;
     bool response_too_large{false};
+    bool timed_out{false};
+    QString blocked_redirect_target;
 
     FrontendCommon::CheatDb::TitleCheatCatalog catalog;
     std::vector<bool> checked_states;

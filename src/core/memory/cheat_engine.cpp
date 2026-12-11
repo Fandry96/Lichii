@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <cctype>
 #include <locale>
 #include "common/hex_util.h"
 #include "common/swap.h"
@@ -159,7 +160,7 @@ std::vector<CheatEntry> TextCheatParser::Parse(std::string_view data) const {
     std::optional<u64> current_entry;
 
     for (std::size_t i = 0; i < data.size(); ++i) {
-        if (::isspace(data[i])) {
+        if (std::isspace(static_cast<unsigned char>(data[i])) != 0) {
             continue;
         }
 
@@ -202,14 +203,16 @@ std::vector<CheatEntry> TextCheatParser::Parse(std::string_view data) const {
                 '\0';
 
             i += name_size + 1;
-        } else if (::isxdigit(data[i])) {
+        } else if (std::isxdigit(static_cast<unsigned char>(data[i])) != 0) {
             if (!current_entry || out[*current_entry].definition.num_opcodes >=
                                       out[*current_entry].definition.opcodes.size()) {
                 return {};
             }
 
             const auto hex = std::string(data.substr(i, 8));
-            if (!std::all_of(hex.begin(), hex.end(), ::isxdigit)) {
+            if (!std::all_of(hex.begin(), hex.end(), [](char ch) {
+                    return std::isxdigit(static_cast<unsigned char>(ch)) != 0;
+                })) {
                 return {};
             }
 

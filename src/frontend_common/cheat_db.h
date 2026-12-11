@@ -90,6 +90,12 @@ struct InstallResult {
     const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
     std::string_view pack_name);
 
+/// Finds an existing cheat file for `title_id` + `build_id` inside `pack_name`'s `cheats`
+/// directory, checking both `<BUILD_ID>.txt` and any differently-cased `<build_id>.txt`.
+[[nodiscard]] std::optional<std::filesystem::path> FindExistingCheatFilePath(
+    const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
+    std::string_view pack_name);
+
 /// Counts total enabled cheat VM opcode words from other enabled packs for the same title+build.
 [[nodiscard]] std::size_t CountOtherEnabledPackOpcodes(
     const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
