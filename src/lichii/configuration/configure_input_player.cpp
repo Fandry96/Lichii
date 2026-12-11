@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <memory>
-#include <optional>
 #include <utility>
 #include <QDialogButtonBox>
 #include <QFontDatabase>
@@ -1463,10 +1462,9 @@ void ConfigureInputPlayer::UpdateUI() {
         if (has_modifier) {
             const int mod_value = static_cast<int>(modifier_source.Get("modifier_scale", 0.5f) * 100);
             modifier_label->setText(tr("Modifier Range: %1%").arg(mod_value));
-            const std::optional<QSignalBlocker> blocker =
-                (is_any && !modifier_source.Has("engine"))
-                    ? std::optional<QSignalBlocker>{std::in_place, modifier_slider}
-                    : std::nullopt;
+            const QSignalBlocker blocker((is_any && !modifier_source.Has("engine"))
+                                             ? modifier_slider
+                                             : nullptr);
             modifier_slider->setValue(mod_value);
         }
 
