@@ -109,6 +109,8 @@ add_library(
     recommended_settings.cpp
     recommended_settings.h
     ring_buffer.h
+    save_vault.cpp
+    save_vault.h
     ${CMAKE_CURRENT_BINARY_DIR}/scm_rev.cpp
     scm_rev.h
     scope_exit.h

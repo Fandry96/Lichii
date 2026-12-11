@@ -91,6 +91,7 @@
 #include "lichii/game/artwork_image.h"
 #include "lichii/mod_store/mod_store_install.h"
 #include "lichii/nup_dialogs.h"
+#include "lichii/save_vault_dialog.h"
 #include "lichii/spotlight/dialog.h"
 #include "lichii/spotlight/hero_art.h"
 #include "lichii/spotlight/menu.h"
@@ -732,14 +733,33 @@ void ConfigurePerGame::BuildSettings() {
 
     settings_page->SetBuilder(info, [this, info] {
         BuildInfoPage(info);
+        auto* save_section = settings_page->AddSection(info, tr("Save data"));
         auto* save = SettingsPage::Manage(tr("Open folder"));
         save->setEnabled(title_id != 0);
         connect(save, &QAbstractButton::clicked, this, &ConfigurePerGame::OpenSaveDataRequested);
-        SettingsPage::AddRow(settings_page->AddSection(info, tr("Save data")),
+        SettingsPage::AddRow(save_section,
                              tr("Save data folder"),
                              title_id != 0 ? tr("Opens the saves for the applicable profile.")
                                            : tr("Unavailable for files without a game title ID."),
                              QStringLiteral("folder-open"), Tints::Green(), save);
+
+        auto* history = SettingsPage::Manage(tr("Manage…"));
+        history->setEnabled(title_id != 0 && !system.IsPoweredOn());
+        if (system.IsPoweredOn()) {
+            history->setToolTip(tr("Save history is unavailable while emulation is running."));
+        }
+        connect(history, &QAbstractButton::clicked, this, [this] {
+            SaveVaultDialog dialog(system, title_id, ArtworkTitle(), file, this);
+            dialog.exec();
+        });
+        SettingsPage::AddRow(
+            save_section, tr("Save history"),
+            title_id == 0
+                ? tr("Unavailable for files without a game title ID.")
+                : (system.IsPoweredOn()
+                       ? tr("Unavailable while emulation is running.")
+                       : tr("View, pin, or restore automatic and manual save snapshots.")),
+            QStringLiteral("clock"), Tints::Blue(), history);
     });
     settings_page->SetBuilder(artwork_category, [this] { BuildArtworkPage(artwork_category); });
 

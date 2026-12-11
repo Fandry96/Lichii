@@ -240,6 +240,8 @@ add_executable(lichii
     multiplayer/validation.h
     startup_checks.cpp
     startup_checks.h
+    save_vault_dialog.cpp
+    save_vault_dialog.h
     set_play_time_dialog.cpp
     set_play_time_dialog.h
     util/clickable_label.cpp

@@ -618,6 +618,11 @@ add_executable(update_checker_tests
 target_link_libraries(update_checker_tests PRIVATE common Catch2::Catch2WithMain)
 add_test(NAME update_checker_tests COMMAND update_checker_tests)
 
+add_executable(save_vault_tests
+    common/save_vault.cpp)
+target_link_libraries(save_vault_tests PRIVATE common Catch2::Catch2WithMain)
+add_test(NAME save_vault_tests COMMAND save_vault_tests)
+
 # A libFuzzer target for the shader cache v2 reader, where the compiler has libFuzzer. Built on
 # request: ninja shader_cache_v2_fuzzer, then shader_cache_v2_fuzzer <corpus directory>
 include(CheckCXXSourceCompiles)

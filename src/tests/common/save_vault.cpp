@@ -1,0 +1,349 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <atomic>
+#include <chrono>
+#include <cstddef>
+#include <filesystem>
+#include <set>
+#include <string>
+#include <string_view>
+#include <system_error>
+#include <vector>
+
+#include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
+
+#include "common/fs/file.h"
+#include "common/fs/fs_types.h"
+#include "common/fs/fs_util.h"
+#include "common/save_vault.h"
+
+namespace {
+
+namespace fs = std::filesystem;
+namespace SaveVault = Common::SaveVault;
+
+constexpr u64 TestTitleId = 0x01007EF00011E000ULL;
+constexpr std::string_view TestScope = "00112233445566778899AABBCCDDEEFF";
+constexpr u64 HourMs = 3'600'000ULL;
+constexpr u64 DayMs = 24ULL * HourMs;
+constexpr u64 BaseEpochMs = 1'780'000'000'000ULL;
+
+struct TempDirGuard {
+    fs::path root;
+
+    TempDirGuard() {
+        static std::atomic<u64> seq{1};
+        const u64 id = seq.fetch_add(1, std::memory_order_relaxed);
+        const auto ticks = static_cast<u64>(
+            std::chrono::steady_clock::now().time_since_epoch().count());
+        root = fs::temp_directory_path() /
+               Common::FS::ToU8String(fmt::format("lichii_save_vault_test_{}_{}", ticks, id));
+        std::error_code ec;
+        fs::remove_all(root, ec);
+        fs::create_directories(root, ec);
+        REQUIRE(!ec);
+    }
+
+    ~TempDirGuard() {
+        std::error_code ec;
+        fs::remove_all(root, ec);
+    }
+};
+
+void WriteBinaryFile(const fs::path& path, std::string_view content) {
+    std::error_code ec;
+    fs::create_directories(path.parent_path(), ec);
+    REQUIRE(!ec);
+    Common::FS::IOFile file(path, Common::FS::FileAccessMode::Write,
+                           Common::FS::FileType::BinaryFile);
+    REQUIRE(file.IsOpen());
+    if (!content.empty()) {
+        REQUIRE(file.WriteSpan<u8>(
+                    std::span<const u8>(reinterpret_cast<const u8*>(content.data()),
+                                        content.size())) == content.size());
+    }
+    REQUIRE(file.Flush());
+    REQUIRE(file.Close());
+}
+
+std::string ReadBinaryFile(const fs::path& path) {
+    Common::FS::IOFile file(path, Common::FS::FileAccessMode::Read,
+                           Common::FS::FileType::BinaryFile);
+    REQUIRE(file.IsOpen());
+    const u64 sz = file.GetSize();
+    std::string out(static_cast<std::size_t>(sz), '\0');
+    if (sz > 0) {
+        REQUIRE(file.ReadSpan<u8>(
+                    std::span<u8>(reinterpret_cast<u8*>(out.data()), out.size())) == sz);
+    }
+    return out;
+}
+
+std::vector<fs::path> ListFilesInDir(const fs::path& dir) {
+    std::vector<fs::path> out;
+    std::error_code ec;
+    if (!fs::exists(dir, ec) || !fs::is_directory(dir, ec)) {
+        return out;
+    }
+    for (fs::directory_iterator it(dir, ec), end; it != end && !ec; it.increment(ec)) {
+        if (it->is_regular_file(ec)) {
+            out.push_back(it->path());
+        }
+    }
+    return out;
+}
+
+} // namespace
+
+TEST_CASE("SaveVault deduplicates content-addressed zstd blobs across snapshots",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "shared.bin", std::string(4096, 'A'));
+    WriteBinaryFile(live / "slot1/progress.sav", "chapter=1;hp=100");
+
+    const SaveVault::SnapshotOptions opts1{.now_ms_override = BaseEpochMs};
+    const auto snap1 = SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                                 SaveVault::Trigger::Manual, "Snap 1", opts1);
+    REQUIRE(snap1.has_value());
+    REQUIRE(snap1->file_count == 2);
+
+    const fs::path blobs_dir = SaveVault::ScopeDir(vault, TestTitleId, TestScope) / "blobs";
+    const auto blobs_after_1 = ListFilesInDir(blobs_dir);
+    REQUIRE(blobs_after_1.size() == 2);
+
+    // Modify only slot1/progress.sav; shared.bin stays identical.
+    WriteBinaryFile(live / "slot1/progress.sav", "chapter=2;hp=85");
+    const SaveVault::SnapshotOptions opts2{.now_ms_override = BaseEpochMs + 1'000};
+    const auto snap2 = SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                                 SaveVault::Trigger::Manual, "Snap 2", opts2);
+    REQUIRE(snap2.has_value());
+    REQUIRE(snap2->file_count == 2);
+
+    const auto blobs_after_2 = ListFilesInDir(blobs_dir);
+    // Only 1 new blob written (total 3 blobs across 4 file references).
+    REQUIRE(blobs_after_2.size() == 3);
+}
+
+TEST_CASE("SaveVault suppresses duplicate tree_hash, throttles AutoCommit, and guards empty dirs",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    // Non-existent dir must not crash or create snapshot.
+    REQUIRE(!SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                       SaveVault::Trigger::AutoCommit)
+                 .has_value());
+
+    // Empty dir (or containing only ignored journal/tmp files) is skipped on AutoCommit.
+    fs::create_directories(live);
+    WriteBinaryFile(live / ".lichii_save_journal", "journal-state");
+    WriteBinaryFile(live / "pending.tmp", "partial-write");
+    REQUIRE(!SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                       SaveVault::Trigger::AutoCommit)
+                 .has_value());
+
+    // Real file -> first AutoCommit succeeds.
+    WriteBinaryFile(live / "main.sav", "save-v1");
+    const SaveVault::SnapshotOptions t0{.min_auto_interval_ms = 30'000,
+                                        .now_ms_override = BaseEpochMs};
+    const auto s1 = SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                              SaveVault::Trigger::AutoCommit, {}, t0);
+    REQUIRE(s1.has_value());
+    REQUIRE(s1->file_count == 1);
+
+    // Identical tree_hash even past interval -> suppressed (zero-bloat deduplication).
+    const SaveVault::SnapshotOptions t_dup{.min_auto_interval_ms = 30'000,
+                                           .now_ms_override = BaseEpochMs + 60'000};
+    REQUIRE(!SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                       SaveVault::Trigger::AutoCommit, {}, t_dup)
+                 .has_value());
+
+    // Modified file inside min_auto_interval_ms -> throttled.
+    WriteBinaryFile(live / "main.sav", "save-v2");
+    const SaveVault::SnapshotOptions t_early{.min_auto_interval_ms = 30'000,
+                                             .now_ms_override = BaseEpochMs + 10'000};
+    REQUIRE(!SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                       SaveVault::Trigger::AutoCommit, {}, t_early)
+                 .has_value());
+
+    // Modified file at/past min_auto_interval_ms -> accepted.
+    const SaveVault::SnapshotOptions t_ok{.min_auto_interval_ms = 30'000,
+                                          .now_ms_override = BaseEpochMs + 30'000};
+    const auto s2 = SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                              SaveVault::Trigger::AutoCommit, {}, t_ok);
+    REQUIRE(s2.has_value());
+    REQUIRE(SaveVault::ListSnapshots(vault, TestTitleId, TestScope).size() == 2);
+}
+
+TEST_CASE("SaveVault applies staggered retention, keeps pinned milestones, and collects orphan blobs",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    const u64 now = BaseEpochMs + 30 * DayMs;
+
+    auto make_at = [&](u64 ts_ms, std::string_view payload, std::string_view label = {}) {
+        WriteBinaryFile(live / "save.dat", payload);
+        const SaveVault::SnapshotOptions opts{
+            .min_auto_interval_ms = 0,
+            .max_unpinned = 16,
+            .now_ms_override = ts_ms,
+        };
+        auto snap = SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
+                                              SaveVault::Trigger::Manual, label, opts);
+        REQUIRE(snap.has_value());
+        return *snap;
+    };
+
+    // Pinned milestone from 3 weeks ago with unique blob that must survive everything.
+    const auto pinned_snap = make_at(now - 21 * DayMs, "pinned-milestone-data", "Pinned Boss");
+    REQUIRE(SaveVault::SetSnapshotPinnedAndLabel(vault, TestTitleId, TestScope, pinned_snap.id,
+                                                 true, "Pinned Boss"));
+
+    // Multiple unpinned in the same week (>7d): only oldest per week bucket should survive.
+    const u64 w_base = (now - 14 * DayMs) / (7 * DayMs) * (7 * DayMs);
+    const auto w_old = make_at(w_base + 1 * HourMs, "week-oldest");
+    const auto w_new = make_at(w_base + 2 * HourMs, "week-newer");
+
+    // Multiple unpinned in the same day within 7d: only oldest per day bucket should survive.
+    const u64 d_base = (now - 3 * DayMs) / DayMs * DayMs;
+    const auto d_old = make_at(d_base + 1 * HourMs, "day-oldest");
+    const auto d_new = make_at(d_base + 5 * HourMs, "day-newer");
+
+    // Multiple unpinned in the same hour within 24h (outside newest 5): oldest per hour survives.
+    const u64 h_base = (now - 6 * HourMs) / HourMs * HourMs;
+    const auto h_old = make_at(h_base + 10'000, "hour-oldest");
+    const auto h_new = make_at(h_base + 40'000, "hour-newer");
+
+    // 5 newest unpinned snapshots in the latest minutes (always kept unconditionally).
+    std::vector<std::string> newest5_ids;
+    for (int i = 0; i < 5; ++i) {
+        const auto s = make_at(now - static_cast<u64>(5 - i) * 60'000ULL,
+                               fmt::format("newest-{}", i));
+        newest5_ids.push_back(s.id);
+    }
+
+    REQUIRE(SaveVault::PruneSnapshots(vault, TestTitleId, TestScope, 16, now));
+
+    const auto remaining = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+    std::set<std::string> remaining_ids;
+    for (const auto& s : remaining) {
+        remaining_ids.insert(s.id);
+    }
+
+    REQUIRE(remaining_ids.contains(pinned_snap.id));
+    for (const auto& id : newest5_ids) {
+        REQUIRE(remaining_ids.contains(id));
+    }
+    REQUIRE(remaining_ids.contains(h_old.id));
+    REQUIRE(!remaining_ids.contains(h_new.id));
+    REQUIRE(remaining_ids.contains(d_old.id));
+    REQUIRE(!remaining_ids.contains(d_new.id));
+    REQUIRE(remaining_ids.contains(w_old.id));
+    REQUIRE(!remaining_ids.contains(w_new.id));
+
+    // Orphan blobs from pruned snapshots (h_new, d_new, w_new) were garbage collected.
+    const fs::path blobs_dir = SaveVault::ScopeDir(vault, TestTitleId, TestScope) / "blobs";
+    const auto blobs = ListFilesInDir(blobs_dir);
+    REQUIRE(blobs.size() == remaining.size());
+}
+
+TEST_CASE("SaveVault creates PreRestore safety snapshot, supports undo, and fails closed on corruption",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "slot.sav", "v1-original");
+    WriteBinaryFile(live / "extra.bin", "v1-extra");
+    const auto v1 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "v1",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(v1.has_value());
+
+    // Advance live save to v2 (removing extra.bin and adding v2_only.bin).
+    std::error_code ec;
+    fs::remove(live / "extra.bin", ec);
+    WriteBinaryFile(live / "slot.sav", "v2-current");
+    WriteBinaryFile(live / "v2_only.bin", "new-file");
+
+    // Restore v1: should automatically create a PreRestore snapshot of v2 first!
+    const auto res1 = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, v1->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 10'000});
+    REQUIRE(res1.success);
+    REQUIRE(res1.pre_restore_snapshot.has_value());
+    REQUIRE(res1.pre_restore_snapshot->trigger == SaveVault::Trigger::PreRestore);
+    REQUIRE(res1.pre_restore_snapshot->label == "Before restore");
+
+    // Verify live directory matches v1 exactly.
+    REQUIRE(ReadBinaryFile(live / "slot.sav") == "v1-original");
+    REQUIRE(ReadBinaryFile(live / "extra.bin") == "v1-extra");
+    REQUIRE(!fs::exists(live / "v2_only.bin", ec));
+
+    // Undo by restoring the PreRestore snapshot!
+    const auto res2 = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, res1.pre_restore_snapshot->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 20'000});
+    REQUIRE(res2.success);
+    REQUIRE(ReadBinaryFile(live / "slot.sav") == "v2-current");
+    REQUIRE(ReadBinaryFile(live / "v2_only.bin") == "new-file");
+    REQUIRE(!fs::exists(live / "extra.bin", ec));
+
+    // Corrupt a blob of v1 and attempt restore: must fail closed and leave live (v2) untouched!
+    const fs::path corrupt_blob =
+        SaveVault::ScopeDir(vault, TestTitleId, TestScope) / "blobs" /
+        Common::FS::ToU8String(fmt::format("{}.zst", v1->files.front().hash));
+    WriteBinaryFile(corrupt_blob, "not-valid-zstd-payload");
+
+    const auto fail_res = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, v1->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 30'000});
+    REQUIRE(!fail_res.success);
+    REQUIRE(!fail_res.error.empty());
+    REQUIRE(ReadBinaryFile(live / "slot.sav") == "v2-current");
+    REQUIRE(ReadBinaryFile(live / "v2_only.bin") == "new-file");
+}
+
+TEST_CASE("SaveVault DiffSnapshotAgainstLive computes added, modified, removed, and bytes_delta",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "keep.dat", "12345");     // 5 bytes
+    WriteBinaryFile(live / "mod.dat", "aaaa");       // 4 bytes
+    WriteBinaryFile(live / "remove.dat", "bbbbbb");  // 6 bytes (total 15 bytes)
+
+    const auto snap = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "base",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(snap.has_value());
+
+    const auto same = SaveVault::DiffSnapshotAgainstLive(vault, TestTitleId, TestScope, snap->id, live);
+    REQUIRE(same.has_value());
+    REQUIRE(same->added == 0);
+    REQUIRE(same->modified == 0);
+    REQUIRE(same->removed == 0);
+    REQUIRE(same->bytes_delta == 0);
+
+    // Modify mod.dat (+6 bytes), remove remove.dat (-6 bytes), add new.dat (+10 bytes) -> delta +10.
+    WriteBinaryFile(live / "mod.dat", "1234567890");
+    std::error_code ec;
+    fs::remove(live / "remove.dat", ec);
+    WriteBinaryFile(live / "new.dat", "0123456789");
+
+    const auto diff = SaveVault::DiffSnapshotAgainstLive(vault, TestTitleId, TestScope, snap->id, live);
+    REQUIRE(diff.has_value());
+    REQUIRE(diff->added == 1);
+    REQUIRE(diff->modified == 1);
+    REQUIRE(diff->removed == 1);
+    REQUIRE(diff->bytes_delta == 10);
+}

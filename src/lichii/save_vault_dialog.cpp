@@ -1,0 +1,674 @@
+// SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include "lichii/save_vault_dialog.h"
+
+#include <algorithm>
+#include <filesystem>
+#include <system_error>
+
+#include <fmt/format.h>
+
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDateTime>
+#include <QDialogButtonBox>
+#include <QFrame>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QLineEdit>
+#include <QLocale>
+#include <QPainter>
+#include <QScrollArea>
+#include <QVBoxLayout>
+
+#include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
+#include "common/save_vault.h"
+#include "common/settings.h"
+#include "common/uuid.h"
+#include "core/core.h"
+#include "core/file_sys/control_metadata.h"
+#include "core/file_sys/patch_manager.h"
+#include "core/file_sys/savedata_factory.h"
+#include "core/hle/service/acc/profile_manager.h"
+#include "core/loader/loader.h"
+#include "frontend_common/data_manager.h"
+#include "lichii/spotlight/confirm.h"
+#include "lichii/spotlight/notice.h"
+#include "lichii/spotlight/theme.h"
+#include "lichii/spotlight/widgets.h"
+
+namespace {
+
+namespace Color = Spotlight::Color;
+namespace SaveVault = Common::SaveVault;
+
+class VaultPanel final : public QWidget {
+public:
+    using QWidget::QWidget;
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(QPen(Color::StrokeSubtle(), 1));
+        painter.setBrush(Color::FillFaint());
+        painter.drawRoundedRect(QRectF(rect()).adjusted(0.5, 0.5, -0.5, -0.5),
+                                Spotlight::Radius::Panel, Spotlight::Radius::Panel);
+    }
+};
+
+class BadgePill final : public QWidget {
+public:
+    BadgePill(const QString& text, const QColor& fill_color, const QColor& text_color,
+              QWidget* parent = nullptr)
+        : QWidget(parent), fill(fill_color) {
+        setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+        setFixedHeight(22);
+        auto* layout = new QHBoxLayout(this);
+        layout->setContentsMargins(8, 0, 8, 0);
+        auto* label = new QLabel(text, this);
+        label->setTextFormat(Qt::PlainText);
+        label->setFont(Spotlight::Font(11, 600));
+        Spotlight::SetTextColor(label, text_color);
+        layout->addWidget(label);
+    }
+
+protected:
+    void paintEvent(QPaintEvent*) override {
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::Antialiasing);
+        painter.setPen(Qt::NoPen);
+        painter.setBrush(fill);
+        painter.drawRoundedRect(rect(), 11, 11);
+    }
+
+private:
+    QColor fill;
+};
+
+QFrame* RowDivider() {
+    auto* line = new QFrame;
+    line->setFixedHeight(1);
+    line->setStyleSheet(QStringLiteral("background: rgba(255, 255, 255, %1); border: none;")
+                            .arg(Color::StrokeSubtle().alpha()));
+    return line;
+}
+
+QLabel* MakeText(const QString& text, int size, int weight, const QColor& color) {
+    auto* label = new QLabel(text);
+    label->setTextFormat(Qt::PlainText);
+    label->setFont(Spotlight::Font(size, weight));
+    Spotlight::SetTextColor(label, color);
+    return label;
+}
+
+QString FormatTimestamp(u64 timestamp_ms) {
+    const QDateTime dt = QDateTime::fromMSecsSinceEpoch(static_cast<qint64>(timestamp_ms));
+    return QLocale().toString(dt, QLocale::ShortFormat);
+}
+
+QString FormatBytes(u64 bytes) {
+    return QString::fromStdString(FrontendCommon::DataManager::ReadableBytesSize(bytes));
+}
+
+QString FormatDiffSummary(const std::optional<SaveVault::DiffSummary>& diff) {
+    if (!diff.has_value()) {
+        return {};
+    }
+    if (diff->added == 0 && diff->modified == 0 && diff->removed == 0) {
+        return SaveVaultDialog::tr("Matches live save");
+    }
+    QStringList parts;
+    if (diff->added > 0) {
+        parts << SaveVaultDialog::tr("+%1 added").arg(diff->added);
+    }
+    if (diff->modified > 0) {
+        parts << SaveVaultDialog::tr("%1 modified").arg(diff->modified);
+    }
+    if (diff->removed > 0) {
+        parts << SaveVaultDialog::tr("-%1 removed").arg(diff->removed);
+    }
+    QString delta_text;
+    if (diff->bytes_delta > 0) {
+        delta_text = QStringLiteral(" (+%1)").arg(FormatBytes(static_cast<u64>(diff->bytes_delta)));
+    } else if (diff->bytes_delta < 0) {
+        const u64 abs_delta = static_cast<u64>(-diff->bytes_delta);
+        delta_text = QStringLiteral(" (-%1)").arg(FormatBytes(abs_delta));
+    }
+    return SaveVaultDialog::tr("Live vs snapshot: %1%2")
+        .arg(parts.join(QStringLiteral(", ")), delta_text);
+}
+
+std::pair<u64, u64> CountLiveSaveFiles(const std::filesystem::path& live_dir) {
+    std::error_code ec;
+    if (live_dir.empty() || !std::filesystem::exists(live_dir, ec) ||
+        !std::filesystem::is_directory(live_dir, ec)) {
+        return {0, 0};
+    }
+    u64 count = 0;
+    u64 bytes = 0;
+    for (std::filesystem::recursive_directory_iterator it(live_dir, ec), end; it != end && !ec;
+         it.increment(ec)) {
+        const auto rel = it->path().lexically_relative(live_dir);
+        bool skip = false;
+        for (const auto& part : rel) {
+            const std::string name = Common::FS::PathToUTF8String(part);
+            if (name == ".lichii_save_journal" || name.starts_with(".vault_restore_")) {
+                skip = true;
+                break;
+            }
+        }
+        if (skip) {
+            if (it->is_directory(ec)) {
+                it.disable_recursion_pending();
+            }
+            continue;
+        }
+        const std::string fname = Common::FS::PathToUTF8String(rel.filename());
+        if (fname.ends_with(".tmp") || fname.ends_with(".TMP")) {
+            continue;
+        }
+        if (it->is_symlink(ec) || !it->is_regular_file(ec)) {
+            continue;
+        }
+        const auto sz = it->file_size(ec);
+        if (!ec) {
+            ++count;
+            bytes += static_cast<u64>(sz);
+        }
+    }
+    return {count, bytes};
+}
+
+} // namespace
+
+SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QString& game_title,
+                                 const FileSys::VirtualFile& game_file, QWidget* parent)
+    : Spotlight::Dialog(parent), system{system_}, title_id{title_id_},
+      vault_root{SaveVault::DefaultVaultRoot()} {
+    setWindowTitle(tr("Save history"));
+    SetIcon(u"clock", Color::Info());
+    SetSubtitle(game_title.isEmpty()
+                    ? QString::fromStdString(fmt::format("{:016X}", title_id))
+                    : game_title);
+    setModal(true);
+    SetCardWidth(680);
+
+    ResolveScopes(game_file);
+
+    auto* layout = new QVBoxLayout(this);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(14);
+
+    auto* top_row = new QHBoxLayout;
+    top_row->setSpacing(10);
+
+    if (scopes.size() > 1) {
+        scope_combo = new QComboBox(this);
+        for (const auto& scope : scopes) {
+            scope_combo->addItem(scope.display_name);
+        }
+        scope_combo->setCurrentIndex(current_scope_index);
+        connect(scope_combo, &QComboBox::currentIndexChanged, this, [this](int idx) {
+            current_scope_index = idx;
+            RefreshSnapshots();
+        });
+        top_row->addWidget(scope_combo);
+    } else if (!scopes.empty()) {
+        scope_label = MakeText(scopes.front().display_name, 13, 600, Color::TextSecondary());
+        top_row->addWidget(scope_label);
+    }
+
+    live_summary = MakeText({}, 12, 500, Color::TextMuted());
+    top_row->addWidget(live_summary, 1);
+
+    snapshot_button = new Spotlight::PillButton(
+        tr("Snapshot now"), QStringLiteral("camera"), Spotlight::PillButton::Kind::Accent, 36, this);
+    snapshot_button->setEnabled(title_id != 0 && !scopes.empty() && !system.IsPoweredOn());
+    if (system.IsPoweredOn()) {
+        snapshot_button->setToolTip(
+            tr("Manual snapshots from settings are unavailable while emulation is running."));
+    }
+    connect(snapshot_button, &QAbstractButton::clicked, this,
+            &SaveVaultDialog::CreateManualSnapshot);
+    top_row->addWidget(snapshot_button);
+    layout->addLayout(top_row);
+
+    notice = new Spotlight::Notice(this);
+    notice->hide();
+    layout->addWidget(notice);
+
+    if (system.IsPoweredOn()) {
+        ShowNotice(tr("Emulation is currently running. Stop the game to restore snapshots."), false,
+                   true);
+    }
+
+    auto* panel = new VaultPanel(this);
+    auto* panel_layout = new QVBoxLayout(panel);
+    panel_layout->setContentsMargins(16, 8, 16, 8);
+    panel_layout->setSpacing(0);
+
+    rows_container = new QWidget(panel);
+    rows_container->setProperty("spotlightTransparent", true);
+    rows_layout = new QVBoxLayout(rows_container);
+    rows_layout->setContentsMargins(0, 0, 0, 0);
+    rows_layout->setSpacing(0);
+
+    auto* scroll = new QScrollArea(panel);
+    scroll->setWidgetResizable(true);
+    scroll->setFrameShape(QFrame::NoFrame);
+    scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    scroll->setFixedHeight(340);
+    scroll->setWidget(rows_container);
+    panel_layout->addWidget(scroll);
+    layout->addWidget(panel);
+
+    auto* footer = new QHBoxLayout;
+    footer->addStretch();
+    auto* close_btn = new Spotlight::PillButton(
+        tr("Close"), {}, Spotlight::PillButton::Kind::Control, 38, this);
+    connect(close_btn, &QAbstractButton::clicked, this, &QDialog::accept);
+    footer->addWidget(close_btn);
+    layout->addLayout(footer);
+
+    RefreshSnapshots();
+}
+
+SaveVaultDialog::~SaveVaultDialog() = default;
+
+void SaveVaultDialog::ResolveScopes(const FileSys::VirtualFile& game_file) {
+    scopes.clear();
+    current_scope_index = 0;
+
+    const auto [user_save_size, device_save_size] = [this, &game_file] {
+        const FileSys::PatchManager pm{title_id, system.GetFileSystemController(),
+                                       system.GetContentProvider()};
+        const auto control = pm.GetControlMetadata().first;
+        if (control != nullptr) {
+            return std::make_pair(control->GetDefaultNormalSaveSize(),
+                                  control->GetDeviceSaveDataSize());
+        }
+        if (game_file != nullptr) {
+            const auto loader = Loader::GetLoader(system, game_file);
+            if (loader != nullptr) {
+                FileSys::NACP nacp{};
+                loader->ReadControlData(nacp);
+                return std::make_pair(nacp.GetDefaultNormalSaveSize(),
+                                      nacp.GetDeviceSaveDataSize());
+            }
+        }
+        return std::make_pair(u64{0}, u64{0});
+    }();
+
+    const bool use_device_save{device_save_size > 0 && user_save_size == 0};
+    const auto save_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    auto vfs_save_dir = system.GetFilesystem()->OpenDirectory(Common::FS::PathToUTF8String(save_dir),
+                                                            FileSys::OpenMode::Read);
+
+    auto make_live_path = [&](FileSys::SaveDataType type, u128 user_id) {
+        if (vfs_save_dir == nullptr) {
+            return save_dir /
+                   Common::FS::ToU8String(fmt::format("user/save/{:016X}/{:016X}{:016X}/{:016X}", 0,
+                                                      user_id[1], user_id[0], title_id));
+        }
+        const auto rel = FileSys::SaveDataFactory::GetFullPath(
+            {}, vfs_save_dir, FileSys::SaveDataSpaceId::User, type, title_id, user_id, 0);
+        return Common::FS::ConcatPathSafe(save_dir, rel);
+    };
+
+    if (use_device_save) {
+        scopes.push_back(ScopeInfo{
+            .scope_id = "device",
+            .display_name = tr("Device save"),
+            .live_save_dir = make_live_path(FileSys::SaveDataType::Device, u128{}),
+        });
+        return;
+    }
+
+    auto& profile_manager = system.GetProfileManager();
+    const auto current_idx =
+        static_cast<std::size_t>(std::max(0, Settings::values.current_user.GetValue()));
+    const auto active_uuid = profile_manager.GetUser(current_idx);
+    const auto uuids = profile_manager.FindExistingProfileUUIDs();
+
+    for (const auto& uuid : uuids) {
+        Service::Account::ProfileBase base{};
+        QString name = QString::fromStdString(uuid.RawString());
+        if (profile_manager.GetProfileBase(uuid, base)) {
+            const std::string utf8_name = Common::FS::BufferToUTF8String(base.username);
+            if (!utf8_name.empty()) {
+                name = QString::fromStdString(utf8_name);
+            }
+        }
+        const u128 uid = uuid.AsU128();
+        const std::string scope_id = fmt::format("{:016X}{:016X}", uid[1], uid[0]);
+        if (active_uuid.has_value() && *active_uuid == uuid) {
+            current_scope_index = static_cast<int>(scopes.size());
+        }
+        scopes.push_back(ScopeInfo{
+            .scope_id = scope_id,
+            .display_name = name,
+            .live_save_dir = make_live_path(FileSys::SaveDataType::Account, uid),
+        });
+    }
+
+    if (scopes.empty()) {
+        const auto fallback_uuid = Common::UUID::MakeDefault();
+        const u128 uid = fallback_uuid.AsU128();
+        scopes.push_back(ScopeInfo{
+            .scope_id = fmt::format("{:016X}{:016X}", uid[1], uid[0]),
+            .display_name = tr("Default profile"),
+            .live_save_dir = make_live_path(FileSys::SaveDataType::Account, uid),
+        });
+    }
+}
+
+const SaveVaultDialog::ScopeInfo* SaveVaultDialog::CurrentScope() const {
+    if (current_scope_index < 0 ||
+        static_cast<std::size_t>(current_scope_index) >= scopes.size()) {
+        return nullptr;
+    }
+    return &scopes[static_cast<std::size_t>(current_scope_index)];
+}
+
+void SaveVaultDialog::ShowNotice(const QString& text, bool is_error, bool is_warning) {
+    if (text.isEmpty()) {
+        notice->hide();
+        return;
+    }
+    if (is_error) {
+        notice->SetTone(Spotlight::Notice::Tone::Error);
+    } else if (is_warning) {
+        notice->SetTone(Spotlight::Notice::Tone::Warning);
+    } else {
+        notice->SetTone(Spotlight::Notice::Tone::Success);
+    }
+    notice->setText(text);
+    notice->show();
+}
+
+void SaveVaultDialog::RefreshSnapshots() {
+    while (QLayoutItem* item = rows_layout->takeAt(0)) {
+        if (QWidget* w = item->widget()) {
+            w->hide();
+            w->deleteLater();
+        }
+        delete item;
+    }
+
+    const ScopeInfo* scope = CurrentScope();
+    if (scope == nullptr) {
+        live_summary->setText({});
+        rows_layout->addStretch();
+        return;
+    }
+
+    const auto [live_files, live_bytes] = CountLiveSaveFiles(scope->live_save_dir);
+    if (live_files == 0) {
+        live_summary->setText(tr("Live save: empty"));
+    } else {
+        live_summary->setText(tr("Live save: %n file(s)", nullptr, static_cast<int>(live_files)) +
+                              QStringLiteral(" · ") + FormatBytes(live_bytes));
+    }
+
+    const auto snapshots = SaveVault::ListSnapshots(vault_root, title_id, scope->scope_id);
+    if (snapshots.empty()) {
+        auto* empty_wrap = new QWidget(rows_container);
+        empty_wrap->setProperty("spotlightTransparent", true);
+        auto* empty_layout = new QVBoxLayout(empty_wrap);
+        empty_layout->setContentsMargins(16, 48, 16, 48);
+        auto* empty_label = MakeText(
+            tr("No snapshots yet. Click Snapshot now to create a manual backup."), 13, 500,
+            Color::TextMuted());
+        empty_label->setWordWrap(true);
+        empty_label->setAlignment(Qt::AlignCenter);
+        empty_layout->addWidget(empty_label);
+        rows_layout->addWidget(empty_wrap);
+        rows_layout->addStretch();
+        return;
+    }
+
+    const bool powered_on = system.IsPoweredOn();
+    for (std::size_t i = 0; i < snapshots.size(); ++i) {
+        if (i > 0) {
+            rows_layout->addWidget(RowDivider());
+        }
+        const auto& snap = snapshots[i];
+        auto* row = new QWidget(rows_container);
+        row->setProperty("spotlightTransparent", true);
+        auto* row_layout = new QHBoxLayout(row);
+        row_layout->setContentsMargins(4, 12, 4, 12);
+        row_layout->setSpacing(10);
+
+        auto* info_col = new QVBoxLayout;
+        info_col->setSpacing(4);
+
+        auto* title_line = new QHBoxLayout;
+        title_line->setSpacing(8);
+
+        const QString ts_text = FormatTimestamp(snap.timestamp_ms);
+        const QString display_name =
+            snap.label.empty() ? ts_text : QString::fromStdString(snap.label);
+        auto* title_lbl = MakeText(display_name, 14, 600, Color::Text());
+        title_line->addWidget(title_lbl);
+
+        if (!snap.label.empty()) {
+            title_line->addWidget(MakeText(ts_text, 12, 400, Color::TextMuted()));
+        }
+
+        switch (snap.trigger) {
+        case SaveVault::Trigger::AutoCommit:
+            title_line->addWidget(
+                new BadgePill(tr("Auto"), Color::Control(), Color::TextSecondary(), row));
+            break;
+        case SaveVault::Trigger::PreRestore:
+            title_line->addWidget(new BadgePill(
+                tr("Pre-Restore"), Color::WithAlpha(Color::Warning(), 0x2c), Color::Warning(), row));
+            break;
+        case SaveVault::Trigger::Manual:
+            title_line->addWidget(new BadgePill(
+                tr("Manual"), Color::WithAlpha(Color::Info(), 0x2c), Color::Info(), row));
+            break;
+        }
+
+        if (snap.pinned) {
+            title_line->addWidget(new BadgePill(
+                tr("Pinned"), Color::AccentSoft(), Color::Accent(), row));
+        }
+        title_line->addStretch();
+        info_col->addLayout(title_line);
+
+        const QString size_line =
+            tr("%n file(s)", nullptr, static_cast<int>(snap.file_count)) + QStringLiteral(" · ") +
+            FormatBytes(snap.total_bytes);
+        const auto diff = SaveVault::DiffSnapshotAgainstLive(vault_root, title_id, scope->scope_id,
+                                                             snap.id, scope->live_save_dir);
+        const QString diff_text = FormatDiffSummary(diff);
+        const QString detail_text =
+            diff_text.isEmpty() ? size_line : (size_line + QStringLiteral(" · ") + diff_text);
+        auto* detail_lbl = MakeText(detail_text, 12, 400, Color::TextSecondary());
+        detail_lbl->setWordWrap(true);
+        info_col->addWidget(detail_lbl);
+
+        row_layout->addLayout(info_col, 1);
+
+        auto* pin_btn = new Spotlight::CircleButton(QStringLiteral("push-pin"), 32, row);
+        pin_btn->setToolTip(snap.pinned ? tr("Unpin snapshot") : tr("Pin snapshot"));
+        if (snap.pinned) {
+            pin_btn->SetTint(Color::Accent());
+        }
+        connect(pin_btn, &QAbstractButton::clicked, this,
+                [this, id = snap.id, pinned = snap.pinned, label = snap.label] {
+                    TogglePinSnapshot(id, pinned, label);
+                });
+        row_layout->addWidget(pin_btn);
+
+        auto* label_btn = new Spotlight::CircleButton(QStringLiteral("pencil-simple"), 32, row);
+        label_btn->setToolTip(tr("Pin or rename label"));
+        connect(label_btn, &QAbstractButton::clicked, this,
+                [this, id = snap.id, pinned = snap.pinned, label = snap.label] {
+                    EditSnapshotLabel(id, pinned, label);
+                });
+        row_layout->addWidget(label_btn);
+
+        auto* restore_btn = new Spotlight::PillButton(
+            tr("Restore"), QStringLiteral("arrow-counter-clockwise"),
+            Spotlight::PillButton::Kind::Control, 32, row);
+        restore_btn->setEnabled(!powered_on);
+        if (powered_on) {
+            restore_btn->setToolTip(tr("Restore is unavailable while emulation is running."));
+        }
+        connect(restore_btn, &QAbstractButton::clicked, this,
+                [this, id = snap.id, display_name] { RestoreSnapshotById(id, display_name); });
+        row_layout->addWidget(restore_btn);
+
+        auto* delete_btn = new Spotlight::CircleButton(QStringLiteral("trash"), 32, row);
+        delete_btn->SetTint(Color::Destructive());
+        delete_btn->setToolTip(tr("Delete snapshot"));
+        connect(delete_btn, &QAbstractButton::clicked, this,
+                [this, id = snap.id, display_name] { DeleteSnapshotById(id, display_name); });
+        row_layout->addWidget(delete_btn);
+
+        rows_layout->addWidget(row);
+    }
+    rows_layout->addStretch();
+}
+
+void SaveVaultDialog::CreateManualSnapshot() {
+    const ScopeInfo* scope = CurrentScope();
+    if (scope == nullptr) {
+        return;
+    }
+    const auto [live_files, live_bytes] = CountLiveSaveFiles(scope->live_save_dir);
+    (void)live_bytes;
+    if (live_files == 0) {
+        ShowNotice(tr("Cannot create snapshot: live save folder is empty or does not exist yet."),
+                   false, true);
+        return;
+    }
+    const auto created = SaveVault::CreateSnapshot(
+        vault_root, title_id, scope->scope_id, scope->live_save_dir, SaveVault::Trigger::Manual);
+    if (!created.has_value()) {
+        ShowNotice(tr("Failed to create manual snapshot."), true);
+        return;
+    }
+    ShowNotice(tr("Manual snapshot saved."), false);
+    RefreshSnapshots();
+}
+
+void SaveVaultDialog::TogglePinSnapshot(const std::string& snapshot_id, bool currently_pinned,
+                                        const std::string& current_label) {
+    const ScopeInfo* scope = CurrentScope();
+    if (scope == nullptr) {
+        return;
+    }
+    if (!SaveVault::SetSnapshotPinnedAndLabel(vault_root, title_id, scope->scope_id, snapshot_id,
+                                              !currently_pinned, current_label)) {
+        ShowNotice(tr("Failed to update snapshot pin state."), true);
+        return;
+    }
+    RefreshSnapshots();
+}
+
+void SaveVaultDialog::EditSnapshotLabel(const std::string& snapshot_id, bool currently_pinned,
+                                        const std::string& current_label) {
+    const ScopeInfo* scope = CurrentScope();
+    if (scope == nullptr) {
+        return;
+    }
+    Spotlight::Dialog editor(this);
+    editor.setWindowTitle(tr("Snapshot label"));
+    editor.SetIcon(u"pencil-simple", Color::Info());
+    editor.SetCardWidth(420);
+
+    auto* layout = new QVBoxLayout(&editor);
+    layout->setContentsMargins(0, 0, 0, 0);
+    layout->setSpacing(12);
+
+    auto* input = new QLineEdit(QString::fromStdString(current_label), &editor);
+    input->setPlaceholderText(tr("Optional label (e.g. Before final boss)"));
+    input->setMaxLength(120);
+    layout->addWidget(input);
+
+    auto* pin_check = new QCheckBox(
+        tr("Pin snapshot (exempt from automatic pruning)"), &editor);
+    pin_check->setChecked(currently_pinned);
+    layout->addWidget(pin_check);
+
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &editor);
+    connect(buttons, &QDialogButtonBox::accepted, &editor, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &editor, &QDialog::reject);
+    layout->addWidget(buttons);
+
+    if (editor.exec() != QDialog::Accepted) {
+        return;
+    }
+    const std::string new_label = input->text().trimmed().toStdString();
+    if (!SaveVault::SetSnapshotPinnedAndLabel(vault_root, title_id, scope->scope_id, snapshot_id,
+                                              pin_check->isChecked(), new_label)) {
+        ShowNotice(tr("Failed to save snapshot label."), true);
+        return;
+    }
+    ShowNotice(tr("Snapshot updated."), false);
+    RefreshSnapshots();
+}
+
+void SaveVaultDialog::RestoreSnapshotById(const std::string& snapshot_id,
+                                          const QString& display_name) {
+    if (system.IsPoweredOn()) {
+        ShowNotice(tr("Stop emulation before restoring a save snapshot."), true);
+        return;
+    }
+    const ScopeInfo* scope = CurrentScope();
+    if (scope == nullptr) {
+        return;
+    }
+    Spotlight::ConfirmDialog confirm(
+        this, tr("Restore save snapshot?"),
+        tr("Your current save data will be backed up automatically as a Pre-Restore snapshot "
+           "before restoring \"%1\".")
+            .arg(display_name),
+        tr("Restore"), QStringLiteral("arrow-counter-clockwise"));
+    if (confirm.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    const auto result = SaveVault::RestoreSnapshot(vault_root, title_id, scope->scope_id,
+                                                   snapshot_id, scope->live_save_dir);
+    if (!result.success) {
+        ShowNotice(tr("Restore failed: %1").arg(QString::fromStdString(result.error)), true);
+        return;
+    }
+    if (result.pre_restore_snapshot.has_value()) {
+        ShowNotice(
+            tr("Snapshot restored. Your previous save was backed up automatically first."), false);
+    } else {
+        ShowNotice(tr("Snapshot restored."), false);
+    }
+    RefreshSnapshots();
+}
+
+void SaveVaultDialog::DeleteSnapshotById(const std::string& snapshot_id,
+                                         const QString& display_name) {
+    const ScopeInfo* scope = CurrentScope();
+    if (scope == nullptr) {
+        return;
+    }
+    Spotlight::ConfirmDialog confirm(
+        this, tr("Delete snapshot?"),
+        tr("Delete \"%1\" from save history? Any unused compressed blobs will be removed.")
+            .arg(display_name),
+        tr("Delete"), QStringLiteral("trash"));
+    if (confirm.exec() != QDialog::Accepted) {
+        return;
+    }
+
+    if (!SaveVault::DeleteSnapshot(vault_root, title_id, scope->scope_id, snapshot_id)) {
+        ShowNotice(tr("Failed to delete snapshot."), true);
+        return;
+    }
+    ShowNotice(tr("Snapshot deleted."), false);
+    RefreshSnapshots();
+}
