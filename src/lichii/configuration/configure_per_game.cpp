@@ -114,6 +114,11 @@
 namespace {
 
 constexpr auto MaxIconBytes = ArtworkImage::MaxBytes;
+#ifdef LICHII_NX_TOOLS
+constexpr bool kNxToolsEnabled = true;
+#else
+constexpr bool kNxToolsEnabled = false;
+#endif
 
 QImage ReadIconFile(const QString& path) {
     const QFileInfo info(path);
@@ -635,8 +640,6 @@ ConfigurePerGame::ConfigurePerGame(QWidget* parent, u64 title_id_, const std::st
     });
 
     ui->footer->setVisible(system.IsPoweredOn());
-    BuildSettings();
-    UpdateIconPreview({});
     ConfigurationShared::FitToScreen(this, QSize(1280, 800));
 }
 
@@ -656,22 +659,13 @@ void ConfigurePerGame::BuildSettings() {
     settings_page->SetFooter(ui->footer);
     connect(settings_page, &SettingsPage::BackRequested, this, &QDialog::accept);
 
-#ifdef LICHII_NX_TOOLS
-    constexpr bool kNxToolsEnabled = true;
-#else
-    constexpr bool kNxToolsEnabled = false;
-#endif
-    const auto game_file = Core::GetGameFileFromPath(system.GetFilesystem(),
-                                                     Common::FS::PathToUTF8String(file_path));
-    const auto initial_loader =
-        game_file != nullptr ? Loader::GetLoader(system, game_file, title_id) : nullptr;
     const bool initial_nup =
-        initial_loader != nullptr && initial_loader->GetFileType() == Loader::FileType::NUP;
+        loader != nullptr && loader->GetFileType() == Loader::FileType::NUP;
     const bool initial_nx =
-        initial_loader != nullptr && initial_loader->GetFileType() == Loader::FileType::NX;
+        loader != nullptr && loader->GetFileType() == Loader::FileType::NX;
     const bool archive_icon_file =
         PerGameArtworkPolicy::IsArchiveIconFormat(initial_nup, initial_nx, kNxToolsEnabled);
-    const bool is_switch_2 = Core::FindSwitch2Program(system, game_file, title_id, 0).has_value();
+    const bool is_switch_2 = Core::FindSwitch2Program(system, file, title_id, 0).has_value();
     const QString global_subtitle = tr("Only what you change here differs from global.");
     const int quick = settings_page->AddQuickCategory();
     const int graphics = settings_page->AddCategory(tr("Graphics"), global_subtitle,
@@ -1865,6 +1859,9 @@ void ConfigurePerGame::RebuildAddons() {
 }
 
 void ConfigurePerGame::UpdateSpotlightIdentity() {
+    if (settings_page == nullptr) {
+        return;
+    }
     const QString name = ui->display_name->text().simplified();
     const auto fallback = QString::fromStdString(Common::FS::PathToUTF8String(file_path.stem()));
     const QString title = name.isEmpty() ? ui->display_name->placeholderText().isEmpty()
@@ -1960,6 +1957,13 @@ void ConfigurePerGame::RetranslateUI() {
 
 void ConfigurePerGame::LoadFromFile(FileSys::VirtualFile file_) {
     file = std::move(file_);
+    loader = file != nullptr ? Loader::GetLoader(system, file, title_id) : nullptr;
+    if (settings_page == nullptr) {
+        BuildSettings();
+        if (file == nullptr) {
+            UpdateIconPreview({});
+        }
+    }
     LoadConfiguration();
 }
 
@@ -1980,13 +1984,7 @@ void ConfigurePerGame::LoadConfiguration() {
     const FileSys::PatchManager pm{title_id, system.GetFileSystemController(),
                                    system.GetContentProvider()};
     const auto control = pm.GetControlMetadata();
-    const auto loader = Loader::GetLoader(system, file, title_id);
 
-#ifdef LICHII_NX_TOOLS
-    constexpr bool kNxToolsEnabled = true;
-#else
-    constexpr bool kNxToolsEnabled = false;
-#endif
     is_nup_file = loader != nullptr && loader->GetFileType() == Loader::FileType::NUP;
 #ifdef LICHII_NX_TOOLS
     is_nx_file = loader != nullptr && loader->GetFileType() == Loader::FileType::NX;

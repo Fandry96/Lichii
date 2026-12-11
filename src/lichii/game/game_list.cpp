@@ -42,6 +42,7 @@
 #endif
 #include "core/file_sys/patch_manager.h"
 #include "core/file_sys/registered_cache.h"
+#include "core/loader/loader.h"
 #include "frontend_common/content_manager.h"
 #include "lichii/game/carousel.h"
 #include "lichii/game/game_grid.h"
@@ -67,6 +68,47 @@
 namespace {
 // A few at a time keeps SteamGridDB happy and the scan of a large library short.
 constexpr int MaxParallelLookups = 2;
+
+template <typename Fn>
+void ForEachProgramItem(QStandardItem* parent, u64 program_id, Fn&& fn) {
+    for (int row = 0; row < parent->rowCount(); ++row) {
+        QStandardItem* item = parent->child(row);
+        if (item->data(GameListItem::TypeRole).value<GameListItemType>() ==
+            GameListItemType::Game) {
+            if (item->data(GameListItemPath::ProgramIdRole).toULongLong() == program_id) {
+                fn(item);
+            }
+        } else {
+            ForEachProgramItem(item, program_id, fn);
+        }
+    }
+}
+
+std::vector<u8> ReadFallbackIcon(const FileSys::VirtualFilesystem& vfs, Core::System& system,
+                                 const QString& path, u64 program_id) {
+    std::vector<u8> icon;
+    if (path.isEmpty() || vfs == nullptr) {
+        return icon;
+    }
+    const auto game_file = Core::GetGameFileFromPath(vfs, path.toStdString());
+    const auto loader =
+        game_file != nullptr ? Loader::GetLoader(system, game_file, program_id) : nullptr;
+    if (loader == nullptr) {
+        return icon;
+    }
+    if (loader->ReadIcon(icon) != Loader::ResultStatus::Success) {
+        icon.clear();
+    }
+    const auto file_type = loader->GetFileType();
+    if (icon.empty() && file_type != Loader::FileType::NUP && file_type != Loader::FileType::NX) {
+        const FileSys::PatchManager patch{program_id, system.GetFileSystemController(),
+                                          system.GetContentProvider()};
+        if (const auto [nacp, icon_file] = patch.GetControlMetadata(); icon_file != nullptr) {
+            icon = icon_file->ReadAllBytes();
+        }
+    }
+    return icon;
+}
 } // namespace
 
 class GameListViewModel final : public QSortFilterProxyModel {
@@ -810,20 +852,8 @@ void GameList::ShowCustomArtwork(u64 program_id) {
     if (artwork.empty()) {
         return;
     }
-    const std::function<void(QStandardItem*)> visit = [&](QStandardItem* parent) {
-        for (int row = 0; row < parent->rowCount(); ++row) {
-            QStandardItem* item = parent->child(row);
-            if (item->data(GameListItem::TypeRole).value<GameListItemType>() ==
-                GameListItemType::Game) {
-                if (item->data(GameListItemPath::ProgramIdRole).toULongLong() == program_id) {
-                    GameListItemPath::SetPicture(item, artwork);
-                }
-            } else {
-                visit(item);
-            }
-        }
-    };
-    visit(item_model->invisibleRootItem());
+    ForEachProgramItem(item_model->invisibleRootItem(), program_id,
+                       [&](QStandardItem* item) { GameListItemPath::SetPicture(item, artwork); });
 }
 
 void GameList::SetGameTitle(u64 program_id, const QString& title) {
@@ -898,6 +928,9 @@ void GameList::SetGameTitle(u64 program_id, const QString& title) {
 }
 
 void GameList::OnCustomArtworkChanged(u64 program_id) {
+    if (program_id == 0) {
+        return;
+    }
     // Artwork the user removed is not looked up again on its own.
     std::error_code ec;
     const bool has_artwork =
@@ -913,6 +946,15 @@ void GameList::OnCustomArtworkChanged(u64 program_id) {
         ShowCustomArtwork(program_id);
     } else {
         artwork_saved.remove(program_id);
+        QHash<QString, std::vector<u8>> fallback_by_path;
+        ForEachProgramItem(item_model->invisibleRootItem(), program_id, [&](QStandardItem* item) {
+            const QString path = item->data(GameListItemPath::FullPathRole).toString();
+            auto it = fallback_by_path.find(path);
+            if (it == fallback_by_path.end()) {
+                it = fallback_by_path.insert(path, ReadFallbackIcon(vfs, system, path, program_id));
+            }
+            GameListItemPath::SetPicture(item, *it);
+        });
     }
 }
 
