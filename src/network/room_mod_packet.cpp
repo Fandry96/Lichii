@@ -55,10 +55,18 @@ void ReadRoomModManifestTail(Packet& packet, u64& preferred_game_id,
     std::vector<std::string> raw;
     raw.reserve(count);
     for (u32 i = 0; i < count; ++i) {
-        std::string entry;
-        packet.Read(entry);
-        if (!packet) {
+        u32 length = 0;
+        packet.Read(length);
+        if (!packet || length > kMaxWireModStringBytes || length > packet.GetRemainingBytes()) {
             return;
+        }
+        std::string entry;
+        if (length > 0) {
+            entry.resize(length);
+            packet.Read(entry.data(), length);
+            if (!packet) {
+                return;
+            }
         }
         raw.push_back(std::move(entry));
     }

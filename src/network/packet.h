@@ -55,6 +55,11 @@ public:
     std::size_t GetDataSize() const;
 
     /**
+     * Returns the number of unread bytes remaining in the packet.
+     */
+    std::size_t GetRemainingBytes() const;
+
+    /**
      * This function is useful to know if there is some data
      * left to be read, without actually reading it.
      * @return True if all data was read, false otherwise

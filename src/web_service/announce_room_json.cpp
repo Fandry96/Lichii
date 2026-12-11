@@ -9,6 +9,7 @@
 #include "common/logging.h"
 #include "common/room_mod_manifest.h"
 #include "web_service/announce_room_json.h"
+#include "web_service/announce_room_json_codec.h"
 #include "web_service/web_backend.h"
 
 namespace AnnounceMultiplayerRoom {
@@ -38,7 +39,7 @@ static void from_json(const nlohmann::json& json, Member& member) {
     }
 }
 
-static void to_json(nlohmann::json& json, const Room& room) {
+void to_json(nlohmann::json& json, const Room& room) {
     json["port"] = room.information.port;
     json["name"] = room.information.name;
     if (!room.information.description.empty()) {
@@ -64,7 +65,7 @@ static void to_json(nlohmann::json& json, const Room& room) {
     }
 }
 
-static void from_json(const nlohmann::json& json, Room& room) {
+void from_json(const nlohmann::json& json, Room& room) {
     room.verify_uid = json.at("externalGuid").get<std::string>();
     room.ip = json.at("address").get<std::string>();
     room.information.name = json.at("name").get<std::string>();

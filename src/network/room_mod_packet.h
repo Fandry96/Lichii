@@ -13,6 +13,8 @@ namespace Network {
 
 class Packet;
 
+inline constexpr u32 kMaxWireModStringBytes = 1024;
+
 /// Appends the optional backward-compatible mod manifest trailer to an IdRoomInformation packet.
 /// Writes nothing if `mod_list` is empty and not truncated (preserving byte-for-byte legacy compatibility).
 void WriteRoomModManifestTail(Packet& packet, u64 preferred_game_id,

@@ -25,6 +25,7 @@
 #include "lichii/main_window.h"
 #include "lichii/multiplayer/host_room.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/mod_manifest.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
 #include "lichii/spotlight/theme.h"
@@ -191,26 +192,8 @@ void HostRoomWindow::Host() {
         std::vector<std::string> advertised_mods;
         bool advertised_mods_truncated = false;
         if (ui->share_mod_list->isChecked() && game.id != 0) {
-            const auto parent_id = system.GetContentProvider().GetParentApplicationId(game.id);
-            std::vector<std::string> disabled;
-            if (const auto disabled_it = Settings::values.disabled_addons.find(game.id);
-                disabled_it != Settings::values.disabled_addons.end()) {
-                disabled.insert(disabled.end(), disabled_it->second.begin(),
-                                disabled_it->second.end());
-            }
-            if (parent_id.has_value() && *parent_id != game.id) {
-                if (const auto parent_it = Settings::values.disabled_addons.find(*parent_id);
-                    parent_it != Settings::values.disabled_addons.end()) {
-                    disabled.insert(disabled.end(), parent_it->second.begin(),
-                                    parent_it->second.end());
-                }
-            }
-            const auto sdmc_load_dir =
-                Common::FS::GetEdenPath(Common::FS::EdenPath::SDMCDir) / "atmosphere" / "contents";
-            advertised_mods = Common::RoomModManifest::CollectActiveGameMods(
-                Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game.id, disabled,
-                Settings::values.online_service_redirect.GetValue(), parent_id,
-                &advertised_mods_truncated, sdmc_load_dir, true);
+            advertised_mods = MultiplayerModManifest::CollectLocalGameMods(
+                &system, game.id, &advertised_mods_truncated, true);
         }
         if (auto room = Network::GetRoom().lock()) {
             const bool created =
