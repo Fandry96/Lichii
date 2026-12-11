@@ -99,6 +99,7 @@ private:
     FileSys::VirtualFile file;
     u64 title_id{};
     std::vector<Common::ModSet> pending_mod_sets;
+    bool addons_loaded{false};
     bool mod_sets_loaded{false};
     bool applying_mod_set{false};
 
