@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii contributors
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-#include <chrono>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -12,24 +11,11 @@
 
 #include "core/memory/cheat_engine.h"
 #include "frontend_common/cheat_db.h"
+#include "tests/common/temp_dir.h"
 
 namespace {
 
 using namespace FrontendCommon::CheatDb;
-
-struct TempDir {
-    std::filesystem::path path;
-    TempDir() {
-        const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-        path = std::filesystem::temp_directory_path() /
-               ("lichii_cheat_db_test_" + std::to_string(stamp));
-        std::filesystem::create_directories(path);
-    }
-    ~TempDir() {
-        std::error_code ec;
-        std::filesystem::remove_all(path, ec);
-    }
-};
 
 std::string ReadAllText(const std::filesystem::path& file) {
     std::ifstream in(file, std::ios::binary);
@@ -72,6 +58,22 @@ TEST_CASE("CheatDb sanitizes pack folder names against traversal and reserved na
     const std::string utf8_boundary = std::string(63, 'A') + "\xC3\xA9"; // 63 ASCII + 'é' (2 bytes)
     const std::string sanitized_utf8 = SanitizePackName(utf8_boundary);
     CHECK(sanitized_utf8 == std::string(63, 'A'));
+
+    // Overlong UTF-8 sequences, UTF-16 surrogates, and > U+10FFFF codepoints must be rejected.
+    CHECK(SanitizePackName("a\xC0\xAF"
+                           "b") == "ab");
+    CHECK(SanitizePackName("\xC0\xAF") == "Online Cheats");
+    CHECK(SanitizePackName("a\xE0\x80\xAF"
+                           "b") == "ab");
+    CHECK(SanitizePackName("a\xF0\x80\x80\xAF"
+                           "b") == "ab");
+    CHECK(SanitizePackName("a\xED\xA0\x80"
+                           "b\xED\xBF\xBF"
+                           "c") == "abc");
+    CHECK(SanitizePackName("a\xF4\x90\x80\x80"
+                           "b\xF5\x80\x80\x80"
+                           "c") == "abc");
+    CHECK(SanitizePackName("Pack \xF0\x9F\x8E\xAE") == "Pack \xF0\x9F\x8E\xAE");
 }
 
 TEST_CASE("CheatDb builds HTTPS-safe catalog URLs and validates redirect targets",
@@ -105,7 +107,9 @@ TEST_CASE("CheatDb parses Switch cheat JSON, matches Build ID, and skips invalid
             "{Master Code}": "{Master Code}\n04000000 00001000 11223344\n",
             "[Infinite Health]": "[Infinite Health]\n04000000 00001234 00000063\n",
             "[Headerless Speed]": "04000000 00005678 00000002",
+            "[Trailing Space]": "[Trailing Space] \t \n04000000 0000ABCD 00000001\n",
             "[Broken Entry]": "not valid opcodes at all",
+            "[Utf8 Body]": "[Utf8 Body]\n\u2014 comment\n04000000 00001234 00000001\n",
             "[Multi Section]": "[Multi Section]\n04000000 00000010 00000001\n[Smuggled]\n04000000 00000020 00000002\n",
             "[NonString]": 42
         },
@@ -121,18 +125,20 @@ TEST_CASE("CheatDb parses Switch cheat JSON, matches Build ID, and skips invalid
     REQUIRE(parsed.ok);
     CHECK(parsed.catalog.title_id == "01007EF00011E000");
     CHECK(parsed.catalog.attribution == "source: Community DB");
-    CHECK(parsed.skipped_invalid_cheats == 3);
+    CHECK(parsed.skipped_invalid_cheats == 4);
     REQUIRE(parsed.catalog.builds.size() == 2);
 
     const auto* matched = FindMatchingBuild(
         parsed.catalog, "abcdef0123456789000000000000000000000000000000000000000000000000");
     REQUIRE(matched != nullptr);
-    REQUIRE(matched->cheats.size() == 3);
+    REQUIRE(matched->cheats.size() == 4);
     // Master code sorted first.
     CHECK(matched->cheats[0].is_master);
     CHECK(matched->cheats[0].name == "Master Code");
     CHECK(matched->cheats[1].name == "Headerless Speed");
     CHECK(matched->cheats[2].name == "Infinite Health");
+    CHECK(matched->cheats[3].name == "Trailing Space");
+    CHECK(matched->cheats[3].code == "[Trailing Space] \t \n04000000 0000ABCD 00000001\n");
 
     CHECK(FindMatchingBuild(parsed.catalog, "FFFFFFFFFFFFFFFF") == nullptr);
 }
@@ -141,11 +147,30 @@ TEST_CASE("CheatDb rejects malformed JSON and oversized payloads", "[frontend_co
     CHECK_FALSE(ParseTitleCatalogJson("{broken json", "01007EF00011E000").ok);
     CHECK_FALSE(ParseTitleCatalogJson("[]", "01007EF00011E000").ok);
     CHECK_FALSE(ParseTitleCatalogJson("", "01007EF00011E000").ok);
+
+    const std::string oversized =
+        "{\"ABCDEF0123456789\":{}}" + std::string(kMaxCatalogBytes, ' ');
+    CHECK_FALSE(ParseTitleCatalogJson(oversized, "01007EF00011E000").ok);
+}
+
+TEST_CASE("TextCheatParser handles non-ASCII UTF-8 bytes without crash or UB",
+          "[frontend_common][cheat_db]") {
+    const Core::Memory::TextCheatParser parser;
+
+    const auto utf8_name = parser.Parse("[Caf\xC3\xA9 Cheat]\n04000000 00001234 00000001\n");
+    REQUIRE(utf8_name.size() == 2);
+    CHECK(std::string{utf8_name[1].definition.readable_name.data()} == "Caf\xC3\xA9 Cheat");
+
+    CHECK(parser.Parse("[Utf8Comment]\n\xE2\x80\x94 comment\n04000000 00001234 00000001\n")
+              .empty());
+    CHECK(parser.Parse("[Utf8Hex]\n0400\xC3\xA9"
+                       "00 00001234 00000001\n")
+              .empty());
 }
 
 TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextCheatParser",
           "[frontend_common][cheat_db]") {
-    TempDir tmp;
+    Tests::TempDir tmp("lichii_cheat_db_test");
     const std::vector<CheatItem> cheats = {
         CheatItem{
             .name = "Infinite HP",
@@ -160,12 +185,12 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
     };
 
     const auto installed = InstallSelectedCheats(
-        tmp.path, "01007ef00011e000", "abcdef0123456789", "../My Pack/Cheats", cheats);
+        tmp.Path(), "01007ef00011e000", "abcdef0123456789", "../My Pack/Cheats", cheats);
     REQUIRE(installed.ok);
     CHECK(installed.pack_name == "My Pack Cheats");
     CHECK(installed.cheat_count == 2);
-    CHECK(installed.installed_file ==
-          tmp.path / "01007EF00011E000" / "My Pack Cheats" / "cheats" / "ABCDEF0123456789.txt");
+    CHECK(installed.installed_file == tmp.Path() / "01007EF00011E000" / "My Pack Cheats" /
+                                          "cheats" / "ABCDEF0123456789.txt");
     REQUIRE(std::filesystem::exists(installed.installed_file));
     CHECK_FALSE(std::filesystem::exists(installed.installed_file.string() + ".tmp"));
 
@@ -179,7 +204,7 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
     // Overwriting an existing cheat pack succeeds cleanly.
     const std::vector<CheatItem> updated = {cheats[0]};
     const auto reinstalled = InstallSelectedCheats(
-        tmp.path, "01007EF00011E000", "ABCDEF0123456789", "../My Pack/Cheats", updated);
+        tmp.Path(), "01007EF00011E000", "ABCDEF0123456789", "../My Pack/Cheats", updated);
     REQUIRE(reinstalled.ok);
     CHECK(reinstalled.cheat_count == 1);
     CHECK(reinstalled.opcode_count == 3);
@@ -199,14 +224,14 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
         });
     }
     const auto rejected_single = InstallSelectedCheats(
-        tmp.path, "01007EF00011E000", "ABCDEF0123456789", "Huge Pack", too_large);
+        tmp.Path(), "01007EF00011E000", "ABCDEF0123456789", "Huge Pack", too_large);
     CHECK_FALSE(rejected_single.ok);
 
     // Four 255-word cheats = 1020 words fits on its own, but combined with existing 3-word pack
     // (1023) fits, whereas adding a 6-word pack pushes total to 1026 > 1024 and is rejected.
     std::vector<CheatItem> four_big(too_large.begin(), too_large.begin() + 4);
     const auto pack_a = InstallSelectedCheats(
-        tmp.path, "01007EF00011E000", "1122334455667788", "Pack A", four_big);
+        tmp.Path(), "01007EF00011E000", "1122334455667788", "Pack A", four_big);
     REQUIRE(pack_a.ok);
     CHECK(pack_a.opcode_count == 1020);
 
@@ -218,18 +243,18 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
         },
     };
     const auto rejected_combined = InstallSelectedCheats(
-        tmp.path, "01007EF00011E000", "1122334455667788", "Pack B", six_word_pack);
+        tmp.Path(), "01007EF00011E000", "1122334455667788", "Pack B", six_word_pack);
     CHECK_FALSE(rejected_combined.ok);
 
     // If Pack A is disabled, Pack B installs cleanly.
     const std::vector<std::string> disabled{"Pack A"};
     const auto allowed_when_disabled = InstallSelectedCheats(
-        tmp.path, "01007EF00011E000", "1122334455667788", "Pack B", six_word_pack, disabled);
+        tmp.Path(), "01007EF00011E000", "1122334455667788", "Pack B", six_word_pack, disabled);
     CHECK(allowed_when_disabled.ok);
 
     // Replacing an existing 1020-word pack in place must exclude the target directory on all OSes.
     const auto replaced_exact_pack = InstallSelectedCheats(
-        tmp.path, "01007EF00011E000", "1122334455667788", "Pack A", four_big,
+        tmp.Path(), "01007EF00011E000", "1122334455667788", "Pack A", four_big,
         std::vector<std::string>{"Pack B"});
     CHECK(replaced_exact_pack.ok);
 
@@ -238,11 +263,37 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
     // case-sensitive volumes (Linux ext4), they are distinct directories (2040 words > 1024).
     std::error_code eq_ec;
     const bool case_insensitive_fs =
-        std::filesystem::equivalent(tmp.path / "01007EF00011E000" / "Pack A",
-                                    tmp.path / "01007EF00011E000" / "pack a", eq_ec) &&
+        std::filesystem::equivalent(tmp.Path() / "01007EF00011E000" / "Pack A",
+                                    tmp.Path() / "01007EF00011E000" / "pack a", eq_ec) &&
         !eq_ec;
     const auto replaced_different_case = InstallSelectedCheats(
-        tmp.path, "01007EF00011E000", "1122334455667788", "pack a", four_big,
+        tmp.Path(), "01007EF00011E000", "1122334455667788", "pack a", four_big,
         std::vector<std::string>{"Pack B"});
     CHECK(replaced_different_case.ok == case_insensitive_fs);
+
+    // Differently-cased <build_id>.txt inside the target pack is detected and cleaned up on
+    // install so case-sensitive filesystems never retain both upper and lower files.
+    const auto case_cheats_dir = tmp.Path() / "01007EF00011E000" / "CasePack" / "cheats";
+    std::filesystem::create_directories(case_cheats_dir);
+    {
+        std::ofstream lower_out(case_cheats_dir / "fedcba9876543210.txt", std::ios::binary);
+        lower_out << "[OldLower]\n04000000 00001234 00000001\n";
+    }
+    const auto found_existing = FindExistingCheatFilePath(
+        tmp.Path(), "01007EF00011E000", "FEDCBA9876543210", "CasePack");
+    REQUIRE(found_existing.has_value());
+    CHECK(std::filesystem::exists(*found_existing));
+
+    const auto replaced_case_file = InstallSelectedCheats(
+        tmp.Path(), "01007EF00011E000", "FEDCBA9876543210", "CasePack", updated);
+    REQUIRE(replaced_case_file.ok);
+    std::size_t file_count = 0;
+    for (const auto& entry : std::filesystem::directory_iterator(case_cheats_dir)) {
+        if (entry.is_regular_file()) {
+            ++file_count;
+        }
+    }
+    CHECK(file_count == 1);
+    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), "01007EF00011E000", "fedcba9876543210",
+                                       "DifferentPack") == 3);
 }

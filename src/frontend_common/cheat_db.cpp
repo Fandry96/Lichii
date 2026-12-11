@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -118,6 +119,41 @@ namespace {
     return 0;
 }
 
+[[nodiscard]] bool IsValidUtf8Multibyte(std::string_view seq) noexcept {
+    if (seq.size() < 2 || seq.size() > 4) {
+        return false;
+    }
+    const auto b0 = static_cast<unsigned char>(seq[0]);
+    const auto b1 = static_cast<unsigned char>(seq[1]);
+    if ((b1 & 0xC0U) != 0x80U) {
+        return false;
+    }
+    if (seq.size() == 2) {
+        const std::uint32_t cp =
+            (static_cast<std::uint32_t>(b0 & 0x1FU) << 6) | static_cast<std::uint32_t>(b1 & 0x3FU);
+        return cp >= 0x80U;
+    }
+    const auto b2 = static_cast<unsigned char>(seq[2]);
+    if ((b2 & 0xC0U) != 0x80U) {
+        return false;
+    }
+    if (seq.size() == 3) {
+        const std::uint32_t cp = (static_cast<std::uint32_t>(b0 & 0x0FU) << 12) |
+                                 (static_cast<std::uint32_t>(b1 & 0x3FU) << 6) |
+                                 static_cast<std::uint32_t>(b2 & 0x3FU);
+        return cp >= 0x800U && (cp < 0xD800U || cp > 0xDFFFU);
+    }
+    const auto b3 = static_cast<unsigned char>(seq[3]);
+    if ((b3 & 0xC0U) != 0x80U) {
+        return false;
+    }
+    const std::uint32_t cp = (static_cast<std::uint32_t>(b0 & 0x07U) << 18) |
+                             (static_cast<std::uint32_t>(b1 & 0x3FU) << 12) |
+                             (static_cast<std::uint32_t>(b2 & 0x3FU) << 6) |
+                             static_cast<std::uint32_t>(b3 & 0x3FU);
+    return cp >= 0x10000U && cp <= 0x10FFFFU;
+}
+
 [[nodiscard]] std::string ExtractAttribution(const nlohmann::json& value) {
     if (value.is_string()) {
         return TrimWhitespace(value.get<std::string>());
@@ -166,9 +202,12 @@ namespace {
     const char close = is_master ? '}' : ']';
 
     const auto first_nl = trimmed.find('\n');
-    const std::string_view first_line =
+    std::string_view first_line =
         first_nl == std::string::npos ? std::string_view{trimmed}
                                       : std::string_view{trimmed}.substr(0, first_nl);
+    while (!first_line.empty() && (first_line.back() == ' ' || first_line.back() == '\t')) {
+        first_line.remove_suffix(1);
+    }
     const bool has_header =
         first_line.size() >= 2 &&
         ((first_line.front() == '[' && first_line.back() == ']') ||
@@ -317,21 +356,15 @@ std::string SanitizePackName(std::string_view raw) {
             continue;
         }
         if (seq_len > 1) {
-            bool valid_cont = true;
-            for (std::size_t k = 1; k < seq_len; ++k) {
-                if ((static_cast<unsigned char>(raw[i + k]) & 0xC0U) != 0x80U) {
-                    valid_cont = false;
-                    break;
-                }
-            }
-            if (!valid_cont) {
+            const std::string_view seq = raw.substr(i, seq_len);
+            if (!IsValidUtf8Multibyte(seq)) {
                 ++i;
                 continue;
             }
             if (cleaned.size() + seq_len > kMaxPackNameLength) {
                 break;
             }
-            cleaned.append(raw.substr(i, seq_len));
+            cleaned.append(seq);
             prev_space = false;
             i += seq_len;
             continue;
@@ -633,6 +666,43 @@ std::optional<std::filesystem::path> ResolveCheatFilePath(
     return target_file;
 }
 
+std::optional<std::filesystem::path> FindExistingCheatFilePath(
+    const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
+    std::string_view pack_name) {
+    const auto target_opt = ResolveCheatFilePath(load_root, title_id, build_id, pack_name);
+    if (!target_opt) {
+        return std::nullopt;
+    }
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(*target_opt, ec)) {
+        return target_opt;
+    }
+    const auto norm_bid = NormalizeBuildId(build_id);
+    if (!norm_bid) {
+        return std::nullopt;
+    }
+    const std::filesystem::path cheats_dir = target_opt->parent_path();
+    if (!std::filesystem::is_directory(cheats_dir, ec)) {
+        return std::nullopt;
+    }
+    const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
+    std::error_code iter_ec;
+    for (const auto& entry : std::filesystem::directory_iterator(cheats_dir, iter_ec)) {
+        if (iter_ec) {
+            break;
+        }
+        std::error_code file_ec;
+        if (!entry.is_regular_file(file_ec)) {
+            continue;
+        }
+        const std::string entry_name = Common::FS::PathToUTF8String(entry.path().filename());
+        if (ToLowerAscii(entry_name) == lower_txt) {
+            return entry.path();
+        }
+    }
+    return std::nullopt;
+}
+
 std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
                                          std::string_view title_id, std::string_view build_id,
                                          std::string_view exclude_pack_name,
@@ -659,7 +729,6 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
     const std::filesystem::path excluded_dir = title_dir / PathFromUtf8(excluded);
     std::error_code excl_exists_ec;
     const bool excluded_dir_exists = std::filesystem::is_directory(excluded_dir, excl_exists_ec);
-    const std::string upper_txt = *norm_bid + ".txt";
     const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
 
     std::size_t total_opcodes = 0;
@@ -697,21 +766,20 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
                 if (sub_name != "cheats") {
                     continue;
                 }
-                const auto upper_path = sub.path() / PathFromUtf8(upper_txt);
-                const auto lower_path = sub.path() / PathFromUtf8(lower_txt);
-                std::error_code upper_ec;
-                const bool has_upper = std::filesystem::is_regular_file(upper_path, upper_ec);
-                if (has_upper) {
-                    total_opcodes += CountOpcodesInFile(upper_path);
-                }
-                std::error_code lower_ec;
-                const bool has_lower = std::filesystem::is_regular_file(lower_path, lower_ec);
-                if (has_lower) {
-                    std::error_code eq_ec;
-                    const bool same =
-                        has_upper && std::filesystem::equivalent(upper_path, lower_path, eq_ec);
-                    if (!same) {
-                        total_opcodes += CountOpcodesInFile(lower_path);
+                std::error_code cheat_iter_ec;
+                for (const auto& cheat_file :
+                     std::filesystem::directory_iterator(sub.path(), cheat_iter_ec)) {
+                    if (cheat_iter_ec) {
+                        break;
+                    }
+                    std::error_code file_ec;
+                    if (!cheat_file.is_regular_file(file_ec)) {
+                        continue;
+                    }
+                    const std::string file_name =
+                        ToLowerAscii(Common::FS::PathToUTF8String(cheat_file.path().filename()));
+                    if (file_name == lower_txt) {
+                        total_opcodes += CountOpcodesInFile(cheat_file.path());
                     }
                 }
                 break;
@@ -825,6 +893,36 @@ InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
         std::filesystem::remove(temp_file, rm_ec);
         result.error = std::move(replace_error);
         return result;
+    }
+
+    // On case-sensitive filesystems (e.g. Linux), remove any stale differently-cased
+    // <build_id>.txt (such as lowercase) in the same cheats directory so PatchManager
+    // never loads both files and exceeds the 1024-opcode VM limit.
+    const std::string upper_txt = *norm_bid + ".txt";
+    const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
+    std::error_code cleanup_iter_ec;
+    std::vector<std::filesystem::path> stale_files;
+    for (const auto& entry : std::filesystem::directory_iterator(cheats_dir, cleanup_iter_ec)) {
+        if (cleanup_iter_ec) {
+            break;
+        }
+        std::error_code file_ec;
+        if (!entry.is_regular_file(file_ec)) {
+            continue;
+        }
+        const std::string entry_name = Common::FS::PathToUTF8String(entry.path().filename());
+        if (entry_name != upper_txt && ToLowerAscii(entry_name) == lower_txt) {
+            std::error_code eq_ec;
+            const bool same_file =
+                std::filesystem::equivalent(entry.path(), target_file, eq_ec) && !eq_ec;
+            if (!same_file) {
+                stale_files.push_back(entry.path());
+            }
+        }
+    }
+    for (const auto& stale : stale_files) {
+        std::error_code rm_ec;
+        std::filesystem::remove(stale, rm_ec);
     }
 
     result.ok = true;

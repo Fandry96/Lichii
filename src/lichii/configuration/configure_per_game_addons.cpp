@@ -284,7 +284,8 @@ void ConfigurePerGameAddons::OpenCheatBrowser() {
         }
     }
 
-    CheatBrowserDialog dialog(title_id, build_id, std::move(pending_disabled), this);
+    CheatBrowserDialog dialog(title_id, build_id, std::move(pending_disabled),
+                              isVisible() ? static_cast<QWidget*>(this) : window());
     dialog.exec();
     if (dialog.InstalledCheats()) {
         ReloadAfterModStore({});
