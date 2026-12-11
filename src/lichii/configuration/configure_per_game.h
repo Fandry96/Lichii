@@ -41,6 +41,10 @@ namespace InputCommon {
 class InputSubsystem;
 }
 
+namespace Loader {
+class AppLoader;
+}
+
 class ConfigurePerGameAddons;
 class ConfigureAudio;
 class ConfigureCpu;
@@ -162,6 +166,7 @@ private:
 
     std::unique_ptr<Ui::ConfigurePerGame> ui;
     FileSys::VirtualFile file;
+    std::unique_ptr<Loader::AppLoader> loader;
     std::filesystem::path file_path;
     const u64 title_id;
     bool is_nup_file{false};
