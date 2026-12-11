@@ -239,12 +239,22 @@ std::filesystem::path CompanionMarkerPath(const std::filesystem::path& marker_pa
     return MarkerDirectory(marker_path) / oss.str();
 }
 
+bool IsAsciiHexDigit(char8_t ch) {
+    return (ch >= u8'0' && ch <= u8'9') || (ch >= u8'a' && ch <= u8'f') ||
+           (ch >= u8'A' && ch <= u8'F');
+}
+
 bool IsCompanionMarkerFilename(const std::filesystem::path& filename) {
     const std::u8string name = filename.u8string();
     constexpr std::u8string_view prefix = u8"hdr_restore_";
     constexpr std::u8string_view suffix = u8".txt";
-    return name.size() > prefix.size() + suffix.size() && name.starts_with(prefix) &&
-           name.ends_with(suffix);
+    constexpr std::size_t hex_len = 16;
+    if (name.size() != prefix.size() + hex_len + suffix.size() || !name.starts_with(prefix) ||
+        !name.ends_with(suffix)) {
+        return false;
+    }
+    const std::u8string_view hex_part{name.data() + prefix.size(), hex_len};
+    return std::all_of(hex_part.begin(), hex_part.end(), IsAsciiHexDigit);
 }
 
 enum class TargetLookupStatus {
@@ -876,30 +886,26 @@ bool WindowsHdrSwitchController::ReleaseLocked(bool blocking_lock) {
         return false;
     }
     if (!sdr_restored) {
-        bool sdr_confirmed = backend.set_state && backend.set_state(*active_target, false);
-        if (!sdr_confirmed && backend.set_state && !active_target->monitor_device_path.empty()) {
+        DisplayHdrTarget release_target = *active_target;
+        if (backend.enumerate_targets && !active_target->monitor_device_path.empty()) {
             const auto lookup =
                 FindConnectedTargetByDevicePath(backend, active_target->monitor_device_path);
-            if (lookup.status == TargetLookupStatus::Found && lookup.target) {
-                sdr_confirmed = backend.set_state(*lookup.target, false);
-                if (sdr_confirmed) {
-                    active_target = *lookup.target;
-                } else if (backend.query_state) {
-                    if (const auto cap = backend.query_state(*lookup.target);
-                        cap && !cap->hdr_enabled) {
-                        sdr_confirmed = true;
-                    }
-                }
+            if (lookup.status != TargetLookupStatus::Found || !lookup.target) {
+                return false;
             }
+            release_target = *lookup.target;
         }
+        bool sdr_confirmed = backend.set_state && backend.set_state(release_target, false);
         if (!sdr_confirmed && backend.query_state) {
-            if (const auto cap = backend.query_state(*active_target); cap && !cap->hdr_enabled) {
+            if (const auto cap = backend.query_state(release_target);
+                cap && !cap->hdr_enabled) {
                 sdr_confirmed = true;
             }
         }
         if (!sdr_confirmed) {
             return false;
         }
+        active_target = release_target;
         sdr_restored = true;
     }
     MarkerFileLock file_lock{active_marker_path, blocking_lock};
@@ -941,7 +947,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     if (!backend.resolve_target || !backend.query_state || !backend.set_state) {
         return false;
     }
-    const auto target = backend.resolve_target(target_window);
+    auto target = backend.resolve_target(target_window);
     if (!target) {
         if (active_target) {
             ReleaseLocked(true);
@@ -1003,6 +1009,14 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
         return false;
     }
 
+    target = backend.resolve_target(target_window);
+    if (!target) {
+        if (active_target) {
+            ReleaseLocked(true);
+        }
+        return false;
+    }
+
     if (!target->monitor_device_path.empty()) {
         const auto self_companion = CompanionMarkerPath(marker_path, target->monitor_device_path);
         std::error_code ec;
@@ -1015,6 +1029,13 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
                 RecoverSingleMarkerWithLockHeld(self_companion, backend, true);
             if (companion_recovery != MarkerRecoveryOutcome::RestoredToSdr &&
                 companion_recovery != MarkerRecoveryOutcome::ClearedAlreadySdr) {
+                return false;
+            }
+            target = backend.resolve_target(target_window);
+            if (!target) {
+                if (active_target) {
+                    ReleaseLocked(true);
+                }
                 return false;
             }
         }
