@@ -54,8 +54,8 @@ CheatBrowserDialog::CheatBrowserDialog(u64 title_id_, QString detected_build_id_
     timeout_timer->setSingleShot(true);
     connect(timeout_timer, &QTimer::timeout, this, [this] {
         if (active_reply) {
+            timed_out = true;
             active_reply->abort();
-            SetStatus(tr("Request timed out while fetching cheat database."), true);
         }
     });
 
@@ -208,6 +208,7 @@ void CheatBrowserDialog::BuildUi() {
     root->addLayout(pack_row);
 
     status_label = new QLabel(tr("Ready."), this);
+    status_label->setTextFormat(Qt::PlainText);
     status_label->setWordWrap(true);
     root->addWidget(status_label);
 
@@ -226,6 +227,9 @@ void CheatBrowserDialog::BuildUi() {
 
 void CheatBrowserDialog::CancelActiveFetch() {
     timeout_timer->stop();
+    response_too_large = false;
+    timed_out = false;
+    blocked_redirect_target.clear();
     if (active_reply) {
         active_reply->disconnect(this);
         active_reply->abort();
@@ -252,6 +256,8 @@ void CheatBrowserDialog::FetchCatalog() {
 
     response_buffer.clear();
     response_too_large = false;
+    timed_out = false;
+    blocked_redirect_target.clear();
     fetch_button->setEnabled(false);
     SetStatus(tr("Fetching %1…").arg(url.toString()));
 
@@ -272,8 +278,8 @@ void CheatBrowserDialog::FetchCatalog() {
         if (FrontendCommon::CheatDb::IsAllowedCatalogUrl(resolved.toString().toStdString())) {
             emit reply->redirectAllowed();
         } else {
+            blocked_redirect_target = resolved.toString();
             reply->abort();
-            SetStatus(tr("Blocked redirect to disallowed URL: %1").arg(resolved.toString()), true);
         }
     });
 
@@ -308,6 +314,15 @@ void CheatBrowserDialog::FetchCatalog() {
 
         if (response_too_large) {
             SetStatus(tr("Cheat database file exceeded the 4 MiB safety limit."), true);
+            return;
+        }
+        if (timed_out) {
+            SetStatus(tr("Request timed out while fetching cheat database."), true);
+            return;
+        }
+        if (!blocked_redirect_target.isEmpty()) {
+            SetStatus(tr("Blocked redirect to disallowed URL: %1").arg(blocked_redirect_target),
+                      true);
             return;
         }
         if (http_status == 404) {
@@ -611,21 +626,18 @@ void CheatBrowserDialog::InstallSelected() {
 
     const auto load_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir);
     const std::string pack_name = pack_name_edit->text().toStdString();
-    if (const auto existing = FrontendCommon::CheatDb::ResolveCheatFilePath(
+    if (const auto existing = FrontendCommon::CheatDb::FindExistingCheatFilePath(
             load_dir, title_id_hex.toStdString(), target_build_id, pack_name)) {
-        std::error_code ec;
-        if (std::filesystem::exists(*existing, ec)) {
-            const QString existing_path =
-                QString::fromStdString(Common::FS::PathToUTF8String(*existing));
-            const auto reply = QMessageBox::question(
-                this, tr("Replace Existing Cheat File?"),
-                tr("A cheat file already exists at:\n%1\n\nReplacing it will remove any "
-                   "unselected cheats currently stored in that file. Continue?")
-                    .arg(existing_path),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
-            if (reply != QMessageBox::Yes) {
-                return;
-            }
+        const QString existing_path =
+            QString::fromStdString(Common::FS::PathToUTF8String(*existing));
+        const auto reply = QMessageBox::question(
+            this, tr("Replace Existing Cheat File?"),
+            tr("A cheat file already exists at:\n%1\n\nReplacing it will remove any "
+               "unselected cheats currently stored in that file. Continue?")
+                .arg(existing_path),
+            QMessageBox::Yes | QMessageBox::No, QMessageBox::No);
+        if (reply != QMessageBox::Yes) {
+            return;
         }
     }
 
