@@ -894,6 +894,7 @@ void Config::SaveDisabledAddOnValues() {
 }
 
 void Config::SaveModSetValues() {
+    config->Delete("ModSets", nullptr, true);
     BeginGroup(std::string("ModSets"));
 
     int i = 0;
