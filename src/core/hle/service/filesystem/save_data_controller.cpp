@@ -3,10 +3,14 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <filesystem>
+#include "common/fs/fs_util.h"
 #include "core/core.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/transactional_save_directory.h"
+#include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/service/filesystem/save_data_controller.h"
 #include "core/loader/loader.h"
 
@@ -31,6 +35,39 @@ FileSys::SaveDataSize GetDefaultSaveDataSize(Core::System& system, u64 program_i
     return {SufficientSaveDataSize, SufficientSaveDataSize};
 }
 
+bool ShouldWrapSaveData(FileSys::SaveDataType type) {
+    switch (type) {
+    case FileSys::SaveDataType::Account:
+    case FileSys::SaveDataType::Device:
+    case FileSys::SaveDataType::System:
+        return true;
+    default:
+        return false;
+    }
+}
+
+FileSys::VirtualDir WrapSaveDirectoryIfReal(FileSys::VirtualDir dir,
+                                            const FileSys::SaveDataFactory& factory,
+                                            FileSys::SaveDataSpaceId space,
+                                            const FileSys::SaveDataAttribute& attribute) {
+    if (dir == nullptr || !ShouldWrapSaveData(attribute.type)) {
+        return dir;
+    }
+    auto* real_dir = dynamic_cast<FileSys::RealVfsDirectory*>(dir.get());
+    if (real_dir == nullptr) {
+        return dir;
+    }
+    const FileSys::SaveTransactionMeta meta{
+        .program_id = attribute.program_id != 0 ? attribute.program_id : factory.GetProgramId(),
+        .space = space,
+        .attribute = attribute,
+    };
+    return FileSys::TransactionalSaveDirectory::Create(
+        std::filesystem::path{Common::FS::ToU8String(real_dir->GetFullPath())},
+        &real_dir->GetFilesystem(), meta,
+        dir->IsWritable() ? FileSys::OpenMode::ReadWrite : FileSys::OpenMode::Read);
+}
+
 } // namespace
 
 SaveDataController::SaveDataController(Core::System& system_,
@@ -49,7 +86,7 @@ Result SaveDataController::CreateSaveData(FileSys::VirtualDir* out_save_data,
         return FileSys::ResultTargetNotFound;
     }
 
-    *out_save_data = save_data;
+    *out_save_data = WrapSaveDirectoryIfReal(std::move(save_data), *factory, space, attribute);
     return ResultSuccess;
 }
 
@@ -61,7 +98,7 @@ Result SaveDataController::OpenSaveData(FileSys::VirtualDir* out_save_data,
         return FileSys::ResultTargetNotFound;
     }
 
-    *out_save_data = save_data;
+    *out_save_data = WrapSaveDirectoryIfReal(std::move(save_data), *factory, space, attribute);
     return ResultSuccess;
 }
 

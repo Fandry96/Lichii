@@ -161,6 +161,8 @@ add_library(core STATIC
     file_sys/sdmc_factory.h
     file_sys/submission_package.cpp
     file_sys/submission_package.h
+    file_sys/transactional_save_directory.cpp
+    file_sys/transactional_save_directory.h
     file_sys/system_archive/data/font_chinese_simplified.cpp
     file_sys/system_archive/data/font_chinese_simplified.h
     file_sys/system_archive/data/font_chinese_traditional.cpp

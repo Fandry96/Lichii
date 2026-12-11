@@ -7,7 +7,9 @@
 #include <numeric>
 #include <string>
 #include <fmt/format.h>
+#include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "core/file_sys/errors.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/hle/result.h"
 
@@ -177,6 +179,19 @@ VfsDirectory::~VfsDirectory() = default;
 
 Result VfsDirectory::DeleteFileWithResult(std::string_view name) {
     return DeleteFile(name) ? ResultSuccess : ResultUnknown;
+}
+
+bool VfsDirectory::RenameSubdirectory(std::string_view src_path, std::string_view dest_path) {
+    return Common::FS::RenameDir(GetFullPath() + '/' + std::string(src_path),
+                                 GetFullPath() + '/' + std::string(dest_path));
+}
+
+Result VfsDirectory::CommitDirectory() {
+    return ResultSuccess;
+}
+
+Result VfsDirectory::RollbackDirectory() {
+    return ResultNotImplemented;
 }
 
 std::optional<u8> VfsFile::ReadByte(std::size_t offset) const {
@@ -521,6 +536,10 @@ bool ReadOnlyVfsDirectory::DeleteFile(std::string_view name) {
 }
 
 bool ReadOnlyVfsDirectory::Rename(std::string_view name) {
+    return false;
+}
+
+bool ReadOnlyVfsDirectory::RenameSubdirectory(std::string_view src_path, std::string_view dest_path) {
     return false;
 }
 
