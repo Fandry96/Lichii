@@ -3718,7 +3718,13 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                     b = insn.words[1] ? 251U : 255U;
                     if (b == 251) mov_imm(251, insn.words[1]);
                 }
-                const u64 shift = (u64{32 - insn.Bits(75, 5)} << 20) | (u64{insn.Bits(73, 1)} << 48);
+                const u32 imm_shift = insn.Bits(75, 5);
+                const bool signed_ext = insn.Bits(73, 1) != 0;
+                // Signed shift=0 with Rc=RZ extracts the sign bit; emit SHR.S32 by 31 when carry_out != 7
+                // so SSA constant folding never evaluates a host signed shift by 32 (INT32_MIN >> 32 UB).
+                const u32 maxwell_shift =
+                    (signed_ext && imm_shift == 0 && carry_out != 7) ? 31U : 32U - imm_shift;
+                const u64 shift = (u64{maxwell_shift} << 20) | (u64{signed_ext} << 48);
                 // The high word is a right shift of Ra, or with Rc a left funnel shift (SHF.L).
                 const auto high_word = [&](u64 target) {
                     if (high == 255) emit(target | 0x3828000000000000ULL | (u64{insn.Bits(24, 8)} << 8) | shift);
@@ -3775,7 +3781,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             // A carry out (bits 81-83) is the low half of a 64-bit address; IADD3.X adds it next.
             const u32 carry_out = insn.Bits(81, 3);
             if (insn.Bits(72, 1) || insn.Bits(74, 1) || insn.Bits(80, 1) ||
-                (carry_out != 7 && (guarded_uniform || (opcode != 0x811 && insn.Bits(63, 1)) ||
+                (carry_out != 7 && ((opcode != 0x811 && insn.Bits(63, 1)) ||
                                     (rewritten_uniform && opcode != 0x211))) ||
                 ((opcode == 0x211 || opcode == 0xa11) && insn.Bits(62, 1)) || (opcode == 0xc11 && (insn.words[1] & ~0x8000003fU)))
                 return fail(index, "native LEA carry/high mode");
