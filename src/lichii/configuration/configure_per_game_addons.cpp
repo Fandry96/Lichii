@@ -253,22 +253,29 @@ void ConfigurePerGameAddons::OnDeleteModSet() {
 }
 
 void ConfigurePerGameAddons::ApplyConfiguration() {
-    auto& stored = Settings::values.disabled_addons;
-    const auto previous = stored.find(title_id);
-    const std::span<const std::string> previous_disabled =
-        previous != stored.end() ? std::span<const std::string>{previous->second}
-                                 : std::span<const std::string>{};
-    std::vector<std::string> disabled_addons = Common::MergeAppliedDisabledAddons(
-        BuildModSetAddons(list_items, PATCH_TYPE, OFF_BY_DEFAULT, AddonKey), previous_disabled,
-        show_installed_updates);
-    if (previous == stored.end() ? !disabled_addons.empty()
-                                 : previous->second != disabled_addons) {
-        if (disabled_addons.empty()) {
-            stored.erase(previous);
-        } else {
-            stored[title_id] = std::move(disabled_addons);
+    if (addons_loaded) {
+        auto& stored = Settings::values.disabled_addons;
+        const auto previous = stored.find(title_id);
+        const std::span<const std::string> previous_disabled =
+            previous != stored.end() ? std::span<const std::string>{previous->second}
+                                     : std::span<const std::string>{};
+        std::vector<std::string> disabled_addons = Common::MergeAppliedDisabledAddons(
+            BuildModSetAddons(list_items, PATCH_TYPE, OFF_BY_DEFAULT, AddonKey),
+            previous_disabled, show_installed_updates);
+        if (previous == stored.end() ? !disabled_addons.empty()
+                                     : previous->second != disabled_addons) {
+            if (disabled_addons.empty()) {
+                stored.erase(previous);
+            } else {
+                stored[title_id] = std::move(disabled_addons);
+            }
+            UISettings::values.is_game_list_reload_pending = true;
         }
-        UISettings::values.is_game_list_reload_pending = true;
+        const QSignalBlocker block(item_model);
+        for (const auto& row : list_items) {
+            auto* const item = row.front();
+            item->setData(static_cast<int>(item->checkState()), LOADED_CHECK_STATE);
+        }
     }
     if (mod_sets_loaded && title_id != 0) {
         if (pending_mod_sets.empty()) {
@@ -276,11 +283,6 @@ void ConfigurePerGameAddons::ApplyConfiguration() {
         } else {
             Settings::values.mod_sets[title_id] = pending_mod_sets;
         }
-    }
-    const QSignalBlocker block(item_model);
-    for (const auto& row : list_items) {
-        auto* const item = row.front();
-        item->setData(static_cast<int>(item->checkState()), LOADED_CHECK_STATE);
     }
 }
 
@@ -290,12 +292,16 @@ void ConfigurePerGameAddons::LoadFromFile(FileSys::VirtualFile file_) {
 }
 
 void ConfigurePerGameAddons::SetFile(FileSys::VirtualFile file_) {
+    if (file != file_) {
+        addons_loaded = false;
+    }
     file = std::move(file_);
 }
 
 void ConfigurePerGameAddons::SetTitleId(u64 id) {
     if (title_id != id) {
         title_id = id;
+        addons_loaded = false;
         mod_sets_loaded = false;
         pending_mod_sets.clear();
     }
@@ -488,6 +494,7 @@ void ConfigurePerGameAddons::RetranslateUI() {
 }
 
 void ConfigurePerGameAddons::LoadConfiguration() {
+    addons_loaded = false;
     if (file == nullptr) {
         return;
     }
@@ -577,6 +584,7 @@ void ConfigurePerGameAddons::LoadConfiguration() {
         item_model->appendRow(list_items.back());
     }
 
+    addons_loaded = true;
     tree_view->resizeColumnToContents(1);
     RefreshModSetControls();
 }
