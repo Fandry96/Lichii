@@ -18,7 +18,7 @@ namespace ModStore {
 enum class Compatibility { Match, Unknown, Mismatch };
 
 inline std::optional<qulonglong> BuildOrdinal(const QString& tag) {
-    static const QRegularExpression format(QStringLiteral("^build-[1-9][0-9]*$"));
+    static const QRegularExpression format(QStringLiteral("\\Abuild-[1-9][0-9]*\\z"));
     bool ok = false;
     const auto number = tag.mid(6).toULongLong(&ok);
     if (!ok || !format.match(tag).hasMatch()) {
@@ -28,7 +28,7 @@ inline std::optional<qulonglong> BuildOrdinal(const QString& tag) {
 }
 
 inline bool KnownBuild(const QString& build) {
-    static const QRegularExpression format(QStringLiteral("^[0-9A-Fa-f]{64}$"));
+    static const QRegularExpression format(QStringLiteral("\\A[0-9A-Fa-f]{64}\\z"));
     return format.match(build).hasMatch() &&
            std::ranges::any_of(build, [](QChar digit) { return digit != QLatin1Char('0'); });
 }
