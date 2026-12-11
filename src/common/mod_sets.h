@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstddef>
 #include <optional>
 #include <span>
 #include <string>
@@ -130,7 +131,9 @@ inline bool DeleteModSet(std::vector<ModSet>& sets, std::string_view name) {
 [[nodiscard]] inline std::string EncodeModSetConfigName(std::string_view name) {
     static constexpr char Hex[] = "0123456789ABCDEF";
     // INI parsers trim unquoted values, so edge whitespace is escaped to survive a reload.
-    const auto is_edge_space = [](char ch) { return ch == ' ' || ch == '\t'; };
+    const auto is_edge_space = [](char ch) {
+        return std::isspace(static_cast<unsigned char>(ch)) != 0;
+    };
     std::size_t first = 0;
     while (first < name.size() && is_edge_space(name[first])) {
         ++first;
@@ -215,10 +218,99 @@ inline bool DeleteModSet(std::vector<ModSet>& sets, std::string_view name) {
                                               std::string_view addon_key, bool off_by_default,
                                               std::string_view enabled_addon_key = {}) {
     if (off_by_default) {
-        return std::find(set_disabled.begin(), set_disabled.end(), enabled_addon_key) !=
-               set_disabled.end();
+        return !enabled_addon_key.empty() &&
+               std::find(set_disabled.begin(), set_disabled.end(), enabled_addon_key) !=
+                   set_disabled.end();
     }
     return std::find(set_disabled.begin(), set_disabled.end(), addon_key) == set_disabled.end();
+}
+
+struct ModSetAddon {
+    std::string key;
+    bool enabled{false};
+    bool is_update{false};
+    bool off_by_default{false};
+    std::string enabled_key{};
+};
+
+[[nodiscard]] inline bool IsHiddenUpdateAddonKey(std::string_view key) {
+    return key == "Update" || key == "Update (NAND)" || key == "Update (SDMC)" ||
+           key.starts_with("Update@");
+}
+
+[[nodiscard]] inline std::vector<std::string> CollectKnownStoredAddonKeys(
+    std::span<const ModSetAddon> addons) {
+    std::vector<std::string> keys;
+    keys.reserve(addons.size() * 2);
+    for (const auto& addon : addons) {
+        keys.push_back(addon.key);
+        if (addon.off_by_default && !addon.enabled_key.empty()) {
+            keys.push_back(addon.enabled_key);
+        }
+    }
+    return NormalizeDisabledAddons(std::move(keys));
+}
+
+[[nodiscard]] inline std::vector<std::string> ComputeStoredDisabledAddons(
+    std::span<const ModSetAddon> addons) {
+    std::vector<std::string> stored;
+    for (const auto& addon : addons) {
+        if (addon.off_by_default) {
+            if (addon.enabled && !addon.enabled_key.empty()) {
+                stored.push_back(addon.enabled_key);
+            }
+        } else if (!addon.enabled) {
+            stored.push_back(addon.key);
+        }
+    }
+    return NormalizeDisabledAddons(std::move(stored));
+}
+
+[[nodiscard]] inline std::vector<bool> ResolveModSetAddonStates(
+    std::span<const ModSetAddon> addons, std::span<const std::string> set_disabled) {
+    std::vector<bool> states;
+    states.reserve(addons.size());
+    bool has_enabled_update = false;
+    for (const auto& addon : addons) {
+        bool should_enable =
+            IsAddonEnabledInSet(set_disabled, addon.key, addon.off_by_default, addon.enabled_key);
+        if (addon.is_update && should_enable) {
+            if (has_enabled_update) {
+                should_enable = false;
+            } else {
+                has_enabled_update = true;
+            }
+        }
+        states.push_back(should_enable);
+    }
+    return states;
+}
+
+[[nodiscard]] inline std::optional<std::size_t> ResolveActiveModSet(
+    std::span<const ModSet> sets, std::span<const ModSetAddon> addons,
+    std::string_view preferred_name = {}) {
+    const auto current = ComputeStoredDisabledAddons(addons);
+    const auto known_keys = CollectKnownStoredAddonKeys(addons);
+    if (const auto preferred = FindModSetByName(sets, preferred_name);
+        preferred &&
+        FilterDisabledAddonsForKeys(sets[*preferred].disabled_addons, known_keys) == current) {
+        return preferred;
+    }
+    return FindMatchingModSetForKeys(sets, current, known_keys);
+}
+
+[[nodiscard]] inline std::vector<std::string> MergeAppliedDisabledAddons(
+    std::span<const ModSetAddon> addons, std::span<const std::string> previous_disabled,
+    bool show_installed_updates) {
+    std::vector<std::string> disabled = ComputeStoredDisabledAddons(addons);
+    if (!show_installed_updates) {
+        for (const auto& key : previous_disabled) {
+            if (IsHiddenUpdateAddonKey(key)) {
+                disabled.push_back(key);
+            }
+        }
+    }
+    return NormalizeDisabledAddons(std::move(disabled));
 }
 
 } // namespace Common

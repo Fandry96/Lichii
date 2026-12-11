@@ -1652,7 +1652,6 @@ void ConfigurePerGame::BuildAddons(int category) {
     mod_set_layout->setContentsMargins(0, 0, 0, 0);
     mod_set_layout->setSpacing(8);
     auto* mod_set_combo = SettingsPage::BindCombo(addons_tab->ModSetComboBox());
-    mod_set_combo->setMinimumWidth(160);
     mod_set_layout->addWidget(mod_set_combo);
     mod_set_layout->addWidget(
         SettingsPage::BindButton(addons_tab->SaveModSetButton(), tr("Save set...")));
