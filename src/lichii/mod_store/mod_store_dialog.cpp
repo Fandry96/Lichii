@@ -10,6 +10,7 @@
 #include <type_traits>
 #include <utility>
 #include <variant>
+#include <vector>
 
 #include <QAbstractItemView>
 #include <QAction>
@@ -69,6 +70,7 @@ namespace {
 constexpr int GamePageSize = 50;
 constexpr int ModPageSize = 8;
 constexpr int MaxDownloadAttempts = 3;
+constexpr int MaxDetailBusyRetries = 3;
 constexpr int CardColumns = 4;
 constexpr qsizetype ThumbnailConcurrency = 3;
 constexpr qsizetype DetailConcurrency = 2;
@@ -695,6 +697,7 @@ public:
                 LoadGames();
             }
             ReloadMods();
+            StartIdentityPrewarm();
         });
         connect(installed_mode, &QAction::toggled, this, [this](bool installed) {
             if (installed && installed_list == nullptr) {
@@ -717,7 +720,14 @@ public:
         QTimer::singleShot(0, this, [this] {
             LoadGames();
             ReloadMods();
+            StartIdentityPrewarm();
         });
+    }
+
+    ~Dialog() override {
+        ++identity_prewarm_epoch;
+        identity_prewarm_queue.clear();
+        CancelInstalledUpdates();
     }
 
     bool Changed() const {
@@ -1251,6 +1261,40 @@ private:
         status->setVisible(!text.isEmpty());
     }
 
+    void StartIdentityPrewarm() {
+        ++identity_prewarm_epoch;
+        identity_prewarm_queue.clear();
+        if (!context.game_identity) {
+            return;
+        }
+        for (const auto& game : context.library_games) {
+            if (!game.title_id.isEmpty() && !identities.contains(game.title_id) &&
+                !identity_prewarm_queue.contains(game.title_id)) {
+                identity_prewarm_queue.append(game.title_id);
+            }
+        }
+        if (!identity_prewarm_queue.isEmpty()) {
+            const auto epoch = identity_prewarm_epoch;
+            QTimer::singleShot(0, this, [this, epoch] { PrewarmNextIdentity(epoch); });
+        }
+    }
+
+    void PrewarmNextIdentity(int epoch) {
+        if (epoch != identity_prewarm_epoch || !context.game_identity) {
+            return;
+        }
+        while (!identity_prewarm_queue.isEmpty()) {
+            const auto id = identity_prewarm_queue.takeFirst();
+            if (!identities.contains(id)) {
+                Identity(id);
+                break;
+            }
+        }
+        if (!identity_prewarm_queue.isEmpty()) {
+            QTimer::singleShot(0, this, [this, epoch] { PrewarmNextIdentity(epoch); });
+        }
+    }
+
     GameIdentity Identity(const QString& title_id) {
         const auto found = identities.constFind(title_id);
         if (found != identities.cend()) {
@@ -1406,7 +1450,9 @@ private:
         }
         detail_requests.clear();
         detail_generations.clear();
+        detail_retries.clear();
         detail_queue.clear();
+        CancelInstalledUpdates();
         next.reset();
         more->hide();
         ClearDetail();
@@ -1528,17 +1574,36 @@ private:
                 detail_requests.remove(id);
                 detail_generations.remove(id);
                 if (const auto* detailed = std::get_if<Mod>(&response)) {
+                    detail_retries.remove(id);
                     if (!detail_cache.contains(id)) {
                         detail_cache.insert(id, *detailed);
                         if (auto* card = cards.value(id)) {
                             ApplyCardCompatibility(card, *detailed);
                         }
                     }
-                } else if (auto* card = cards.value(id);
-                           card && !detail_cache.contains(id) &&
-                           std::get<Error>(response).code != ErrorCode::Cancelled) {
-                    card->SetCompatibility(Compatibility::Unknown,
-                                           CompatibilityName(Compatibility::Unknown));
+                } else {
+                    const auto code = std::get<Error>(response).code;
+                    if (code == ErrorCode::Busy && !detail_cache.contains(id)) {
+                        const int attempt = detail_retries.value(id);
+                        if (attempt < MaxDetailBusyRetries) {
+                            detail_retries.insert(id, attempt + 1);
+                            if (!detail_queue.contains(id) && !detail_requests.contains(id)) {
+                                detail_queue.append(id);
+                            }
+                            QTimer::singleShot(100, this, [this, epoch] {
+                                if (epoch == list_epoch) {
+                                    LoadCardDetails();
+                                }
+                            });
+                            return;
+                        }
+                    }
+                    detail_retries.remove(id);
+                    if (auto* card = cards.value(id);
+                        card && !detail_cache.contains(id) && code != ErrorCode::Cancelled) {
+                        card->SetCompatibility(Compatibility::Unknown,
+                                               CompatibilityName(Compatibility::Unknown));
+                    }
                 }
                 LoadCardDetails();
             }));
@@ -1752,7 +1817,8 @@ private:
                     meta->addWidget(
                         new Chip(tr("Update"), Color::Accent(), Color::OnAccent(), row));
                 }
-                if (!update_checked.contains(target + u'/' + id)) {
+                if (!update_checked.contains(target + u'/' + id) &&
+                    !update_in_flight.contains(target + u'/' + id)) {
                     update_queue.append({target, id});
                 }
                 meta->addStretch();
@@ -1805,18 +1871,40 @@ private:
         }
     }
 
+    void CancelInstalledUpdates() {
+        ++update_epoch;
+        for (const auto& request : update_requests) {
+            if (request) {
+                request->Cancel();
+            }
+        }
+        update_requests.clear();
+        update_queue.clear();
+        update_in_flight.clear();
+        update_changed = false;
+    }
+
     void CheckInstalledUpdates() {
-        while (update_requests < ThumbnailConcurrency && !update_queue.isEmpty()) {
+        while (static_cast<qsizetype>(update_requests.size()) < ThumbnailConcurrency &&
+               !update_queue.isEmpty()) {
             const auto [target, id] = update_queue.takeFirst();
             const auto key = target + u'/' + id;
-            if (update_checked.contains(key)) {
+            if (update_checked.contains(key) || update_in_flight.contains(key)) {
                 continue;
             }
-            update_checked.insert(key);
-            ++update_requests;
-            client.GetMod(id, [this, target, id](auto response) {
-                --update_requests;
+            update_in_flight.insert(key);
+            const auto epoch = update_epoch;
+            auto slot = std::make_shared<QPointer<Request>>();
+            *slot = client.GetMod(id, [this, target, id, key, epoch, slot](auto response) {
+                if (epoch != update_epoch) {
+                    return;
+                }
+                std::erase_if(update_requests, [&slot](const QPointer<Request>& entry) {
+                    return !entry || entry == *slot;
+                });
+                update_in_flight.remove(key);
                 if (const auto* mod = std::get_if<Mod>(&response)) {
+                    update_checked.insert(key);
                     const auto installed = ReadInstalledMods(context.mods_root, target);
                     const auto it = std::ranges::find(installed, id, &InstalledMod::id);
                     if (it != installed.cend()) {
@@ -1824,8 +1912,11 @@ private:
                         RecordUpdateCheck(context.mods_root, target, id, it->version, update);
                         update_changed |= it->update_available.value_or(false) != update;
                     }
+                } else if (const auto code = std::get<Error>(response).code;
+                           code != ErrorCode::Cancelled && code != ErrorCode::Busy) {
+                    update_checked.insert(key);
                 }
-                if (update_requests == 0 && update_queue.isEmpty() && update_changed) {
+                if (update_requests.empty() && update_queue.isEmpty() && update_changed) {
                     update_changed = false;
                     if (installed_mode->isChecked()) {
                         ShowInstalled();
@@ -1834,6 +1925,7 @@ private:
                 }
                 CheckInstalledUpdates();
             });
+            update_requests.push_back(*slot);
         }
     }
 
@@ -2861,12 +2953,17 @@ private:
     QList<QString> detail_queue;
     QHash<QString, QPointer<Request>> detail_requests;
     QHash<QString, quint64> detail_generations;
+    QHash<QString, int> detail_retries;
     quint64 detail_serial{};
     QHash<QString, GameIdentity> identities;
+    QList<QString> identity_prewarm_queue;
+    int identity_prewarm_epoch{};
     QList<Offer> offer_list;
     QList<std::pair<QString, QString>> update_queue;
     QSet<QString> update_checked;
-    int update_requests{};
+    QSet<QString> update_in_flight;
+    std::vector<QPointer<Request>> update_requests;
+    int update_epoch{};
     bool update_changed{};
     ModFilter list_filter{};
     std::optional<int> next;

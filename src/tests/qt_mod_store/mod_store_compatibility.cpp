@@ -130,6 +130,40 @@ private slots:
         gb_mod.source = Source::GameBanana;
         gb_mod.title_ids = {TitleA};
         QCOMPARE(ModCompatibility(gb_mod, TitleA, lookup, RunningBuild), Compatibility::Unknown);
+
+        // All-games mode with installed-but-mismatched title (and an unowned title) -> Mismatch.
+        const QString TitleC = u"0100C1D2E3F40000"_s;
+        Mod mismatched_all_games;
+        mismatched_all_games.id = u"mod-3"_s;
+        mismatched_all_games.source = Source::Submission;
+        mismatched_all_games.title_ids = {TitleC, TitleB};
+        mismatched_all_games.versions = {
+            MakeVersion(TitleC, u"1.2.0"_s, BuildA),
+            MakeVersion(TitleB, u"2.0.0"_s, BuildA),
+        };
+        QCOMPARE(ModCompatibility(mismatched_all_games, QString{}, lookup, RunningBuild),
+                 Compatibility::Mismatch);
+        QCOMPARE(ModCompatibility(multi_mod, QString{},
+                                  [&](const QString& title) -> GameIdentity {
+                                      return title == TitleB ? lookup(TitleB) : GameIdentity{};
+                                  },
+                                  RunningBuild),
+                 Compatibility::Mismatch);
+    }
+
+    void buildAndBuildIdValidation() {
+        QVERIFY(KnownBuild(BuildA));
+        QVERIFY(KnownBuild(BuildA.toUpper()));
+        QVERIFY(!KnownBuild(QString(64, u'0')));
+        QVERIFY(!KnownBuild(BuildA + u'\n'));
+        QVERIFY(!KnownBuild(BuildA.left(63)));
+        QVERIFY(!KnownBuild(BuildA + u'a'));
+        QVERIFY(!KnownBuild(QString(64, u'g')));
+
+        QCOMPARE(BuildOrdinal(u"build-200"_s), std::optional<qulonglong>{200});
+        QCOMPARE(BuildOrdinal(u"build-200\n"_s), std::nullopt);
+        QCOMPARE(BuildOrdinal(u"build-0"_s), std::nullopt);
+        QCOMPARE(BuildOrdinal(u"v1"_s), std::nullopt);
     }
 };
 
