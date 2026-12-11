@@ -1,8 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <optional>
+#include <string>
 #include <utility>
+#include <vector>
 #include <catch2/catch_test_macros.hpp>
+#include "common/mod_sets.h"
 #include "common/settings.h"
 #include "frontend_common/config.h"
 
@@ -275,4 +279,140 @@ TEST_CASE("Mod set matching tolerates removed mods no longer present in the UI",
     const std::vector<std::string> current_disabled{DynamicFps};
     CHECK(Common::FindMatchingModSetForKeys(sets, current_disabled, known_keys) ==
           std::optional<std::size_t>{0});
+}
+
+TEST_CASE("Saving shrunk or deleted Mod Sets leaves zero orphaned INI keys", "[addon_config]") {
+    AddonSettingsScope scope;
+    AddonConfig config;
+    constexpr u64 SecondTitleId = 0x0100000000010000;
+
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "First Set",
+                         {MaxResolution, DynamicFps, "OrphanDisabledMod"});
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Second Set",
+                         {"OrphanSetTwoMod"});
+    Common::UpsertModSet(Settings::values.mod_sets[SecondTitleId], "Third Set",
+                         {"OrphanSetThreeMod"});
+    config.SaveModSetValues();
+
+    const auto initial = config.Serialize();
+    REQUIRE(initial.find("3\\title_id") != std::string::npos);
+    REQUIRE(initial.find("OrphanDisabledMod") != std::string::npos);
+
+    // Shrink from 3 mod sets (first with 3 disabled entries) to 1 mod set with 1 disabled entry.
+    Settings::values.mod_sets.clear();
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "First Set", {MaxResolution});
+    config.SaveModSetValues();
+
+    const auto shrunk = config.Serialize();
+    CHECK(shrunk.find("2\\") == std::string::npos);
+    CHECK(shrunk.find("3\\") == std::string::npos);
+    CHECK(shrunk.find("1\\disabled\\2\\") == std::string::npos);
+    CHECK(shrunk.find("1\\disabled\\3\\") == std::string::npos);
+    CHECK(shrunk.find("Second Set") == std::string::npos);
+    CHECK(shrunk.find("Third Set") == std::string::npos);
+    CHECK(shrunk.find("OrphanDisabledMod") == std::string::npos);
+    CHECK(shrunk.find("OrphanSetTwoMod") == std::string::npos);
+    CHECK(shrunk.find("OrphanSetThreeMod") == std::string::npos);
+
+    Settings::values.mod_sets.clear();
+    config.Load(shrunk);
+    REQUIRE(Settings::values.mod_sets.size() == 1);
+    REQUIRE(Settings::values.mod_sets.at(OcarinaTitleId).size() == 1);
+    CHECK(Settings::values.mod_sets.at(OcarinaTitleId)[0].disabled_addons ==
+          std::vector<std::string>{MaxResolution});
+
+    // Clear all mod sets and verify zero array entries remain under [ModSets].
+    Settings::values.mod_sets.clear();
+    config.SaveModSetValues();
+    const auto cleared = config.Serialize();
+    CHECK(cleared.find("1\\") == std::string::npos);
+    CHECK(cleared.find("First Set") == std::string::npos);
+    CHECK(cleared.find(MaxResolution) == std::string::npos);
+
+    config.Load(cleared);
+    CHECK(Settings::values.mod_sets.empty());
+}
+
+TEST_CASE("Mod set addon state helpers enforce update mutual exclusion, opt-ins, and matching",
+          "[addon_config]") {
+    const std::vector<Common::ModSetAddon> addons{
+        {.key = "Update@131072", .enabled = true, .is_update = true},
+        {.key = "Update@65536", .enabled = false, .is_update = true},
+        {.key = DynamicFps, .enabled = false},
+        {.key = "OptionalPatch",
+         .enabled = true,
+         .off_by_default = true,
+         .enabled_key = "+OptionalPatch"},
+    };
+
+    // Stored disabled list and known keys encode regular disabled + off_by_default opt-ins.
+    const std::vector<std::string> expected_stored{"+OptionalPatch", DynamicFps, "Update@65536"};
+    CHECK(Common::ComputeStoredDisabledAddons(addons) == expected_stored);
+
+    const std::vector<std::string> expected_known{
+        "+OptionalPatch", DynamicFps, "OptionalPatch", "Update@131072", "Update@65536"};
+    CHECK(Common::CollectKnownStoredAddonKeys(addons) == expected_known);
+
+    // Selecting a set that does not disable either update enables only the first Update.
+    const std::vector<std::string> two_updates_unblocked{DynamicFps};
+    CHECK(Common::ResolveModSetAddonStates(addons, two_updates_unblocked) ==
+          std::vector<bool>{true, false, false, false});
+
+    // Selecting a set that disables the first update and opts in OptionalPatch enables the second.
+    const std::vector<std::string> second_update_with_opt_in{"Update@131072", "+OptionalPatch"};
+    CHECK(Common::ResolveModSetAddonStates(addons, second_update_with_opt_in) ==
+          std::vector<bool>{false, true, true, true});
+
+    // Empty enabled_key never matches an off_by_default item.
+    CHECK_FALSE(Common::IsAddonEnabledInSet(std::vector<std::string>{""}, "OptionalPatch", true,
+                                            ""));
+
+    // Preferred active set name breaks ties when a removed mod distinguishes two sets.
+    std::vector<Common::ModSet> sets;
+    REQUIRE(Common::UpsertModSet(sets, "Clean Set", expected_stored));
+    REQUIRE(Common::UpsertModSet(sets, "Set With Removed",
+                                 {"+OptionalPatch", DynamicFps, "RemovedMod", "Update@65536"}));
+    CHECK(Common::ResolveActiveModSet(sets, addons) == std::optional<std::size_t>{0});
+    CHECK(Common::ResolveActiveModSet(sets, addons, "Set With Removed") ==
+          std::optional<std::size_t>{1});
+
+    // Mismatched state (e.g. second update forced off by mutual exclusion) falls back to Custom.
+    std::vector<Common::ModSet> conflict_sets;
+    REQUIRE(Common::UpsertModSet(conflict_sets, "Both Updates Allowed", {DynamicFps}));
+    const std::vector<Common::ModSetAddon> after_mutual_exclusion{
+        {.key = "Update@131072", .enabled = true, .is_update = true},
+        {.key = "Update@65536", .enabled = false, .is_update = true},
+        {.key = DynamicFps, .enabled = false},
+        {.key = "OptionalPatch",
+         .enabled = false,
+         .off_by_default = true,
+         .enabled_key = "+OptionalPatch"},
+    };
+    CHECK_FALSE(
+        Common::ResolveActiveModSet(conflict_sets, after_mutual_exclusion, "Both Updates Allowed")
+            .has_value());
+}
+
+TEST_CASE("Applying add-ons preserves hidden updates only when installed updates are hidden",
+          "[addon_config]") {
+    const std::vector<Common::ModSetAddon> visible_addons{
+        {.key = DynamicFps, .enabled = false},
+        {.key = "OptionalPatch",
+         .enabled = true,
+         .off_by_default = true,
+         .enabled_key = "+OptionalPatch"},
+    };
+    const std::vector<std::string> previous_disabled{
+        "Update", "Update (NAND)", "Update (SDMC)", "Update@131072", "StaleMod",
+    };
+
+    const std::vector<std::string> hidden_preserved{
+        "+OptionalPatch", DynamicFps, "Update", "Update (NAND)", "Update (SDMC)", "Update@131072",
+    };
+    CHECK(Common::MergeAppliedDisabledAddons(visible_addons, previous_disabled, false) ==
+          hidden_preserved);
+
+    const std::vector<std::string> updates_visible{"+OptionalPatch", DynamicFps};
+    CHECK(Common::MergeAppliedDisabledAddons(visible_addons, previous_disabled, true) ==
+          updates_visible);
 }

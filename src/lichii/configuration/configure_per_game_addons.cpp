@@ -5,8 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
-#include <iterator>
+#include <cstddef>
 #include <memory>
+#include <span>
 #include <utility>
 
 #include <fmt/format.h>
@@ -38,6 +39,32 @@
 #include "ui_configure_per_game_addons.h"
 #include "lichii/configuration/configure_input.h"
 #include "lichii/configuration/configure_per_game_addons.h"
+
+namespace {
+
+template <typename KeyFn>
+std::vector<Common::ModSetAddon> BuildModSetAddons(
+    const std::vector<QList<QStandardItem*>>& list_items, int patch_type_role,
+    int off_by_default_role, KeyFn&& addon_key) {
+    std::vector<Common::ModSetAddon> addons;
+    addons.reserve(list_items.size());
+    for (const auto& row : list_items) {
+        auto* const item = row.front();
+        const std::string key = addon_key(*item).toStdString();
+        const bool off_by_default = item->data(off_by_default_role).toBool();
+        addons.push_back(Common::ModSetAddon{
+            .key = key,
+            .enabled = item->checkState() == Qt::Checked,
+            .is_update =
+                item->data(patch_type_role).toInt() == static_cast<int>(FileSys::PatchType::Update),
+            .off_by_default = off_by_default,
+            .enabled_key = off_by_default ? FileSys::EnabledAddonKey(key) : std::string{},
+        });
+    }
+    return addons;
+}
+
+} // namespace
 
 ConfigurePerGameAddons::ConfigurePerGameAddons(Core::System& system_, QWidget* parent)
     : QWidget(parent), ui{std::make_unique<Ui::ConfigurePerGameAddons>()}, system{system_} {
@@ -120,7 +147,6 @@ void ConfigurePerGameAddons::OnItemChanged(QStandardItem* item) {
             }
         }
     }
-    applying_mod_set = false;
     RefreshModSetControls();
 }
 
@@ -145,28 +171,13 @@ QString ConfigurePerGameAddons::AddonKey(const QStandardItem& item) {
 }
 
 std::vector<std::string> ConfigurePerGameAddons::CurrentStoredDisabledAddons() const {
-    std::vector<std::string> disabled_addons;
-    for (const auto& item : list_items) {
-        if (item.front()->checkState() == Qt::Unchecked) {
-            disabled_addons.push_back(AddonKey(*item.front()).toStdString());
-        }
-    }
-    return Common::NormalizeDisabledAddons(
-        FileSys::StoredDisabledAddons(title_id, std::move(disabled_addons)));
+    return Common::ComputeStoredDisabledAddons(
+        BuildModSetAddons(list_items, PATCH_TYPE, OFF_BY_DEFAULT, AddonKey));
 }
 
 std::vector<std::string> ConfigurePerGameAddons::KnownStoredAddonKeys() const {
-    std::vector<std::string> keys;
-    keys.reserve(list_items.size() * 2);
-    for (const auto& row : list_items) {
-        auto* const item = row.front();
-        const std::string key = AddonKey(*item).toStdString();
-        keys.push_back(key);
-        if (item->data(OFF_BY_DEFAULT).toBool()) {
-            keys.push_back(FileSys::EnabledAddonKey(key));
-        }
-    }
-    return keys;
+    return Common::CollectKnownStoredAddonKeys(
+        BuildModSetAddons(list_items, PATCH_TYPE, OFF_BY_DEFAULT, AddonKey));
 }
 
 void ConfigurePerGameAddons::RefreshModSetControls(std::string_view preferred_name) {
@@ -180,17 +191,8 @@ void ConfigurePerGameAddons::RefreshModSetControls(std::string_view preferred_na
         ui->mod_set_combo->addItem(QString::fromStdString(set.name));
     }
 
-    const auto current = CurrentStoredDisabledAddons();
-    const auto known_keys = KnownStoredAddonKeys();
-    std::optional<std::size_t> match;
-    if (const auto preferred = Common::FindModSetByName(pending_mod_sets, active_name);
-        preferred &&
-        Common::FilterDisabledAddonsForKeys(pending_mod_sets[*preferred].disabled_addons,
-                                            known_keys) == current) {
-        match = preferred;
-    } else {
-        match = Common::FindMatchingModSetForKeys(pending_mod_sets, current, known_keys);
-    }
+    const auto addons = BuildModSetAddons(list_items, PATCH_TYPE, OFF_BY_DEFAULT, AddonKey);
+    const auto match = Common::ResolveActiveModSet(pending_mod_sets, addons, active_name);
     ui->mod_set_combo->setCurrentIndex(match ? static_cast<int>(*match) + 1 : 0);
 
     const bool editable = title_id != 0 && !system.IsPoweredOn();
@@ -210,26 +212,11 @@ void ConfigurePerGameAddons::OnModSetSelected(int index) {
     }
 
     const auto& set = pending_mod_sets[set_index];
+    const auto addons = BuildModSetAddons(list_items, PATCH_TYPE, OFF_BY_DEFAULT, AddonKey);
+    const auto states = Common::ResolveModSetAddonStates(addons, set.disabled_addons);
     applying_mod_set = true;
-    bool has_enabled_update = false;
-    for (const auto& row : list_items) {
-        auto* const item = row.front();
-        const std::string key = AddonKey(*item).toStdString();
-        const bool off_by_default = item->data(OFF_BY_DEFAULT).toBool();
-        const std::string enabled_key =
-            off_by_default ? FileSys::EnabledAddonKey(key) : std::string{};
-        bool should_enable =
-            Common::IsAddonEnabledInSet(set.disabled_addons, key, off_by_default, enabled_key);
-        if (item->data(PATCH_TYPE).toInt() == static_cast<int>(FileSys::PatchType::Update)) {
-            if (should_enable) {
-                if (has_enabled_update) {
-                    should_enable = false;
-                } else {
-                    has_enabled_update = true;
-                }
-            }
-        }
-        item->setCheckState(should_enable ? Qt::Checked : Qt::Unchecked);
+    for (std::size_t i = 0; i < list_items.size(); ++i) {
+        list_items[i].front()->setCheckState(states[i] ? Qt::Checked : Qt::Unchecked);
     }
     applying_mod_set = false;
     tree_view->viewport()->update();
@@ -266,20 +253,14 @@ void ConfigurePerGameAddons::OnDeleteModSet() {
 }
 
 void ConfigurePerGameAddons::ApplyConfiguration() {
-    std::vector<std::string> disabled_addons = CurrentStoredDisabledAddons();
-
     auto& stored = Settings::values.disabled_addons;
     const auto previous = stored.find(title_id);
-    if (!show_installed_updates && previous != stored.end()) {
-        std::ranges::copy_if(previous->second, std::back_inserter(disabled_addons),
-                             [](std::string_view key) {
-                                 return key == "Update" || key == "Update (NAND)" ||
-                                        key == "Update (SDMC)" || key.starts_with("Update@");
-                             });
-    }
-    std::ranges::sort(disabled_addons);
-    disabled_addons.erase(std::unique(disabled_addons.begin(), disabled_addons.end()),
-                          disabled_addons.end());
+    const std::span<const std::string> previous_disabled =
+        previous != stored.end() ? std::span<const std::string>{previous->second}
+                                 : std::span<const std::string>{};
+    std::vector<std::string> disabled_addons = Common::MergeAppliedDisabledAddons(
+        BuildModSetAddons(list_items, PATCH_TYPE, OFF_BY_DEFAULT, AddonKey), previous_disabled,
+        show_installed_updates);
     if (previous == stored.end() ? !disabled_addons.empty()
                                  : previous->second != disabled_addons) {
         if (disabled_addons.empty()) {
