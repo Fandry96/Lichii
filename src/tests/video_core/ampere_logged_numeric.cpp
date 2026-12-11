@@ -1152,6 +1152,66 @@ TEST_CASE("Ampere LEA.HI carry-out translates through Maxwell frontend and emits
             CHECK(shared[5] == ((sum >> 32) != 0 ? 1U : 0U));
         }
         emit_spirv(prog_sext);
+
+        // Immediate Ra (MOV R2, 0x80000000 / 0x7fffffff) followed by LEA.HI.S32 shift=0 carry-out:
+        // exercises SSA constant folding of signed SHR by 31 without INT32_MIN >> 32 UB.
+        for (const u32 ra_imm : {0x80000000U, 0x7fffffffU}) {
+            std::vector<u64> code_imm{mov_imm(2, ra_imm), load_shared(3, 4)};
+            code_imm.insert(code_imm.end(), lowered_sext.instructions.begin(),
+                            lowered_sext.instructions.end() - 1);
+            code_imm.push_back(mov_imm(20, 1));
+            code_imm.push_back(sel_pred(22, 20, 1));
+            code_imm.push_back(store_shared(1, 16));
+            code_imm.push_back(store_shared(22, 20));
+            code_imm.push_back(lowered_sext.instructions.back());
+
+            LoggedEnvironment env_imm{code_imm};
+            Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool_imm;
+            Shader::Maxwell::Flow::CFG cfg_imm{env_imm, flow_pool_imm,
+                                               Shader::Maxwell::Location{0x50}};
+            Shader::ObjectPool<IR::Inst> inst_pool_imm;
+            Shader::ObjectPool<IR::Block> block_pool_imm;
+            auto prog_imm = Shader::Maxwell::TranslateProgram(inst_pool_imm, block_pool_imm,
+                                                              env_imm, cfg_imm,
+                                                              Shader::HostTranslateInfo{});
+            for (const u32 rb : {0x00000000U, 0x00000001U, 0xffffffffU}) {
+                std::array<u32, 8> shared{0U, rb, 0U, 0U, 0U, 0U, 0U, 0U};
+                execute(prog_imm, shared, 2);
+                const u32 hi = static_cast<s32>(ra_imm) < 0 ? 0xffffffffU : 0U;
+                const u64 sum = u64{hi} + u64{rb};
+                CAPTURE(ra_imm, rb);
+                CHECK(shared[4] == static_cast<u32>(sum));
+                CHECK(shared[5] == ((sum >> 32) != 0 ? 1U : 0U));
+            }
+            emit_spirv(prog_imm);
+        }
+
+        // Fully constant-folded immediate Ra (0x80000000) and Rb (1).
+        {
+            std::vector<u64> code_const{mov_imm(2, 0x80000000U), mov_imm(3, 1U)};
+            code_const.insert(code_const.end(), lowered_sext.instructions.begin(),
+                              lowered_sext.instructions.end() - 1);
+            code_const.push_back(mov_imm(20, 1));
+            code_const.push_back(sel_pred(22, 20, 1));
+            code_const.push_back(store_shared(1, 16));
+            code_const.push_back(store_shared(22, 20));
+            code_const.push_back(lowered_sext.instructions.back());
+
+            LoggedEnvironment env_const{code_const};
+            Shader::ObjectPool<Shader::Maxwell::Flow::Block> flow_pool_const;
+            Shader::Maxwell::Flow::CFG cfg_const{env_const, flow_pool_const,
+                                                 Shader::Maxwell::Location{0x50}};
+            Shader::ObjectPool<IR::Inst> inst_pool_const;
+            Shader::ObjectPool<IR::Block> block_pool_const;
+            auto prog_const = Shader::Maxwell::TranslateProgram(inst_pool_const, block_pool_const,
+                                                                env_const, cfg_const,
+                                                                Shader::HostTranslateInfo{});
+            std::array<u32, 8> shared{};
+            execute(prog_const, shared, 2);
+            CHECK(shared[4] == 0U);
+            CHECK(shared[5] == 1U);
+            emit_spirv(prog_const);
+        }
     }
 
     // 6) 0x891 ULEA.HI.X with negated !UPn (bit 90 = 1) and carry_in (UP0) != carry_out (UP2).
