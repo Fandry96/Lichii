@@ -7,6 +7,7 @@
 #pragma once
 
 #include <utility>
+#include <QBrush>
 #include <QIcon>
 #include <QPixmap>
 #include <QStandardItem>

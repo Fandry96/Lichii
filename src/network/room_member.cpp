@@ -495,8 +495,10 @@ void RoomMember::RoomMemberImpl::Disconnect() {
         std::lock_guard lock{member_information_mutex};
         member_information.clear();
     }
-    room_information.member_slots = 0;
-    room_information.name.clear();
+    {
+        std::lock_guard lock{room_information_mutex};
+        room_information = {};
+    }
 
     if (!server) {
         return;

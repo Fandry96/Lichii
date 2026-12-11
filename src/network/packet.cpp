@@ -57,6 +57,10 @@ std::size_t Packet::GetDataSize() const {
     return data.size();
 }
 
+std::size_t Packet::GetRemainingBytes() const {
+    return read_pos < data.size() ? data.size() - read_pos : 0;
+}
+
 bool Packet::EndOfPacket() const {
     return read_pos >= data.size();
 }
