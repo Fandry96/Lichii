@@ -203,7 +203,9 @@ inline RegisterPressure PrepareRegisterPressure(const Instruction& input, u32 re
         operand(32);
         operand(64);
         break;
+    case 0x811: // LEA, immediate, constant buffer, and uniform B: no register in B's field
     case 0xa11:
+    case 0xc11:
         operand(16);
         operand(24);
         operand(64);

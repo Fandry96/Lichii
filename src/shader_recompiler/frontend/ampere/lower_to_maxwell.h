@@ -3705,7 +3705,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 const bool extended = insn.Bits(74, 1) != 0;
                 const u32 high = insn.Bits(64, 8);
                 const u32 carry_out = insn.Bits(81, 3);
-                if (insn.Bits(72, 1) ||
+                if ((guarded_uniform && (extended || carry_out != 7)) || insn.Bits(72, 1) ||
                     (high != 255 && insn.Bits(73, 1)) ||
                     (opcode == 0x211 && (insn.Bits(62, 1) || (insn.Bits(63, 1) && (extended || carry_out != 7)))) ||
                     (opcode == 0xa11 && insn.Bits(62, 2)) ||
@@ -3775,7 +3775,7 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
             // A carry out (bits 81-83) is the low half of a 64-bit address; IADD3.X adds it next.
             const u32 carry_out = insn.Bits(81, 3);
             if (insn.Bits(72, 1) || insn.Bits(74, 1) || insn.Bits(80, 1) ||
-                (carry_out != 7 && ((opcode != 0x811 && insn.Bits(63, 1)) ||
+                (carry_out != 7 && (guarded_uniform || (opcode != 0x811 && insn.Bits(63, 1)) ||
                                     (rewritten_uniform && opcode != 0x211))) ||
                 ((opcode == 0x211 || opcode == 0xa11) && insn.Bits(62, 1)) || (opcode == 0xc11 && (insn.words[1] & ~0x8000003fU)))
                 return fail(index, "native LEA carry/high mode");
