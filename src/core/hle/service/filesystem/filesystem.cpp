@@ -9,6 +9,7 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/save_vault.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/bis_factory.h"
@@ -20,6 +21,7 @@
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/savedata_factory.h"
 #include "core/file_sys/sdmc_factory.h"
+#include "core/file_sys/transactional_save_directory.h"
 #include "core/file_sys/vfs/vfs.h"
 #include "core/file_sys/vfs/vfs_offset.h"
 #include "core/hle/service/filesystem/filesystem.h"
@@ -724,6 +726,7 @@ FileSys::VirtualDir FileSystemController::GetBCATDirectory(u64 title_id) const {
 }
 
 void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool overwrite) {
+    RegisterSaveVaultPreCommitHook();
     if (overwrite) {
         bis_factory = nullptr;
         sdmc_factory = nullptr;
@@ -828,6 +831,27 @@ std::shared_ptr<SessionRequestHandler> CreateFileSystemProxy(
                                               isolated_process_id);
     }
     return std::make_shared<FSP_SRV>(system);
+}
+
+void RegisterSaveVaultPreCommitHook() {
+    FileSys::SetSavePreCommitCallback([](const std::filesystem::path& committed_dir,
+                                         const FileSys::SaveTransactionMeta& meta) {
+        if (meta.space != FileSys::SaveDataSpaceId::User || meta.program_id == 0) {
+            return;
+        }
+        std::string scope_id;
+        if (meta.attribute.type == FileSys::SaveDataType::Device) {
+            scope_id = "device";
+        } else if (meta.attribute.type == FileSys::SaveDataType::Account) {
+            scope_id = fmt::format("{:016X}{:016X}", meta.attribute.user_id[1],
+                                   meta.attribute.user_id[0]);
+        } else {
+            return;
+        }
+        (void)Common::SaveVault::CreateSnapshot(
+            Common::SaveVault::DefaultVaultRoot(), meta.program_id, scope_id, committed_dir,
+            Common::SaveVault::Trigger::AutoCommit);
+    });
 }
 
 void LoopProcess(Core::System& system, std::shared_ptr<const SystemDataView> isolated_system_data,

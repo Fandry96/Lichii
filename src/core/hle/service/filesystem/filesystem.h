@@ -171,6 +171,8 @@ std::shared_ptr<SessionRequestHandler> CreateFileSystemProxy(
     Core::System& system, std::shared_ptr<const SystemDataView> isolated_system_data = {},
     u64 isolated_process_id = 0);
 
+void RegisterSaveVaultPreCommitHook();
+
 void LoopProcess(Core::System& system, std::shared_ptr<const SystemDataView> isolated_system_data,
                  u64 isolated_process_id);
 

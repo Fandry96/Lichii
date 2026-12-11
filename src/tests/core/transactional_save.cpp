@@ -13,6 +13,7 @@
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
+#include "common/save_vault.h"
 #include "common/scope_exit.h"
 #include "core/core.h"
 #include "core/file_sys/errors.h"
@@ -21,6 +22,7 @@
 #include "core/file_sys/transactional_save_directory.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/filesystem/fsp/fs_i_filesystem.h"
 #include "core/hle/service/filesystem/fsp/fs_i_multi_commit_manager.h"
 #include "core/hle/service/filesystem/fsp/fsp_types.h"
@@ -337,4 +339,70 @@ TEST_CASE("AtomicReplaceDataDir preserves live saves on failure and swaps cleanl
     CHECK(succeeded);
     CHECK_FALSE(std::filesystem::exists(live_saves / "0100" / "existing.sav"));
     CHECK(ReadHostFile(live_saves / "0200" / "imported.sav") == "new-save");
+}
+
+TEST_CASE("PreCommitCallback snapshots committed User Account saves into SaveVault",
+          "[core][vfs]") {
+    ScopedSystemTestContext ctx;
+    const Tests::TempDir vault_parent{"lichii-save-vault-hook"};
+    const auto prev_eden_dir = FS::GetEdenPath(FS::EdenPath::EdenDir);
+    FS::SetEdenPath(FS::EdenPath::EdenDir, vault_parent.Path());
+    Service::FileSystem::RegisterSaveVaultPreCommitHook();
+    SCOPE_EXIT {
+        FileSys::SetSavePreCommitCallback({});
+        Tests::RestoreEdenPath(FS::EdenPath::EdenDir, prev_eden_dir);
+    };
+
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    FileSys::RealVfsFilesystem real;
+    const auto save_root = real.OpenDirectory(FS::PathToUTF8String(ctx.Directory() / "saves"),
+                                              FileSys::OpenMode::ReadWrite);
+    constexpr u64 program_id = 0x0100000000010000ULL;
+    auto factory = std::make_shared<FileSys::SaveDataFactory>(system, program_id, save_root);
+    Service::FileSystem::SaveDataController controller{system, factory};
+
+    FileSys::SaveDataAttribute attr{};
+    attr.program_id = program_id;
+    attr.type = FileSys::SaveDataType::Account;
+    attr.user_id = {0x1111222233334444ULL, 0x5555666677778888ULL};
+
+    FileSys::VirtualDir dir{};
+    REQUIRE(controller.CreateSaveData(&dir, FileSys::SaveDataSpaceId::User, attr) == ResultSuccess);
+    FileSys::Fsa::IFileSystem save_fs{dir, true};
+
+    // Commit v1 (empty live dir before swap -> no empty auto-snapshot created).
+    REQUIRE(save_fs.CreateFile(FileSys::Path{"/slot.bin"}, 2) == ResultSuccess);
+    FileSys::VirtualFile f1{};
+    REQUIRE(save_fs.OpenFile(&f1, FileSys::Path{"/slot.bin"}, FileSys::OpenMode::ReadWrite) ==
+            ResultSuccess);
+    WriteVfsFile(f1, "v1");
+    f1.reset();
+    REQUIRE(save_fs.Commit() == ResultSuccess);
+
+    const auto vault_root = Common::SaveVault::DefaultVaultRoot();
+    const std::string scope_id = "55556666777788881111222233334444";
+    CHECK(Common::SaveVault::ListSnapshots(vault_root, program_id, scope_id).empty());
+
+    // Commit v2 -> PreCommitCallback snapshots committed v1 into SaveVault before swapping in v2.
+    FileSys::VirtualFile f2{};
+    REQUIRE(save_fs.OpenFile(&f2, FileSys::Path{"/slot.bin"}, FileSys::OpenMode::ReadWrite) ==
+            ResultSuccess);
+    WriteVfsFile(f2, "v2");
+    f2.reset();
+    REQUIRE(save_fs.Commit() == ResultSuccess);
+
+    const auto snaps = Common::SaveVault::ListSnapshots(vault_root, program_id, scope_id);
+    REQUIRE(snaps.size() == 1);
+    CHECK(snaps.front().trigger == Common::SaveVault::Trigger::AutoCommit);
+
+    const auto live_dir = std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(dir)->GetLivePath();
+    CHECK(ReadHostFile(live_dir / "slot.bin") == "v2");
+
+    // Restoring v1 preserves v2 via PreRestore snapshot and rolls live save back to v1.
+    const auto restore = Common::SaveVault::RestoreSnapshot(vault_root, program_id, scope_id,
+                                                            snaps.front().id, live_dir);
+    REQUIRE(restore.success);
+    REQUIRE(restore.pre_restore_snapshot.has_value());
+    CHECK(ReadHostFile(live_dir / "slot.bin") == "v1");
+    CHECK(Common::SaveVault::ListSnapshots(vault_root, program_id, scope_id).size() == 2);
 }
