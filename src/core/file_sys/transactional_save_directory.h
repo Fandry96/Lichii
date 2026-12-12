@@ -26,10 +26,10 @@ struct SaveTransactionMeta {
     SaveDataAttribute attribute{};
 };
 
-using PreCommitCallback =
+using PostCommitCallback =
     std::function<void(const std::filesystem::path& committed_dir, const SaveTransactionMeta& meta)>;
 
-void SetSavePreCommitCallback(PreCommitCallback cb);
+void SetSavePostCommitCallback(PostCommitCallback cb);
 
 class TransactionalSaveDirectory final : public VfsDirectory {
 public:

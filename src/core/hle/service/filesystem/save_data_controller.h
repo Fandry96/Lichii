@@ -18,7 +18,7 @@ public:
     ~SaveDataController();
 
     Result CreateSaveData(FileSys::VirtualDir* out_save_data, FileSys::SaveDataSpaceId space,
-                          const FileSys::SaveDataAttribute& attribute);
+                          const FileSys::SaveDataAttribute& attribute, bool no_journal = false);
     Result OpenSaveData(FileSys::VirtualDir* out_save_data, FileSys::SaveDataSpaceId space,
                         const FileSys::SaveDataAttribute& attribute);
     Result OpenSaveDataSpace(FileSys::VirtualDir* out_save_data_space,

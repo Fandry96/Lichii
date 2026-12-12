@@ -15,6 +15,7 @@
 #include "common/fs/path_util.h"
 #include "common/save_vault.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fsa/fs_i_filesystem.h"
@@ -144,14 +145,15 @@ TEST_CASE("TransactionalSaveDirectory commits atomically with open VfsFile handl
     WriteVfsFile(sub_file, "nested-v2");
 
     bool callback_fired = false;
-    FileSys::SetSavePreCommitCallback(
+    FileSys::SetSavePostCommitCallback(
         [&](const std::filesystem::path& committed_dir, const FileSys::SaveTransactionMeta&) {
             callback_fired = true;
-            // PreCommitCallback sees the previous committed state on disk before swap.
-            CHECK(ReadHostFile(committed_dir / "main.bin") == "v1-data");
+            // PostCommitCallback sees the newly committed state on disk after atomic publish.
+            CHECK(ReadHostFile(committed_dir / "main.bin") == "v2-committed");
+            CHECK(ReadHostFile(committed_dir / "nested" / "sub.bin") == "nested-v2");
         });
     SCOPE_EXIT {
-        FileSys::SetSavePreCommitCallback(nullptr);
+        FileSys::SetSavePostCommitCallback(nullptr);
     };
 
     FileSys::Fsa::IFileSystem fsa{tx, true};
@@ -257,7 +259,7 @@ TEST_CASE("TransactionalSaveDirectory multi-handle coherence and IMultiCommitMan
     CHECK(ReadHostFile(save2_dir / "b.bin") == "b-v2");
 }
 
-TEST_CASE("SaveDataController wraps Account/Device/System saves and leaves Cache/Temp unwrapped",
+TEST_CASE("SaveDataController opt-in setting and Account/Device/NoJournal/System wrapping",
           "[core][vfs]") {
     ScopedSystemTestContext ctx;
     Core::System system{Service::Account::ProfileStorage::Scratch};
@@ -268,9 +270,24 @@ TEST_CASE("SaveDataController wraps Account/Device/System saves and leaves Cache
                                                               save_root);
     Service::FileSystem::SaveDataController controller{system, factory};
 
+    const bool prev_enable = Settings::values.enable_save_journal.GetValue();
+    SCOPE_EXIT {
+        Settings::values.enable_save_journal.SetValue(prev_enable);
+    };
+
+    // 1. Opt-in default (false) skips wrapping cleanly.
+    Settings::values.enable_save_journal.SetValue(false);
     FileSys::SaveDataAttribute attr{};
     attr.program_id = 0x0100000000010000ULL;
     attr.type = FileSys::SaveDataType::Account;
+    FileSys::VirtualDir disabled_dir{};
+    REQUIRE(controller.CreateSaveData(&disabled_dir, FileSys::SaveDataSpaceId::User, attr) ==
+            ResultSuccess);
+    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(disabled_dir) == nullptr);
+
+    // 2. When enabled, wrap ONLY Account and Device (not System/Cache/Temp or NoJournal).
+    Settings::values.enable_save_journal.SetValue(true);
+
     FileSys::VirtualDir account_dir{};
     REQUIRE(controller.CreateSaveData(&account_dir, FileSys::SaveDataSpaceId::User, attr) ==
             ResultSuccess);
@@ -282,12 +299,27 @@ TEST_CASE("SaveDataController wraps Account/Device/System saves and leaves Cache
             ResultSuccess);
     CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(device_dir) != nullptr);
 
+    // NoJournal Account save is not wrapped on create or reopen.
+    FileSys::SaveDataAttribute no_journal_attr{};
+    no_journal_attr.program_id = 0x0100000000099999ULL;
+    no_journal_attr.type = FileSys::SaveDataType::Account;
+    FileSys::VirtualDir no_journal_create{};
+    REQUIRE(controller.CreateSaveData(&no_journal_create, FileSys::SaveDataSpaceId::User,
+                                      no_journal_attr, true) == ResultSuccess);
+    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(no_journal_create) ==
+          nullptr);
+    FileSys::VirtualDir no_journal_open{};
+    REQUIRE(controller.OpenSaveData(&no_journal_open, FileSys::SaveDataSpaceId::User,
+                                    no_journal_attr) == ResultSuccess);
+    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(no_journal_open) ==
+          nullptr);
+
     attr.type = FileSys::SaveDataType::System;
     attr.system_save_data_id = 0x8000000000000010ULL;
     FileSys::VirtualDir system_dir{};
     REQUIRE(controller.CreateSaveData(&system_dir, FileSys::SaveDataSpaceId::System, attr) ==
             ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(system_dir) != nullptr);
+    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(system_dir) == nullptr);
 
     attr.system_save_data_id = 0;
     attr.type = FileSys::SaveDataType::Cache;
@@ -301,6 +333,83 @@ TEST_CASE("SaveDataController wraps Account/Device/System saves and leaves Cache
     REQUIRE(controller.CreateSaveData(&temp_dir, FileSys::SaveDataSpaceId::Temporary, attr) ==
             ResultSuccess);
     CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(temp_dir) == nullptr);
+}
+
+TEST_CASE("TransactionalSaveDirectory uses per-file COW without copying untouched files",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-cow"};
+    const auto live_dir = temp / "0100000000050000";
+    const auto journal_dir = temp / ".lichii_save_journal";
+    const auto work_dir = journal_dir / "0100000000050000.work";
+
+    std::string two_mb(2 * 1024 * 1024, '\0');
+    for (std::size_t i = 0; i < two_mb.size(); ++i) {
+        two_mb[i] = static_cast<char>((i * 31 + 7) & 0xFF);
+    }
+    WriteHostFile(live_dir / "untouched.bin", two_mb);
+    WriteHostFile(live_dir / "slot.bin", "ABCD");
+    WriteHostFile(live_dir / "a.bin", "alpha");
+    WriteHostFile(live_dir / "b.bin", "bravo");
+    WriteHostFile(live_dir / "sub" / "c.bin", "charlie");
+
+    auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+    auto slot = tx->GetFile("slot.bin");
+    REQUIRE(slot != nullptr);
+    const u8 patch = 'X';
+    REQUIRE(slot->Write(&patch, 1, 0) == 1);
+
+    REQUIRE(std::filesystem::exists(work_dir));
+    CHECK(std::filesystem::exists(work_dir / "slot.bin"));
+    CHECK_FALSE(std::filesystem::exists(work_dir / "untouched.bin"));
+    CHECK_FALSE(std::filesystem::exists(work_dir / "a.bin"));
+    CHECK_FALSE(std::filesystem::exists(work_dir / "b.bin"));
+    CHECK_FALSE(std::filesystem::exists(work_dir / "sub"));
+
+    CHECK(ReadVfsFile(tx->GetFile("untouched.bin")) == two_mb);
+    CHECK(ReadVfsFile(tx->GetFile("slot.bin")) == "XBCD");
+
+    FileSys::Fsa::IFileSystem fsa{tx, true};
+    REQUIRE(fsa.Commit() == ResultSuccess);
+    CHECK(ReadHostFile(live_dir / "untouched.bin") == two_mb);
+    CHECK(ReadHostFile(live_dir / "slot.bin") == "XBCD");
+    CHECK(ReadVfsFile(tx->GetFile("untouched.bin")) == two_mb);
+}
+
+TEST_CASE("TransactionalSaveDirectory tolerates external read locks on untouched and target files",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-locks"};
+    const auto live_dir = temp / "0100000000060000";
+    WriteHostFile(live_dir / "untouched.bin", "untouched-v1");
+    WriteHostFile(live_dir / "slot.bin", "slot-v1");
+
+    auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+    FileSys::Fsa::IFileSystem fsa{tx, true};
+
+    // 1. External read lock on untouched.bin must NOT block committing slot.bin.
+    {
+        Common::FS::IOFile untouched_lock{live_dir / "untouched.bin", Common::FS::FileAccessMode::Read};
+        REQUIRE(untouched_lock.IsOpen());
+
+        WriteVfsFile(tx->GetFile("slot.bin"), "slot-v2");
+        REQUIRE(fsa.Commit() == ResultSuccess);
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "slot-v2");
+    }
+
+    // 2. External read lock on slot.bin itself fails Commit() safely without partial corruption.
+    {
+        Common::FS::IOFile target_lock{live_dir / "slot.bin", Common::FS::FileAccessMode::Read};
+        REQUIRE(target_lock.IsOpen());
+
+        WriteVfsFile(tx->GetFile("slot.bin"), "slot-v3-locked");
+        auto added = tx->CreateFile("new.bin");
+        WriteVfsFile(added, "orphan-new");
+
+        CHECK(fsa.Commit() != ResultSuccess);
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "slot-v2");
+        CHECK_FALSE(std::filesystem::exists(live_dir / "new.bin"));
+    }
+
+    REQUIRE(fsa.Rollback() == ResultSuccess);
 }
 
 TEST_CASE("AtomicReplaceDataDir preserves live saves on failure and swaps cleanly on success",
