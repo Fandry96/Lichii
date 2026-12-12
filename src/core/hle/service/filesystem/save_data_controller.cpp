@@ -4,7 +4,12 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <filesystem>
+#include <system_error>
+#include "common/fs/file.h"
+#include "common/fs/fs.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/path_util.h"
+#include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/control_metadata.h"
 #include "core/file_sys/errors.h"
@@ -39,26 +44,66 @@ bool ShouldWrapSaveData(FileSys::SaveDataType type) {
     switch (type) {
     case FileSys::SaveDataType::Account:
     case FileSys::SaveDataType::Device:
-    case FileSys::SaveDataType::System:
         return true;
     default:
         return false;
     }
 }
 
-FileSys::VirtualDir WrapSaveDirectoryIfReal(FileSys::VirtualDir dir,
+std::filesystem::path GetNoJournalMarkerPath(const FileSys::RealVfsDirectory& real_dir) {
+    std::error_code ec;
+    const auto raw_dir = std::filesystem::path{Common::FS::ToU8String(real_dir.GetFullPath())};
+    auto normalized = std::filesystem::weakly_canonical(raw_dir, ec);
+    if (ec || normalized.empty()) {
+        normalized = raw_dir.lexically_normal();
+    }
+    normalized = Common::FS::RemoveTrailingSeparators(normalized);
+    const auto leaf = Common::FS::PathToUTF8String(normalized.filename());
+    return normalized.parent_path() / ".lichii_save_journal" /
+           Common::FS::ToU8String(leaf + ".no_journal");
+}
+
+bool IsNoJournalByNacp(Core::System& system, u64 program_id) {
+    if (program_id == 0) {
+        return false;
+    }
+    const FileSys::PatchManager pm{program_id, system.GetFileSystemController(),
+                                   system.GetContentProvider()};
+    const auto metadata = pm.GetControlMetadata();
+    const auto& nacp = metadata.first;
+    return nacp != nullptr && nacp->GetDefaultNormalSaveSize() > 0 &&
+           nacp->GetDefaultJournalSaveSize() == 0;
+}
+
+FileSys::VirtualDir WrapSaveDirectoryIfReal(Core::System& system, FileSys::VirtualDir dir,
                                             const FileSys::SaveDataFactory& factory,
                                             FileSys::SaveDataSpaceId space,
-                                            const FileSys::SaveDataAttribute& attribute) {
+                                            const FileSys::SaveDataAttribute& attribute,
+                                            bool no_journal) {
     if (dir == nullptr || !ShouldWrapSaveData(attribute.type)) {
+        return dir;
+    }
+    if (!Settings::values.enable_save_journal.GetValue()) {
+        return dir;
+    }
+    if (no_journal) {
         return dir;
     }
     auto* real_dir = dynamic_cast<FileSys::RealVfsDirectory*>(dir.get());
     if (real_dir == nullptr) {
         return dir;
     }
+    std::error_code ec;
+    if (std::filesystem::exists(GetNoJournalMarkerPath(*real_dir), ec)) {
+        return dir;
+    }
+    const u64 resolved_program_id =
+        attribute.program_id != 0 ? attribute.program_id : factory.GetProgramId();
+    if (IsNoJournalByNacp(system, resolved_program_id)) {
+        return dir;
+    }
     const FileSys::SaveTransactionMeta meta{
-        .program_id = attribute.program_id != 0 ? attribute.program_id : factory.GetProgramId(),
+        .program_id = resolved_program_id,
         .space = space,
         .attribute = attribute,
     };
@@ -77,7 +122,8 @@ SaveDataController::~SaveDataController() = default;
 
 Result SaveDataController::CreateSaveData(FileSys::VirtualDir* out_save_data,
                                           FileSys::SaveDataSpaceId space,
-                                          const FileSys::SaveDataAttribute& attribute) {
+                                          const FileSys::SaveDataAttribute& attribute,
+                                          bool no_journal) {
     LOG_TRACE(Service_FS, "Creating Save Data for space_id={:01X}, save_struct={}", space,
               attribute.DebugInfo());
 
@@ -86,7 +132,27 @@ Result SaveDataController::CreateSaveData(FileSys::VirtualDir* out_save_data,
         return FileSys::ResultTargetNotFound;
     }
 
-    *out_save_data = WrapSaveDirectoryIfReal(std::move(save_data), *factory, space, attribute);
+    if (auto* real_dir = dynamic_cast<FileSys::RealVfsDirectory*>(save_data.get());
+        real_dir != nullptr) {
+        const auto marker_path = GetNoJournalMarkerPath(*real_dir);
+        std::error_code ec;
+        if (no_journal) {
+            if (Common::FS::CreateDirs(marker_path.parent_path())) {
+                Common::FS::IOFile marker{marker_path, Common::FS::FileAccessMode::Write};
+                if (marker.IsOpen()) {
+                    void(marker.Close());
+                }
+            }
+        } else {
+            std::filesystem::remove(marker_path, ec);
+            if (std::filesystem::is_empty(marker_path.parent_path(), ec)) {
+                std::filesystem::remove(marker_path.parent_path(), ec);
+            }
+        }
+    }
+
+    *out_save_data =
+        WrapSaveDirectoryIfReal(system, std::move(save_data), *factory, space, attribute, no_journal);
     return ResultSuccess;
 }
 
@@ -98,7 +164,8 @@ Result SaveDataController::OpenSaveData(FileSys::VirtualDir* out_save_data,
         return FileSys::ResultTargetNotFound;
     }
 
-    *out_save_data = WrapSaveDirectoryIfReal(std::move(save_data), *factory, space, attribute);
+    *out_save_data =
+        WrapSaveDirectoryIfReal(system, std::move(save_data), *factory, space, attribute, false);
     return ResultSuccess;
 }
 

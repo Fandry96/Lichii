@@ -1,11 +1,17 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
+#include <exception>
 #include <mutex>
 #include <optional>
+#include <set>
 #include <system_error>
 #include <unordered_map>
 #include <utility>
+#include <vector>
+
+#include <nlohmann/json.hpp>
 
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
@@ -21,12 +27,27 @@ namespace FS = Common::FS;
 
 namespace {
 
-std::mutex g_pre_commit_mutex;
-PreCommitCallback g_pre_commit_callback;
+std::mutex g_post_commit_mutex;
+PostCommitCallback g_post_commit_callback;
 
-PreCommitCallback GetSavePreCommitCallback() {
-    std::scoped_lock lk{g_pre_commit_mutex};
-    return g_pre_commit_callback;
+PostCommitCallback GetSavePostCommitCallback() {
+    std::scoped_lock lk{g_post_commit_mutex};
+    return g_post_commit_callback;
+}
+
+void InvokePostCommitCallback(const std::filesystem::path& committed_dir,
+                              const SaveTransactionMeta& meta) {
+    auto cb = GetSavePostCommitCallback();
+    if (!cb) {
+        return;
+    }
+    try {
+        cb(committed_dir, meta);
+    } catch (const std::exception& e) {
+        LOG_ERROR(Service_FS, "Save post-commit callback failed: {}", e.what());
+    } catch (...) {
+        LOG_ERROR(Service_FS, "Save post-commit callback failed with unknown exception");
+    }
 }
 
 std::filesystem::path NormalizeLiveDirPath(const std::filesystem::path& path) {
@@ -48,6 +69,17 @@ bool IsSingleEntryName(std::string_view name) {
     return !name.empty() && name != "." && name != ".." &&
            name.find('/') == std::string_view::npos &&
            name.find('\\') == std::string_view::npos;
+}
+
+bool IsPathUnderOrEqual(std::string_view path, std::string_view prefix) {
+    if (prefix.empty()) {
+        return true;
+    }
+    if (path == prefix) {
+        return true;
+    }
+    return path.size() > prefix.size() && path.starts_with(prefix) &&
+           path[prefix.size()] == '/';
 }
 
 std::optional<std::string> ResolveRelativePath(std::string_view base_rel, std::string_view input) {
@@ -105,11 +137,43 @@ std::string ExtractParentRel(std::string_view rel) {
     return sep == std::string_view::npos ? std::string{} : std::string{rel.substr(0, sep)};
 }
 
+std::vector<std::string> CollectAncestors(std::string_view rel) {
+    std::vector<std::string> out;
+    std::string current;
+    for (const auto part : FS::SplitPathComponents(rel)) {
+        if (part.empty() || part == ".") {
+            continue;
+        }
+        current = JoinRelPath(current, part);
+        out.push_back(current);
+    }
+    return out;
+}
+
+std::vector<std::string> SortPathsDeepestFirst(std::vector<std::string> paths) {
+    std::sort(paths.begin(), paths.end(), [](const std::string& a, const std::string& b) {
+        const auto depth_a = std::count(a.begin(), a.end(), '/');
+        const auto depth_b = std::count(b.begin(), b.end(), '/');
+        if (depth_a != depth_b) {
+            return depth_a > depth_b;
+        }
+        return a > b;
+    });
+    return paths;
+}
+
+void CleanupEmptyJournalDir(const std::filesystem::path& journal_dir) {
+    std::error_code ec;
+    if (std::filesystem::exists(journal_dir, ec) && std::filesystem::is_empty(journal_dir, ec)) {
+        std::filesystem::remove(journal_dir, ec);
+    }
+}
+
 } // Anonymous namespace
 
-void SetSavePreCommitCallback(PreCommitCallback cb) {
-    std::scoped_lock lk{g_pre_commit_mutex};
-    g_pre_commit_callback = std::move(cb);
+void SetSavePostCommitCallback(PostCommitCallback cb) {
+    std::scoped_lock lk{g_post_commit_mutex};
+    g_post_commit_callback = std::move(cb);
 }
 
 struct TransactionalSaveDirectory::TransactionState {
@@ -119,16 +183,28 @@ struct TransactionalSaveDirectory::TransactionState {
     std::filesystem::path work_dir;
     std::filesystem::path prev_dir;
     std::filesystem::path committing_marker;
+    std::filesystem::path stage_tmp_file;
     std::string live_dir_utf8;
     std::string work_dir_utf8;
     RealVfsFilesystem* backing_vfs{};
-    RealVfsFilesystem live_vfs;
+    mutable RealVfsFilesystem live_vfs;
     RealVfsFilesystem work_vfs;
     SaveTransactionMeta meta{};
     std::shared_ptr<std::atomic_bool> writeback_failed{std::make_shared<std::atomic_bool>(false)};
+
+    // Per-file COW overlay state
+    std::set<std::string> staged_files;
+    std::set<std::string> tombstones;
+    std::set<std::string> created_dirs;
+
+    // Two-phase commit rollback tracking
+    std::vector<std::string> prepared_prev_files;
+    std::vector<std::string> prepared_created_files;
+    std::vector<std::string> prepared_created_dirs;
+    std::vector<std::string> prepared_removed_dirs;
+
     bool dirty{};
     bool prepared{};
-    bool prepared_had_prev{};
     u64 generation{};
 
     TransactionState(std::filesystem::path canonical_live_dir, RealVfsFilesystem* backing_vfs_,
@@ -141,6 +217,7 @@ struct TransactionalSaveDirectory::TransactionState {
         work_dir = journal_dir / FS::ToU8String(leaf + ".work");
         prev_dir = journal_dir / FS::ToU8String(leaf + ".prev");
         committing_marker = journal_dir / FS::ToU8String(leaf + ".committing");
+        stage_tmp_file = journal_dir / FS::ToU8String(leaf + ".stage_tmp");
         live_dir_utf8 = PathToForwardUTF8(live_dir);
         work_dir_utf8 = PathToForwardUTF8(work_dir);
 
@@ -149,20 +226,97 @@ struct TransactionalSaveDirectory::TransactionState {
 
     void RecoverOnOpenLocked() {
         std::error_code ec;
+        std::filesystem::remove(stage_tmp_file, ec);
+        std::filesystem::remove(
+            journal_dir / FS::ToU8String(FS::PathToUTF8String(committing_marker.filename()) + ".tmp"),
+            ec);
+
         const bool has_committing = std::filesystem::exists(committing_marker, ec);
         const bool has_live = std::filesystem::exists(live_dir, ec);
         const bool has_prev = std::filesystem::exists(prev_dir, ec);
         const bool has_work = std::filesystem::exists(work_dir, ec);
 
         if (has_committing) {
-            if (!has_live) {
+            bool recovered_v2 = false;
+            std::string raw_manifest;
+            {
+                FS::IOFile marker{committing_marker, FS::FileAccessMode::Read};
+                if (marker.IsOpen() && marker.GetSize() > 0) {
+                    raw_manifest.resize(marker.GetSize());
+                    if (marker.ReadSpan(std::span<char>{raw_manifest}) != raw_manifest.size()) {
+                        raw_manifest.clear();
+                    }
+                }
+            }
+            if (!raw_manifest.empty()) {
+                try {
+                    const auto j = nlohmann::json::parse(raw_manifest, nullptr, false);
+                    if (!j.is_discarded() && j.is_object() && j.value("version", 0) == 2) {
+                        recovered_v2 = true;
+                        if (j.contains("created_files") && j["created_files"].is_array()) {
+                            for (const auto& item : j["created_files"]) {
+                                if (item.is_string()) {
+                                    const auto rel = item.get<std::string>();
+                                    std::filesystem::remove(live_dir / FS::ToU8String(rel), ec);
+                                }
+                            }
+                        }
+                        if (j.contains("removed_dirs") && j["removed_dirs"].is_array()) {
+                            for (const auto& item : j["removed_dirs"]) {
+                                if (item.is_string()) {
+                                    void(FS::CreateDirs(live_dir /
+                                                        FS::ToU8String(item.get<std::string>())));
+                                }
+                            }
+                        }
+                        if (j.contains("prev_files") && j["prev_files"].is_array()) {
+                            for (const auto& item : j["prev_files"]) {
+                                if (!item.is_string()) {
+                                    continue;
+                                }
+                                const auto rel = item.get<std::string>();
+                                const auto backup = prev_dir / FS::ToU8String(rel);
+                                const auto target = live_dir / FS::ToU8String(rel);
+                                if (std::filesystem::exists(backup, ec)) {
+                                    if (FS::CreateParentDirs(target)) {
+                                        std::filesystem::copy_file(
+                                            backup, target,
+                                            std::filesystem::copy_options::overwrite_existing, ec);
+                                    }
+                                }
+                            }
+                        }
+                        if (j.contains("created_dirs") && j["created_dirs"].is_array()) {
+                            std::vector<std::string> dirs;
+                            for (const auto& item : j["created_dirs"]) {
+                                if (item.is_string()) {
+                                    dirs.push_back(item.get<std::string>());
+                                }
+                            }
+                            for (const auto& rel : SortPathsDeepestFirst(std::move(dirs))) {
+                                const auto dir_path = live_dir / FS::ToU8String(rel);
+                                if (std::filesystem::is_directory(dir_path, ec) &&
+                                    std::filesystem::is_empty(dir_path, ec)) {
+                                    std::filesystem::remove(dir_path, ec);
+                                }
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    LOG_ERROR(Service_FS, "Failed to parse save journal manifest {}: {}",
+                              PathToForwardUTF8(committing_marker), e.what());
+                }
+            }
+
+            if (!recovered_v2 && !has_live) {
                 if (has_prev) {
                     std::filesystem::rename(prev_dir, live_dir, ec);
                 } else if (has_work) {
                     std::filesystem::rename(work_dir, live_dir, ec);
                 }
             }
-            if (std::filesystem::exists(live_dir, ec)) {
+
+            if (recovered_v2 || std::filesystem::exists(live_dir, ec)) {
                 std::filesystem::remove(committing_marker, ec);
                 FS::RemoveDirRecursively(prev_dir);
                 FS::RemoveDirRecursively(work_dir);
@@ -179,22 +333,8 @@ struct TransactionalSaveDirectory::TransactionState {
                 }
             }
         }
-    }
 
-    const std::string& ActiveBaseUtf8Locked() const {
-        return dirty ? work_dir_utf8 : live_dir_utf8;
-    }
-
-    RealVfsFilesystem& ActiveVfsLocked() {
-        return dirty ? work_vfs : live_vfs;
-    }
-
-    std::string ActiveDirUtf8Locked(std::string_view rel_path) const {
-        return JoinRelPath(ActiveBaseUtf8Locked(), rel_path);
-    }
-
-    std::string ActiveFileUtf8Locked(std::string_view rel_path) const {
-        return JoinRelPath(ActiveBaseUtf8Locked(), rel_path);
+        CleanupEmptyJournalDir(journal_dir);
     }
 
     std::filesystem::path WorkTargetPath(std::string_view rel_path) const {
@@ -204,38 +344,147 @@ struct TransactionalSaveDirectory::TransactionState {
         return work_dir / FS::ToU8String(rel_path);
     }
 
-    bool CloseLiveHandlesLocked() {
-        bool ok = live_vfs.CloseFilesUnderPath(live_dir_utf8);
-        if (backing_vfs != nullptr) {
-            ok = backing_vfs->CloseFilesUnderPath(live_dir_utf8) && ok;
+    std::filesystem::path LiveTargetPath(std::string_view rel_path) const {
+        if (rel_path.empty()) {
+            return live_dir;
+        }
+        return live_dir / FS::ToU8String(rel_path);
+    }
+
+    bool IsAncestorTombstonedLocked(std::string_view rel_path) const {
+        if (rel_path.empty()) {
+            return false;
+        }
+        for (const auto& anc : CollectAncestors(rel_path)) {
+            if (tombstones.contains(anc)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    VfsEntryType ResolveEntryTypeLocked(std::string_view rel_path) const {
+        if (rel_path.empty()) {
+            return VfsEntryType::Directory;
+        }
+        const std::string key{rel_path};
+        if (staged_files.contains(key)) {
+            return VfsEntryType::File;
+        }
+        if (created_dirs.contains(key)) {
+            return VfsEntryType::Directory;
+        }
+        if (IsAncestorTombstonedLocked(key)) {
+            return VfsEntryType::None;
+        }
+        // If an ancestor was replaced by a staged file, nothing below it exists.
+        std::string prefix;
+        for (const auto part : FS::SplitPathComponents(rel_path)) {
+            if (part.empty() || part == ".") {
+                continue;
+            }
+            if (!prefix.empty() && staged_files.contains(prefix)) {
+                return VfsEntryType::None;
+            }
+            prefix = JoinRelPath(prefix, part);
+        }
+        return live_vfs.GetEntryType(JoinRelPath(live_dir_utf8, rel_path));
+    }
+
+    bool EnsureWorkDirAndParentsLocked(std::string_view rel_dir) {
+        if (!FS::CreateDirs(journal_dir) || !FS::CreateDirs(work_dir)) {
+            return false;
+        }
+        if (rel_dir.empty()) {
+            return true;
+        }
+        for (const auto& anc : CollectAncestors(rel_dir)) {
+            if (staged_files.contains(anc)) {
+                return false;
+            }
+            if (!FS::CreateDirs(WorkTargetPath(anc))) {
+                return false;
+            }
+            tombstones.erase(anc);
+            created_dirs.insert(anc);
+        }
+        return true;
+    }
+
+    bool CloseLiveHandlesForPathsLocked(const std::vector<std::string>& rel_paths) {
+        bool ok = true;
+        for (const auto& rel : rel_paths) {
+            const auto target_utf8 = JoinRelPath(live_dir_utf8, rel);
+            ok = live_vfs.CloseFilesUnderPath(target_utf8) && ok;
+            if (backing_vfs != nullptr) {
+                ok = backing_vfs->CloseFilesUnderPath(target_utf8) && ok;
+            }
         }
         return ok;
     }
 
-    bool EnsureWorkingTreeLocked() {
-        if (dirty) {
+    bool MaterializeFileForWriteLocked(const std::string& rel_path, bool copy_existing) {
+        if (staged_files.contains(rel_path)) {
+            dirty = true;
             return true;
         }
-        if (!CloseLiveHandlesLocked()) {
-            writeback_failed->store(true);
+        if (ResolveEntryTypeLocked(rel_path) != VfsEntryType::File) {
             return false;
         }
-        if (!FS::CreateDirs(journal_dir)) {
+        if (!EnsureWorkDirAndParentsLocked(ExtractParentRel(rel_path))) {
             return false;
         }
-        FS::RemoveDirRecursively(work_dir);
-
-        std::error_code ec;
-        if (std::filesystem::exists(live_dir, ec)) {
-            std::filesystem::copy(live_dir, work_dir, std::filesystem::copy_options::recursive, ec);
+        if (copy_existing) {
+            const auto src = LiveTargetPath(rel_path);
+            const auto dst = WorkTargetPath(rel_path);
+            std::error_code ec;
+            std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing,
+                                       ec);
             if (ec) {
-                LOG_ERROR(Service_FS, "Failed to clone save directory {} to {}: {}", live_dir_utf8,
-                          work_dir_utf8, ec.message());
-                FS::RemoveDirRecursively(work_dir);
+                LOG_ERROR(Service_FS, "Failed to materialize save file {} to {}: {}",
+                          PathToForwardUTF8(src), PathToForwardUTF8(dst), ec.message());
                 return false;
             }
-        } else if (!FS::CreateDirs(work_dir)) {
+        }
+        staged_files.insert(rel_path);
+        tombstones.erase(rel_path);
+        dirty = true;
+        ++generation;
+        return true;
+    }
+
+    bool DeleteDirRecursiveLocked(const std::string& rel_dir) {
+        const auto type = ResolveEntryTypeLocked(rel_dir);
+        if (type == VfsEntryType::File) {
             return false;
+        }
+        if (type == VfsEntryType::None) {
+            return true;
+        }
+
+        std::erase_if(staged_files,
+                      [&](const std::string& p) { return IsPathUnderOrEqual(p, rel_dir); });
+        std::erase_if(created_dirs,
+                      [&](const std::string& p) { return IsPathUnderOrEqual(p, rel_dir); });
+
+        work_vfs.CloseFilesUnderPath(JoinRelPath(work_dir_utf8, rel_dir));
+        FS::RemoveDirRecursively(WorkTargetPath(rel_dir));
+
+        const auto live_target = LiveTargetPath(rel_dir);
+        std::error_code ec;
+        if (std::filesystem::exists(live_target, ec) &&
+            std::filesystem::is_directory(live_target, ec)) {
+            tombstones.insert(rel_dir);
+            for (const auto& entry : std::filesystem::recursive_directory_iterator(live_target, ec)) {
+                if (ec) {
+                    break;
+                }
+                const auto rel_entry = PathToForwardUTF8(
+                    std::filesystem::relative(entry.path(), live_dir, ec));
+                if (!ec && !rel_entry.empty() && rel_entry != ".") {
+                    tombstones.insert(rel_entry);
+                }
+            }
         }
 
         dirty = true;
@@ -243,71 +492,365 @@ struct TransactionalSaveDirectory::TransactionState {
         return true;
     }
 
+    std::map<std::string, VfsEntryType, std::less<>> GetEntriesForDirLocked(
+        std::string_view dir_rel) const {
+        if (ResolveEntryTypeLocked(dir_rel) != VfsEntryType::Directory) {
+            return {};
+        }
+
+        std::map<std::string, VfsEntryType, std::less<>> out;
+
+        const std::string dir_key{dir_rel};
+        if (!staged_files.contains(dir_key) &&
+            live_vfs.GetEntryType(JoinRelPath(live_dir_utf8, dir_rel)) == VfsEntryType::Directory) {
+            const auto live_sub =
+                live_vfs.OpenDirectory(JoinRelPath(live_dir_utf8, dir_rel), OpenMode::Read);
+            if (live_sub) {
+                for (const auto& [name, type] : live_sub->GetEntries()) {
+                    const auto child_rel = JoinRelPath(dir_rel, name);
+                    if (!tombstones.contains(child_rel)) {
+                        out.insert_or_assign(name, type);
+                    }
+                }
+            }
+        }
+
+        for (const auto& d : created_dirs) {
+            if (ExtractParentRel(d) == dir_rel) {
+                out.insert_or_assign(std::string{ExtractLeafName(d)}, VfsEntryType::Directory);
+            }
+        }
+        for (const auto& f : staged_files) {
+            if (ExtractParentRel(f) == dir_rel) {
+                out.insert_or_assign(std::string{ExtractLeafName(f)}, VfsEntryType::File);
+            }
+        }
+
+        return out;
+    }
+
+    bool RenameFileLocked(const std::string& old_rel, const std::string& new_rel) {
+        if (old_rel == new_rel || ResolveEntryTypeLocked(old_rel) != VfsEntryType::File ||
+            ResolveEntryTypeLocked(new_rel) != VfsEntryType::None) {
+            return false;
+        }
+        if (!EnsureWorkDirAndParentsLocked(ExtractParentRel(new_rel))) {
+            return false;
+        }
+        if (staged_files.contains(old_rel)) {
+            const auto old_work_utf8 = JoinRelPath(work_dir_utf8, old_rel);
+            const auto new_work_utf8 = JoinRelPath(work_dir_utf8, new_rel);
+            work_vfs.CloseFilesUnderPath(old_work_utf8);
+            if (!FS::RenameFile(WorkTargetPath(old_rel), WorkTargetPath(new_rel))) {
+                return false;
+            }
+            staged_files.erase(old_rel);
+            staged_files.insert(new_rel);
+        } else {
+            std::error_code ec;
+            std::filesystem::copy_file(LiveTargetPath(old_rel), WorkTargetPath(new_rel),
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                return false;
+            }
+            staged_files.insert(new_rel);
+        }
+
+        if (live_vfs.GetEntryType(JoinRelPath(live_dir_utf8, old_rel)) != VfsEntryType::None) {
+            tombstones.insert(old_rel);
+        }
+        tombstones.erase(new_rel);
+        dirty = true;
+        ++generation;
+        return true;
+    }
+
+    void CollectVisibleSubtreeLocked(const std::string& base_rel,
+                                     std::vector<std::string>& out_dirs,
+                                     std::vector<std::string>& out_files) const {
+        for (const auto& [name, type] : GetEntriesForDirLocked(base_rel)) {
+            const auto child_rel = JoinRelPath(base_rel, name);
+            if (type == VfsEntryType::Directory) {
+                out_dirs.push_back(child_rel);
+                CollectVisibleSubtreeLocked(child_rel, out_dirs, out_files);
+            } else if (type == VfsEntryType::File) {
+                out_files.push_back(child_rel);
+            }
+        }
+    }
+
+    bool RenameDirectoryLocked(const std::string& src_rel, const std::string& dest_rel) {
+        if (src_rel.empty() || dest_rel.empty() || src_rel == dest_rel ||
+            IsPathUnderOrEqual(dest_rel, src_rel)) {
+            return false;
+        }
+        if (ResolveEntryTypeLocked(src_rel) != VfsEntryType::Directory ||
+            ResolveEntryTypeLocked(dest_rel) != VfsEntryType::None) {
+            return false;
+        }
+
+        std::vector<std::string> sub_dirs;
+        std::vector<std::string> sub_files;
+        CollectVisibleSubtreeLocked(src_rel, sub_dirs, sub_files);
+
+        if (!EnsureWorkDirAndParentsLocked(dest_rel)) {
+            return false;
+        }
+
+        const auto map_dest = [&](const std::string& p) {
+            return dest_rel + p.substr(src_rel.size());
+        };
+
+        for (const auto& d : sub_dirs) {
+            if (!EnsureWorkDirAndParentsLocked(map_dest(d))) {
+                return false;
+            }
+        }
+
+        for (const auto& f : sub_files) {
+            const auto new_f = map_dest(f);
+            if (!EnsureWorkDirAndParentsLocked(ExtractParentRel(new_f))) {
+                return false;
+            }
+            const auto src_path = staged_files.contains(f) ? WorkTargetPath(f) : LiveTargetPath(f);
+            std::error_code ec;
+            std::filesystem::copy_file(src_path, WorkTargetPath(new_f),
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                return false;
+            }
+            staged_files.insert(new_f);
+            tombstones.erase(new_f);
+        }
+
+        return DeleteDirRecursiveLocked(src_rel);
+    }
+
     Result PrepareCommitLocked() {
         if (writeback_failed->load()) {
             return ResultUnknown;
         }
-        if (!dirty) {
-            return ResultSuccess;
-        }
-        if (prepared) {
+        if (!dirty || prepared) {
             return ResultSuccess;
         }
 
         bool close_ok = work_vfs.CloseFilesUnderPath(work_dir_utf8);
-        close_ok = CloseLiveHandlesLocked() && close_ok;
+
+        std::set<std::string> affected_set;
+        affected_set.insert(staged_files.begin(), staged_files.end());
+        affected_set.insert(tombstones.begin(), tombstones.end());
+        affected_set.insert(created_dirs.begin(), created_dirs.end());
+        std::vector<std::string> affected_paths(affected_set.begin(), affected_set.end());
+
+        close_ok = CloseLiveHandlesForPathsLocked(affected_paths) && close_ok;
         if (!close_ok) {
             writeback_failed->store(true);
             return ResultUnknown;
         }
 
         std::error_code ec;
-        if (!std::filesystem::exists(work_dir, ec) || ec) {
-            return ResultUnknown;
-        }
-
-        const bool had_live = std::filesystem::exists(live_dir, ec);
-        if (ec) {
-            return ResultUnknown;
-        }
-
-        if (auto cb = GetSavePreCommitCallback(); cb && had_live) {
-            cb(live_dir, meta);
-        }
-
         if (!FS::CreateDirs(journal_dir)) {
             return ResultUnknown;
         }
-        {
-            FS::IOFile marker{committing_marker, FS::FileAccessMode::Write};
-            if (!marker.IsOpen() || !marker.Close()) {
-                return ResultUnknown;
+
+        std::vector<std::string> files_to_backup;
+        std::vector<std::string> files_to_remove;
+        std::vector<std::string> dirs_to_remove;
+        std::vector<std::string> files_to_create;
+        std::set<std::string> dirs_to_create_set(created_dirs.begin(), created_dirs.end());
+
+        for (const auto& f : staged_files) {
+            for (const auto& anc : CollectAncestors(ExtractParentRel(f))) {
+                dirs_to_create_set.insert(anc);
+            }
+            const auto live_target = LiveTargetPath(f);
+            if (std::filesystem::is_regular_file(live_target, ec)) {
+                files_to_backup.push_back(f);
+            } else {
+                files_to_create.push_back(f);
+                if (std::filesystem::is_directory(live_target, ec)) {
+                    dirs_to_remove.push_back(f);
+                }
             }
         }
+
+        for (const auto& t : tombstones) {
+            if (staged_files.contains(t) || created_dirs.contains(t)) {
+                continue;
+            }
+            const auto live_target = LiveTargetPath(t);
+            if (std::filesystem::is_regular_file(live_target, ec)) {
+                files_to_backup.push_back(t);
+                files_to_remove.push_back(t);
+            } else if (std::filesystem::is_directory(live_target, ec)) {
+                dirs_to_remove.push_back(t);
+            }
+        }
+
+        for (const auto& d : created_dirs) {
+            const auto live_target = LiveTargetPath(d);
+            if (std::filesystem::is_regular_file(live_target, ec)) {
+                files_to_backup.push_back(d);
+                files_to_remove.push_back(d);
+            }
+        }
+
+        std::sort(files_to_backup.begin(), files_to_backup.end());
+        files_to_backup.erase(std::unique(files_to_backup.begin(), files_to_backup.end()),
+                              files_to_backup.end());
 
         FS::RemoveDirRecursively(prev_dir);
-
-        if (had_live) {
-            std::filesystem::rename(live_dir, prev_dir, ec);
+        for (const auto& rel : files_to_backup) {
+            const auto src = LiveTargetPath(rel);
+            const auto dst = prev_dir / FS::ToU8String(rel);
+            if (!FS::CreateParentDirs(dst)) {
+                FS::RemoveDirRecursively(prev_dir);
+                return ResultUnknown;
+            }
+            std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing,
+                                       ec);
             if (ec) {
-                std::error_code cleanup_ec;
-                std::filesystem::remove(committing_marker, cleanup_ec);
+                FS::RemoveDirRecursively(prev_dir);
                 return ResultUnknown;
             }
         }
 
-        std::filesystem::rename(work_dir, live_dir, ec);
-        if (ec) {
-            if (had_live) {
-                std::error_code restore_ec;
-                std::filesystem::rename(prev_dir, live_dir, restore_ec);
+        std::vector<std::string> dirs_to_create;
+        for (const auto& d : dirs_to_create_set) {
+            if (!std::filesystem::is_directory(LiveTargetPath(d), ec)) {
+                dirs_to_create.push_back(d);
             }
-            std::error_code cleanup_ec;
-            std::filesystem::remove(committing_marker, cleanup_ec);
+        }
+
+        // Write crash-recovery manifest atomically before mutating live_dir.
+        {
+            nlohmann::json manifest;
+            manifest["version"] = 2;
+            manifest["prev_files"] = files_to_backup;
+            manifest["created_files"] = files_to_create;
+            manifest["created_dirs"] = dirs_to_create;
+            manifest["removed_dirs"] = dirs_to_remove;
+
+            const auto tmp_marker = journal_dir / FS::ToU8String(
+                FS::PathToUTF8String(committing_marker.filename()) + ".tmp");
+            {
+                FS::IOFile marker{tmp_marker, FS::FileAccessMode::Write};
+                const auto dumped =
+                    manifest.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+                if (!marker.IsOpen() || marker.WriteString(dumped) != dumped.size() ||
+                    !marker.Close()) {
+                    std::filesystem::remove(tmp_marker, ec);
+                    FS::RemoveDirRecursively(prev_dir);
+                    return ResultUnknown;
+                }
+            }
+            ec = live_vfs.ReplaceFileContents(tmp_marker, committing_marker);
+            if (ec) {
+                std::filesystem::remove(tmp_marker, ec);
+                FS::RemoveDirRecursively(prev_dir);
+                return ResultUnknown;
+            }
+        }
+
+        std::vector<std::string> applied_prev_files;
+        std::vector<std::string> applied_created_files;
+        std::vector<std::string> applied_created_dirs;
+        std::vector<std::string> applied_removed_dirs;
+
+        auto rollback_partial = [&]() {
+            CloseLiveHandlesForPathsLocked(affected_paths);
+            std::filesystem::remove(stage_tmp_file, ec);
+            for (const auto& rel : applied_created_files) {
+                std::filesystem::remove(LiveTargetPath(rel), ec);
+            }
+            for (const auto& rel : applied_removed_dirs) {
+                void(FS::CreateDirs(LiveTargetPath(rel)));
+            }
+            for (const auto& rel : applied_prev_files) {
+                const auto backup = prev_dir / FS::ToU8String(rel);
+                const auto target = LiveTargetPath(rel);
+                if (std::filesystem::exists(backup, ec) && FS::CreateParentDirs(target)) {
+                    live_vfs.ReplaceFileContents(backup, target);
+                }
+            }
+            for (const auto& rel : SortPathsDeepestFirst(applied_created_dirs)) {
+                const auto dir_path = LiveTargetPath(rel);
+                if (std::filesystem::is_directory(dir_path, ec) &&
+                    std::filesystem::is_empty(dir_path, ec)) {
+                    std::filesystem::remove(dir_path, ec);
+                }
+            }
+            std::filesystem::remove(committing_marker, ec);
+            FS::RemoveDirRecursively(prev_dir);
+        };
+
+        if (!FS::CreateDirs(live_dir)) {
+            rollback_partial();
             return ResultUnknown;
         }
 
-        prepared_had_prev = had_live;
+        // 1. Remove tombstoned/replaced files.
+        for (const auto& rel : files_to_remove) {
+            if (!FS::RemoveFile(LiveTargetPath(rel), ec)) {
+                rollback_partial();
+                return ResultUnknown;
+            }
+            applied_prev_files.push_back(rel);
+        }
+
+        // 2. Remove dirs replaced by staged files (if any).
+        for (const auto& d : SortPathsDeepestFirst(dirs_to_remove)) {
+            const auto target = LiveTargetPath(d);
+            if (std::filesystem::is_directory(target, ec)) {
+                if (!std::filesystem::remove(target, ec)) {
+                    rollback_partial();
+                    return ResultUnknown;
+                }
+                applied_removed_dirs.push_back(d);
+            }
+        }
+
+        // 3. Create new directories.
+        for (const auto& d : dirs_to_create) {
+            if (!FS::CreateDirs(LiveTargetPath(d))) {
+                rollback_partial();
+                return ResultUnknown;
+            }
+            applied_created_dirs.push_back(d);
+        }
+
+        // 4. Atomically publish each staged file via stage_tmp in journal_dir (same parent volume).
+        const auto backup_set =
+            std::set<std::string>(files_to_backup.begin(), files_to_backup.end());
+        for (const auto& rel : staged_files) {
+            const auto src = WorkTargetPath(rel);
+            const auto dst = LiveTargetPath(rel);
+            if (!FS::CreateParentDirs(dst)) {
+                rollback_partial();
+                return ResultUnknown;
+            }
+            std::filesystem::copy_file(src, stage_tmp_file,
+                                       std::filesystem::copy_options::overwrite_existing, ec);
+            if (ec) {
+                rollback_partial();
+                return ResultUnknown;
+            }
+            ec = live_vfs.ReplaceFileContents(stage_tmp_file, dst);
+            if (ec) {
+                rollback_partial();
+                return ResultUnknown;
+            }
+            if (backup_set.contains(rel)) {
+                applied_prev_files.push_back(rel);
+            } else {
+                applied_created_files.push_back(rel);
+            }
+        }
+
+        prepared_prev_files = std::move(applied_prev_files);
+        prepared_created_files = std::move(applied_created_files);
+        prepared_created_dirs = std::move(applied_created_dirs);
+        prepared_removed_dirs = std::move(applied_removed_dirs);
         prepared = true;
         return ResultSuccess;
     }
@@ -317,27 +860,66 @@ struct TransactionalSaveDirectory::TransactionState {
             return;
         }
         std::error_code ec;
+        std::filesystem::remove(stage_tmp_file, ec);
         std::filesystem::remove(committing_marker, ec);
         FS::RemoveDirRecursively(prev_dir);
+        work_vfs.CloseFilesUnderPath(work_dir_utf8);
+        FS::RemoveDirRecursively(work_dir);
+
+        staged_files.clear();
+        tombstones.clear();
+        created_dirs.clear();
+        prepared_prev_files.clear();
+        prepared_created_files.clear();
+        prepared_created_dirs.clear();
+        prepared_removed_dirs.clear();
+
         prepared = false;
-        prepared_had_prev = false;
         dirty = false;
         ++generation;
+        CleanupEmptyJournalDir(journal_dir);
     }
 
     void RevertPreparedCommitLocked() {
         if (!prepared) {
             return;
         }
-        CloseLiveHandlesLocked();
+        std::set<std::string> affected_set;
+        affected_set.insert(prepared_prev_files.begin(), prepared_prev_files.end());
+        affected_set.insert(prepared_created_files.begin(), prepared_created_files.end());
+        std::vector<std::string> affected_paths(affected_set.begin(), affected_set.end());
+        CloseLiveHandlesForPathsLocked(affected_paths);
+
         std::error_code ec;
-        std::filesystem::rename(live_dir, work_dir, ec);
-        if (prepared_had_prev) {
-            std::filesystem::rename(prev_dir, live_dir, ec);
+        std::filesystem::remove(stage_tmp_file, ec);
+        for (const auto& rel : prepared_created_files) {
+            std::filesystem::remove(LiveTargetPath(rel), ec);
         }
+        for (const auto& rel : prepared_removed_dirs) {
+            void(FS::CreateDirs(LiveTargetPath(rel)));
+        }
+        for (const auto& rel : prepared_prev_files) {
+            const auto backup = prev_dir / FS::ToU8String(rel);
+            const auto target = LiveTargetPath(rel);
+            if (std::filesystem::exists(backup, ec) && FS::CreateParentDirs(target)) {
+                live_vfs.ReplaceFileContents(backup, target);
+            }
+        }
+        for (const auto& rel : SortPathsDeepestFirst(prepared_created_dirs)) {
+            const auto dir_path = LiveTargetPath(rel);
+            if (std::filesystem::is_directory(dir_path, ec) &&
+                std::filesystem::is_empty(dir_path, ec)) {
+                std::filesystem::remove(dir_path, ec);
+            }
+        }
+
         std::filesystem::remove(committing_marker, ec);
+        FS::RemoveDirRecursively(prev_dir);
+        prepared_prev_files.clear();
+        prepared_created_files.clear();
+        prepared_created_dirs.clear();
+        prepared_removed_dirs.clear();
         prepared = false;
-        prepared_had_prev = false;
         ++generation;
     }
 };
@@ -363,13 +945,13 @@ public:
 
     std::size_t GetSize() const override {
         std::scoped_lock lk{state->mutex};
-        auto file = ResolveFileLocked();
+        auto file = ResolveFileLocked(false);
         return file ? file->GetSize() : 0;
     }
 
     std::size_t GetHeldSizeInRange(std::size_t offset, std::size_t length) const override {
         std::scoped_lock lk{state->mutex};
-        auto file = ResolveFileLocked();
+        auto file = ResolveFileLocked(false);
         return file ? file->GetHeldSizeInRange(offset, length) : 0;
     }
 
@@ -378,10 +960,10 @@ public:
             return false;
         }
         std::scoped_lock lk{state->mutex};
-        if (!state->EnsureWorkingTreeLocked()) {
+        if (!state->MaterializeFileForWriteLocked(rel_path, true)) {
             return false;
         }
-        auto file = ResolveFileLocked();
+        auto file = ResolveFileLocked(true);
         return file ? file->Resize(new_size) : false;
     }
 
@@ -404,7 +986,7 @@ public:
             return 0;
         }
         std::scoped_lock lk{state->mutex};
-        auto file = ResolveFileLocked();
+        auto file = ResolveFileLocked(false);
         return file ? file->Read(data, length, offset) : 0;
     }
 
@@ -413,10 +995,10 @@ public:
             return 0;
         }
         std::scoped_lock lk{state->mutex};
-        if (!state->EnsureWorkingTreeLocked()) {
+        if (!state->MaterializeFileForWriteLocked(rel_path, true)) {
             return 0;
         }
-        auto file = ResolveFileLocked();
+        auto file = ResolveFileLocked(true);
         return file ? file->Write(data, length, offset) : 0;
     }
 
@@ -425,7 +1007,7 @@ public:
             return true;
         }
         std::scoped_lock lk{state->mutex};
-        if (cached_file && cached_generation == state->generation) {
+        if (cached_file && cached_generation == state->generation && cached_is_work) {
             return cached_file->Flush();
         }
         return !state->writeback_failed->load();
@@ -435,29 +1017,41 @@ public:
         if (!IsWritable() || !IsSingleEntryName(name)) {
             return false;
         }
+        const auto new_rel = JoinRelPath(ExtractParentRel(rel_path), name);
         std::scoped_lock lk{state->mutex};
-        if (!state->EnsureWorkingTreeLocked()) {
+        if (!state->RenameFileLocked(rel_path, new_rel)) {
             return false;
         }
-        auto file = ResolveFileLocked();
-        if (!file || !file->Rename(name)) {
-            return false;
-        }
-        rel_path = JoinRelPath(ExtractParentRel(rel_path), name);
+        rel_path = new_rel;
         cached_file.reset();
+        cached_is_work = false;
         return true;
     }
 
     std::string GetFullPath() const override {
         std::scoped_lock lk{state->mutex};
-        return state->ActiveFileUtf8Locked(rel_path);
+        if (state->staged_files.contains(rel_path)) {
+            return JoinRelPath(state->work_dir_utf8, rel_path);
+        }
+        return JoinRelPath(state->live_dir_utf8, rel_path);
     }
 
 private:
-    VirtualFile ResolveFileLocked() const {
-        if (!cached_file || cached_generation != state->generation) {
-            cached_file = state->ActiveVfsLocked().OpenFile(state->ActiveFileUtf8Locked(rel_path),
-                                                           perms);
+    VirtualFile ResolveFileLocked(bool for_write) const {
+        if (!cached_file || cached_generation != state->generation ||
+            (for_write && !cached_is_work)) {
+            if (state->staged_files.contains(rel_path)) {
+                cached_file = state->work_vfs.OpenFile(
+                    JoinRelPath(state->work_dir_utf8, rel_path), perms);
+                cached_is_work = true;
+            } else if (!for_write && state->ResolveEntryTypeLocked(rel_path) == VfsEntryType::File) {
+                cached_file = state->live_vfs.OpenFile(
+                    JoinRelPath(state->live_dir_utf8, rel_path), OpenMode::Read);
+                cached_is_work = false;
+            } else {
+                cached_file.reset();
+                cached_is_work = false;
+            }
             cached_generation = state->generation;
         }
         return cached_file;
@@ -467,6 +1061,7 @@ private:
     std::string rel_path;
     OpenMode perms;
     mutable VirtualFile cached_file;
+    mutable bool cached_is_work{false};
     mutable u64 cached_generation{UINT64_MAX};
 };
 
@@ -519,8 +1114,7 @@ VirtualFile TransactionalSaveDirectory::GetFileRelative(std::string_view relativ
         return nullptr;
     }
     std::scoped_lock lk{state->mutex};
-    const auto full_path = state->ActiveFileUtf8Locked(*resolved);
-    if (state->ActiveVfsLocked().GetEntryType(full_path) != VfsEntryType::File) {
+    if (state->ResolveEntryTypeLocked(*resolved) != VfsEntryType::File) {
         return nullptr;
     }
     return std::make_shared<TransactionalSaveFile>(state, *resolved, perms);
@@ -532,8 +1126,7 @@ VirtualDir TransactionalSaveDirectory::GetDirectoryRelative(std::string_view rel
         return nullptr;
     }
     std::scoped_lock lk{state->mutex};
-    const auto full_path = state->ActiveDirUtf8Locked(*resolved);
-    if (state->ActiveVfsLocked().GetEntryType(full_path) != VfsEntryType::Directory) {
+    if (state->ResolveEntryTypeLocked(*resolved) != VfsEntryType::Directory) {
         return nullptr;
     }
     return std::make_shared<TransactionalSaveDirectory>(state, *resolved, perms);
@@ -556,13 +1149,21 @@ VirtualFile TransactionalSaveDirectory::CreateFileRelative(std::string_view rela
         return nullptr;
     }
     std::scoped_lock lk{state->mutex};
-    if (!state->EnsureWorkingTreeLocked()) {
+    if (state->ResolveEntryTypeLocked(*resolved) == VfsEntryType::Directory) {
         return nullptr;
     }
-    auto root_dir = state->work_vfs.OpenDirectory(state->work_dir_utf8, perms);
-    if (!root_dir || !root_dir->CreateFileRelative(*resolved)) {
+    if (!state->EnsureWorkDirAndParentsLocked(ExtractParentRel(*resolved))) {
         return nullptr;
     }
+    const auto work_file_utf8 = JoinRelPath(state->work_dir_utf8, *resolved);
+    state->work_vfs.CloseFilesUnderPath(work_file_utf8);
+    if (!state->work_vfs.CreateFile(work_file_utf8, perms)) {
+        return nullptr;
+    }
+    state->staged_files.insert(*resolved);
+    state->tombstones.erase(*resolved);
+    state->dirty = true;
+    ++state->generation;
     return std::make_shared<TransactionalSaveFile>(state, *resolved, perms);
 }
 
@@ -578,13 +1179,14 @@ VirtualDir TransactionalSaveDirectory::CreateDirectoryRelative(std::string_view 
         return std::make_shared<TransactionalSaveDirectory>(state, std::string{}, perms);
     }
     std::scoped_lock lk{state->mutex};
-    if (!state->EnsureWorkingTreeLocked()) {
+    if (state->ResolveEntryTypeLocked(*resolved) == VfsEntryType::File) {
         return nullptr;
     }
-    auto root_dir = state->work_vfs.OpenDirectory(state->work_dir_utf8, perms);
-    if (!root_dir || !root_dir->CreateDirectoryRelative(*resolved)) {
+    if (!state->EnsureWorkDirAndParentsLocked(*resolved)) {
         return nullptr;
     }
+    state->dirty = true;
+    ++state->generation;
     return std::make_shared<TransactionalSaveDirectory>(state, *resolved, perms);
 }
 
@@ -597,12 +1199,7 @@ bool TransactionalSaveDirectory::DeleteSubdirectoryRecursive(std::string_view na
         return false;
     }
     std::scoped_lock lk{state->mutex};
-    if (!state->EnsureWorkingTreeLocked()) {
-        return false;
-    }
-    const auto target_utf8 = state->ActiveDirUtf8Locked(*resolved);
-    state->work_vfs.CloseFilesUnderPath(target_utf8);
-    return FS::RemoveDirRecursively(state->WorkTargetPath(*resolved));
+    return state->DeleteDirRecursiveLocked(*resolved);
 }
 
 bool TransactionalSaveDirectory::CleanSubdirectoryRecursive(std::string_view name) {
@@ -614,16 +1211,18 @@ bool TransactionalSaveDirectory::CleanSubdirectoryRecursive(std::string_view nam
         return false;
     }
     std::scoped_lock lk{state->mutex};
-    if (!state->EnsureWorkingTreeLocked()) {
+    if (state->ResolveEntryTypeLocked(*resolved) != VfsEntryType::Directory) {
         return false;
     }
-    const auto target_utf8 = state->ActiveDirUtf8Locked(*resolved);
-    state->work_vfs.CloseFilesUnderPath(target_utf8);
-    const auto target_path = state->WorkTargetPath(*resolved);
-    if (!FS::IsDir(target_path)) {
+    if (!state->DeleteDirRecursiveLocked(*resolved)) {
         return false;
     }
-    return FS::RemoveDirRecursively(target_path) && FS::CreateDirs(target_path);
+    if (!state->EnsureWorkDirAndParentsLocked(*resolved)) {
+        return false;
+    }
+    state->dirty = true;
+    ++state->generation;
+    return true;
 }
 
 std::vector<VirtualFile> TransactionalSaveDirectory::GetFiles() const {
@@ -631,18 +1230,13 @@ std::vector<VirtualFile> TransactionalSaveDirectory::GetFiles() const {
         return {};
     }
     std::scoped_lock lk{state->mutex};
-    const auto dir = state->ActiveVfsLocked().OpenDirectory(state->ActiveDirUtf8Locked(rel_path),
-                                                            OpenMode::Read);
-    if (!dir) {
-        return {};
-    }
-    auto raw_files = dir->GetFiles();
+    const auto entries = state->GetEntriesForDirLocked(rel_path);
     std::vector<VirtualFile> out;
-    out.reserve(raw_files.size());
-    for (const auto& f : raw_files) {
-        out.emplace_back(
-            std::make_shared<TransactionalSaveFile>(state, JoinRelPath(rel_path, f->GetName()),
-                                                    perms));
+    for (const auto& [name, type] : entries) {
+        if (type == VfsEntryType::File) {
+            out.emplace_back(
+                std::make_shared<TransactionalSaveFile>(state, JoinRelPath(rel_path, name), perms));
+        }
     }
     return out;
 }
@@ -653,8 +1247,14 @@ FileTimeStampRaw TransactionalSaveDirectory::GetFileTimeStamp(std::string_view p
         return {};
     }
     std::scoped_lock lk{state->mutex};
-    const auto dir =
-        state->ActiveVfsLocked().OpenDirectory(state->ActiveBaseUtf8Locked(), OpenMode::Read);
+    if (state->ResolveEntryTypeLocked(*resolved) == VfsEntryType::None) {
+        return {};
+    }
+    if (state->staged_files.contains(*resolved) || state->created_dirs.contains(*resolved)) {
+        const auto dir = state->work_vfs.OpenDirectory(state->work_dir_utf8, OpenMode::Read);
+        return dir ? dir->GetFileTimeStamp(*resolved) : FileTimeStampRaw{};
+    }
+    const auto dir = state->live_vfs.OpenDirectory(state->live_dir_utf8, OpenMode::Read);
     return dir ? dir->GetFileTimeStamp(*resolved) : FileTimeStampRaw{};
 }
 
@@ -663,17 +1263,13 @@ std::vector<VirtualDir> TransactionalSaveDirectory::GetSubdirectories() const {
         return {};
     }
     std::scoped_lock lk{state->mutex};
-    const auto dir = state->ActiveVfsLocked().OpenDirectory(state->ActiveDirUtf8Locked(rel_path),
-                                                            OpenMode::Read);
-    if (!dir) {
-        return {};
-    }
-    auto raw_dirs = dir->GetSubdirectories();
+    const auto entries = state->GetEntriesForDirLocked(rel_path);
     std::vector<VirtualDir> out;
-    out.reserve(raw_dirs.size());
-    for (const auto& d : raw_dirs) {
-        out.emplace_back(std::make_shared<TransactionalSaveDirectory>(
-            state, JoinRelPath(rel_path, d->GetName()), perms));
+    for (const auto& [name, type] : entries) {
+        if (type == VfsEntryType::Directory) {
+            out.emplace_back(std::make_shared<TransactionalSaveDirectory>(
+                state, JoinRelPath(rel_path, name), perms));
+        }
     }
     return out;
 }
@@ -717,12 +1313,22 @@ bool TransactionalSaveDirectory::DeleteSubdirectory(std::string_view name) {
         return false;
     }
     std::scoped_lock lk{state->mutex};
-    if (!state->EnsureWorkingTreeLocked()) {
+    if (state->ResolveEntryTypeLocked(*resolved) != VfsEntryType::Directory) {
         return false;
     }
-    const auto target_utf8 = state->ActiveDirUtf8Locked(*resolved);
-    state->work_vfs.CloseFilesUnderPath(target_utf8);
-    return FS::RemoveDir(state->WorkTargetPath(*resolved));
+    if (!state->GetEntriesForDirLocked(*resolved).empty()) {
+        return false;
+    }
+    state->work_vfs.CloseFilesUnderPath(JoinRelPath(state->work_dir_utf8, *resolved));
+    FS::RemoveDir(state->WorkTargetPath(*resolved));
+    state->created_dirs.erase(*resolved);
+    if (state->live_vfs.GetEntryType(JoinRelPath(state->live_dir_utf8, *resolved)) ==
+        VfsEntryType::Directory) {
+        state->tombstones.insert(*resolved);
+    }
+    state->dirty = true;
+    ++state->generation;
+    return true;
 }
 
 bool TransactionalSaveDirectory::DeleteFile(std::string_view name) {
@@ -738,14 +1344,25 @@ Result TransactionalSaveDirectory::DeleteFileWithResult(std::string_view name) {
         return ResultInvalidPath;
     }
     std::scoped_lock lk{state->mutex};
-    if (!state->EnsureWorkingTreeLocked()) {
-        return ResultUnknown;
+    const auto type = state->ResolveEntryTypeLocked(*resolved);
+    if (type == VfsEntryType::Directory) {
+        return ResultInvalidPath;
     }
-    auto root_dir = state->work_vfs.OpenDirectory(state->work_dir_utf8, perms);
-    if (!root_dir) {
-        return ResultUnknown;
+    if (type == VfsEntryType::None) {
+        return ResultSuccess;
     }
-    return root_dir->DeleteFileWithResult(*resolved);
+    if (state->staged_files.contains(*resolved)) {
+        state->work_vfs.CloseFilesUnderPath(JoinRelPath(state->work_dir_utf8, *resolved));
+        FS::RemoveFile(state->WorkTargetPath(*resolved));
+        state->staged_files.erase(*resolved);
+    }
+    if (state->live_vfs.GetEntryType(JoinRelPath(state->live_dir_utf8, *resolved)) ==
+        VfsEntryType::File) {
+        state->tombstones.insert(*resolved);
+    }
+    state->dirty = true;
+    ++state->generation;
+    return ResultSuccess;
 }
 
 bool TransactionalSaveDirectory::Rename(std::string_view name) {
@@ -754,12 +1371,7 @@ bool TransactionalSaveDirectory::Rename(std::string_view name) {
     }
     const auto new_rel = JoinRelPath(ExtractParentRel(rel_path), name);
     std::scoped_lock lk{state->mutex};
-    if (!state->EnsureWorkingTreeLocked()) {
-        return false;
-    }
-    const auto src_utf8 = state->ActiveDirUtf8Locked(rel_path);
-    state->work_vfs.CloseFilesUnderPath(src_utf8);
-    if (!FS::RenameDir(state->WorkTargetPath(rel_path), state->WorkTargetPath(new_rel))) {
+    if (!state->RenameDirectoryLocked(rel_path, new_rel)) {
         return false;
     }
     rel_path = new_rel;
@@ -777,18 +1389,15 @@ bool TransactionalSaveDirectory::RenameSubdirectory(std::string_view src_path,
         return false;
     }
     std::scoped_lock lk{state->mutex};
-    if (!state->EnsureWorkingTreeLocked()) {
-        return false;
-    }
-    const auto src_utf8 = state->ActiveDirUtf8Locked(*resolved_src);
-    state->work_vfs.CloseFilesUnderPath(src_utf8);
-    return FS::RenameDir(state->WorkTargetPath(*resolved_src),
-                          state->WorkTargetPath(*resolved_dest));
+    return state->RenameDirectoryLocked(*resolved_src, *resolved_dest);
 }
 
 std::string TransactionalSaveDirectory::GetFullPath() const {
     std::scoped_lock lk{state->mutex};
-    return state->ActiveDirUtf8Locked(rel_path);
+    if (state->created_dirs.contains(rel_path)) {
+        return JoinRelPath(state->work_dir_utf8, rel_path);
+    }
+    return JoinRelPath(state->live_dir_utf8, rel_path);
 }
 
 std::map<std::string, VfsEntryType, std::less<>> TransactionalSaveDirectory::GetEntries() const {
@@ -796,18 +1405,30 @@ std::map<std::string, VfsEntryType, std::less<>> TransactionalSaveDirectory::Get
         return {};
     }
     std::scoped_lock lk{state->mutex};
-    const auto dir = state->ActiveVfsLocked().OpenDirectory(state->ActiveDirUtf8Locked(rel_path),
-                                                            OpenMode::Read);
-    return dir ? dir->GetEntries() : std::map<std::string, VfsEntryType, std::less<>>{};
+    return state->GetEntriesForDirLocked(rel_path);
 }
 
 Result TransactionalSaveDirectory::CommitDirectory() {
-    std::scoped_lock lk{state->mutex};
-    const Result prep = state->PrepareCommitLocked();
-    if (prep != ResultSuccess) {
-        return prep;
+    std::filesystem::path committed_dir;
+    SaveTransactionMeta meta;
+    bool should_notify = false;
+    {
+        std::scoped_lock lk{state->mutex};
+        const bool had_dirty = state->dirty;
+        const Result prep = state->PrepareCommitLocked();
+        if (prep != ResultSuccess) {
+            return prep;
+        }
+        state->FinalizeCommitLocked();
+        if (had_dirty) {
+            committed_dir = state->live_dir;
+            meta = state->meta;
+            should_notify = true;
+        }
     }
-    state->FinalizeCommitLocked();
+    if (should_notify) {
+        InvokePostCommitCallback(committed_dir, meta);
+    }
     return ResultSuccess;
 }
 
@@ -818,9 +1439,13 @@ Result TransactionalSaveDirectory::RollbackDirectory() {
     }
     state->work_vfs.CloseFilesUnderPath(state->work_dir_utf8);
     FS::RemoveDirRecursively(state->work_dir);
+    state->staged_files.clear();
+    state->tombstones.clear();
+    state->created_dirs.clear();
     state->dirty = false;
     state->writeback_failed->store(false);
     ++state->generation;
+    CleanupEmptyJournalDir(state->journal_dir);
     return ResultSuccess;
 }
 
@@ -830,8 +1455,21 @@ Result TransactionalSaveDirectory::PrepareCommit() {
 }
 
 void TransactionalSaveDirectory::FinalizeCommit() {
-    std::scoped_lock lk{state->mutex};
-    state->FinalizeCommitLocked();
+    std::filesystem::path committed_dir;
+    SaveTransactionMeta meta;
+    bool should_notify = false;
+    {
+        std::scoped_lock lk{state->mutex};
+        if (state->prepared) {
+            state->FinalizeCommitLocked();
+            committed_dir = state->live_dir;
+            meta = state->meta;
+            should_notify = true;
+        }
+    }
+    if (should_notify) {
+        InvokePostCommitCallback(committed_dir, meta);
+    }
 }
 
 void TransactionalSaveDirectory::RevertPreparedCommit() {
