@@ -236,6 +236,13 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
     top_row->addWidget(snapshot_button);
     layout->addLayout(top_row);
 
+    auto* info_label = MakeText(
+        tr("Auto-snapshots record newly committed saves in the background (when enabled, throttled "
+           "to 30 s). Manual snapshots capture the current live save anytime emulation is stopped."),
+        12, 400, Color::TextMuted());
+    info_label->setWordWrap(true);
+    layout->addWidget(info_label);
+
     notice = new Spotlight::Notice(this);
     notice->hide();
     layout->addWidget(notice);

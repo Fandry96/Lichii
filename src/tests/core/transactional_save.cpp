@@ -450,17 +450,25 @@ TEST_CASE("AtomicReplaceDataDir preserves live saves on failure and swaps cleanl
     CHECK(ReadHostFile(live_saves / "0200" / "imported.sav") == "new-save");
 }
 
-TEST_CASE("PreCommitCallback snapshots committed User Account saves into SaveVault",
+TEST_CASE("PostCommitCallback enqueues committed User Account saves into SaveVault when enabled",
           "[core][vfs]") {
     ScopedSystemTestContext ctx;
     const Tests::TempDir vault_parent{"lichii-save-vault-hook"};
     const auto prev_eden_dir = FS::GetEdenPath(FS::EdenPath::EdenDir);
+    const bool prev_journal = Settings::values.enable_save_journal.GetValue();
+    const bool prev_vault = Settings::values.enable_save_vault.GetValue();
     FS::SetEdenPath(FS::EdenPath::EdenDir, vault_parent.Path());
-    Service::FileSystem::RegisterSaveVaultPreCommitHook();
+    Service::FileSystem::RegisterSaveVaultPostCommitHook();
     SCOPE_EXIT {
-        FileSys::SetSavePreCommitCallback({});
+        Common::SaveVault::WaitForPendingSnapshots();
+        FileSys::SetSavePostCommitCallback({});
+        Settings::values.enable_save_journal.SetValue(prev_journal);
+        Settings::values.enable_save_vault.SetValue(prev_vault);
         Tests::RestoreEdenPath(FS::EdenPath::EdenDir, prev_eden_dir);
     };
+
+    Settings::values.enable_save_journal.SetValue(true);
+    Settings::values.enable_save_vault.SetValue(false);
 
     Core::System system{Service::Account::ProfileStorage::Scratch};
     FileSys::RealVfsFilesystem real;
@@ -479,32 +487,48 @@ TEST_CASE("PreCommitCallback snapshots committed User Account saves into SaveVau
     REQUIRE(controller.CreateSaveData(&dir, FileSys::SaveDataSpaceId::User, attr) == ResultSuccess);
     FileSys::Fsa::IFileSystem save_fs{dir, true};
 
-    // Commit v1 (empty live dir before swap -> no empty auto-snapshot created).
-    REQUIRE(save_fs.CreateFile(FileSys::Path{"/slot.bin"}, 2) == ResultSuccess);
-    FileSys::VirtualFile f1{};
-    REQUIRE(save_fs.OpenFile(&f1, FileSys::Path{"/slot.bin"}, FileSys::OpenMode::ReadWrite) ==
-            ResultSuccess);
-    WriteVfsFile(f1, "v1");
-    f1.reset();
-    REQUIRE(save_fs.Commit() == ResultSuccess);
-
     const auto vault_root = Common::SaveVault::DefaultVaultRoot();
     const std::string scope_id = "55556666777788881111222233334444";
+
+    // When enable_save_vault is false, committing v0 must not enqueue any snapshot.
+    REQUIRE(save_fs.CreateFile(FileSys::Path{"/slot.bin"}, 2) == ResultSuccess);
+    {
+        FileSys::VirtualFile f0{};
+        REQUIRE(save_fs.OpenFile(&f0, FileSys::Path{"/slot.bin"}, FileSys::OpenMode::ReadWrite) ==
+                ResultSuccess);
+        WriteVfsFile(f0, "v0");
+    }
+    REQUIRE(save_fs.Commit() == ResultSuccess);
+    Common::SaveVault::WaitForPendingSnapshots();
     CHECK(Common::SaveVault::ListSnapshots(vault_root, program_id, scope_id).empty());
 
-    // Commit v2 -> PreCommitCallback snapshots committed v1 into SaveVault before swapping in v2.
-    FileSys::VirtualFile f2{};
-    REQUIRE(save_fs.OpenFile(&f2, FileSys::Path{"/slot.bin"}, FileSys::OpenMode::ReadWrite) ==
-            ResultSuccess);
-    WriteVfsFile(f2, "v2");
-    f2.reset();
+    // Enable SaveVault: Commit() on v1 immediately enqueues post-commit snapshot.
+    Settings::values.enable_save_vault.SetValue(true);
+    {
+        FileSys::VirtualFile f1{};
+        REQUIRE(save_fs.OpenFile(&f1, FileSys::Path{"/slot.bin"}, FileSys::OpenMode::ReadWrite) ==
+                ResultSuccess);
+        WriteVfsFile(f1, "v1");
+    }
     REQUIRE(save_fs.Commit() == ResultSuccess);
+    Common::SaveVault::WaitForPendingSnapshots();
 
     const auto snaps = Common::SaveVault::ListSnapshots(vault_root, program_id, scope_id);
     REQUIRE(snaps.size() == 1);
     CHECK(snaps.front().trigger == Common::SaveVault::Trigger::AutoCommit);
 
-    const auto live_dir = std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(dir)->GetLivePath();
+    // Commit v2 updates live save cleanly.
+    {
+        FileSys::VirtualFile f2{};
+        REQUIRE(save_fs.OpenFile(&f2, FileSys::Path{"/slot.bin"}, FileSys::OpenMode::ReadWrite) ==
+                ResultSuccess);
+        WriteVfsFile(f2, "v2");
+    }
+    REQUIRE(save_fs.Commit() == ResultSuccess);
+    Common::SaveVault::WaitForPendingSnapshots();
+
+    const auto live_dir =
+        std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(dir)->GetLivePath();
     CHECK(ReadHostFile(live_dir / "slot.bin") == "v2");
 
     // Restoring v1 preserves v2 via PreRestore snapshot and rolls live save back to v1.

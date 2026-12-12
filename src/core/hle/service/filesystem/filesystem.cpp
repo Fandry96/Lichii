@@ -337,7 +337,9 @@ Result VfsDirectoryServiceWrapper::RollbackDirectory() const {
 
 FileSystemController::FileSystemController(Core::System& system_) : system{system_} {}
 
-FileSystemController::~FileSystemController() = default;
+FileSystemController::~FileSystemController() {
+    Common::SaveVault::WaitForPendingSnapshots();
+}
 
 Result FileSystemController::RegisterProcess(
     ProcessId process_id, ProgramId program_id,
@@ -726,7 +728,7 @@ FileSys::VirtualDir FileSystemController::GetBCATDirectory(u64 title_id) const {
 }
 
 void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool overwrite) {
-    RegisterSaveVaultPreCommitHook();
+    RegisterSaveVaultPostCommitHook();
     if (overwrite) {
         bis_factory = nullptr;
         sdmc_factory = nullptr;
@@ -833,24 +835,32 @@ std::shared_ptr<SessionRequestHandler> CreateFileSystemProxy(
     return std::make_shared<FSP_SRV>(system);
 }
 
-void RegisterSaveVaultPreCommitHook() {
-    FileSys::SetSavePreCommitCallback([](const std::filesystem::path& committed_dir,
-                                         const FileSys::SaveTransactionMeta& meta) {
+void RegisterSaveVaultPostCommitHook() {
+    FileSys::SetSavePostCommitCallback([](const std::filesystem::path& committed_dir,
+                                          const FileSys::SaveTransactionMeta& meta) {
+        if (!Settings::values.enable_save_vault.GetValue()) {
+            return;
+        }
         if (meta.space != FileSys::SaveDataSpaceId::User || meta.program_id == 0) {
             return;
         }
-        std::string scope_id;
-        if (meta.attribute.type == FileSys::SaveDataType::Device) {
-            scope_id = "device";
-        } else if (meta.attribute.type == FileSys::SaveDataType::Account) {
-            scope_id = fmt::format("{:016X}{:016X}", meta.attribute.user_id[1],
-                                   meta.attribute.user_id[0]);
-        } else {
-            return;
+        try {
+            std::string scope_id;
+            if (meta.attribute.type == FileSys::SaveDataType::Device) {
+                scope_id = "device";
+            } else if (meta.attribute.type == FileSys::SaveDataType::Account) {
+                scope_id = fmt::format("{:016X}{:016X}", meta.attribute.user_id[1],
+                                       meta.attribute.user_id[0]);
+            } else {
+                return;
+            }
+            Common::SaveVault::EnqueueAutoSnapshot(Common::SaveVault::DefaultVaultRoot(),
+                                                   meta.program_id, scope_id, committed_dir);
+        } catch (const std::exception& e) {
+            LOG_ERROR(Service_FS, "SaveVault post-commit hook failed: {}", e.what());
+        } catch (...) {
+            LOG_ERROR(Service_FS, "SaveVault post-commit hook failed with unknown exception");
         }
-        (void)Common::SaveVault::CreateSnapshot(
-            Common::SaveVault::DefaultVaultRoot(), meta.program_id, scope_id, committed_dir,
-            Common::SaveVault::Trigger::AutoCommit);
     });
 }
 

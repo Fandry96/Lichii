@@ -954,6 +954,7 @@ struct Values {
                                                    true,
                                                    true};
     Setting<bool> enable_save_journal{linkage, false, "enable_save_journal", Category::System};
+    Setting<bool> enable_save_vault{linkage, false, "enable_save_vault", Category::System};
 
     // Controls
     InputSetting<std::array<PlayerInput, 10>> players;

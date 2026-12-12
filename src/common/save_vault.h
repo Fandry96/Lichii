@@ -68,6 +68,12 @@ struct RestoreResult {
     const std::filesystem::path& live_save_dir, Trigger trigger, std::string_view label = {},
     const SnapshotOptions& options = {});
 
+void EnqueueAutoSnapshot(const std::filesystem::path& vault_root, u64 title_id,
+                         std::string_view scope_id, const std::filesystem::path& live_save_dir,
+                         const SnapshotOptions& options = {});
+
+void WaitForPendingSnapshots();
+
 [[nodiscard]] std::vector<SnapshotMetadata> ListSnapshots(
     const std::filesystem::path& vault_root, u64 title_id, std::string_view scope_id);
 

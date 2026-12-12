@@ -347,3 +347,88 @@ TEST_CASE("SaveVault DiffSnapshotAgainstLive computes added, modified, removed, 
     REQUIRE(diff->removed == 1);
     REQUIRE(diff->bytes_delta == 10);
 }
+
+TEST_CASE("SaveVault handles invalid UTF-8 labels without throwing and skips scan during AutoCommit throttle",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+    WriteBinaryFile(live / "slot.sav", "payload-v1");
+
+    const std::string bad_utf8 = "boss-\xFF\xFE-run";
+    const auto snap = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, bad_utf8,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(snap.has_value());
+
+    REQUIRE(SaveVault::SetSnapshotPinnedAndLabel(vault, TestTitleId, TestScope, snap->id, true,
+                                                 "edited-\x80\xFF-label"));
+    const auto listed = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+    REQUIRE(listed.size() == 1);
+    CHECK(listed.front().pinned);
+    CHECK(listed.front().label.find('\xEF') != std::string::npos);
+
+    // First AutoCommit succeeds; subsequent AutoCommit inside 30s interval returns nullopt
+    // before scanning/hashing live_save_dir.
+    WriteBinaryFile(live / "slot.sav", "payload-v1-auto");
+    const auto auto1 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 30'000,
+                                   .now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(auto1.has_value());
+
+    WriteBinaryFile(live / "slot.sav", "payload-v2");
+    const auto throttled = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 30'000,
+                                   .now_ms_override = BaseEpochMs + 10'000});
+    CHECK_FALSE(throttled.has_value());
+}
+
+TEST_CASE("SaveVault EnqueueAutoSnapshot coalesces and completes asynchronously",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+    const fs::path verify_dir = tmp.root / "verify";
+
+    WriteBinaryFile(live / "save.bin", "async-v1");
+    SaveVault::EnqueueAutoSnapshot(
+        vault, TestTitleId, TestScope, live,
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0, .now_ms_override = BaseEpochMs});
+    SaveVault::WaitForPendingSnapshots();
+
+    auto snaps = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+    REQUIRE(snaps.size() == 1);
+    CHECK(snaps.front().trigger == SaveVault::Trigger::AutoCommit);
+
+    // Keep worker busy on another scope while enqueueing two updates for TestScope
+    // so they coalesce in the queue before execution.
+    const fs::path busy_live = tmp.root / "busy_live";
+    const fs::path live_v2 = tmp.root / "live_v2";
+    const fs::path live_v3 = tmp.root / "live_v3";
+    WriteBinaryFile(busy_live / "big.bin", std::string(512 * 1024, 'Z'));
+    WriteBinaryFile(live_v2 / "save.bin", "async-v2");
+    WriteBinaryFile(live_v3 / "save.bin", "async-v3");
+
+    SaveVault::EnqueueAutoSnapshot(
+        vault, TestTitleId, "00000000000000000000000000000001", busy_live,
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0, .now_ms_override = BaseEpochMs});
+    SaveVault::EnqueueAutoSnapshot(
+        vault, TestTitleId, TestScope, live_v2,
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
+                                   .now_ms_override = BaseEpochMs + 1'000});
+    SaveVault::EnqueueAutoSnapshot(
+        vault, TestTitleId, TestScope, live_v3,
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
+                                   .now_ms_override = BaseEpochMs + 2'000});
+    SaveVault::WaitForPendingSnapshots();
+
+    snaps = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+    REQUIRE(snaps.size() == 2);
+
+    const auto restore =
+        SaveVault::RestoreSnapshot(vault, TestTitleId, TestScope, snaps.front().id, verify_dir);
+    REQUIRE(restore.success);
+    CHECK(ReadBinaryFile(verify_dir / "save.bin") == "async-v3");
+}
