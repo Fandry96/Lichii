@@ -656,12 +656,27 @@ void SaveVaultDialog::RestoreSnapshotById(const std::string& snapshot_id,
         ShowNotice(tr("Restore failed: %1").arg(QString::fromStdString(result.error)), true);
         return;
     }
-    if (result.pre_restore_snapshot.has_value()) {
-        ShowNotice(
-            tr("Snapshot restored. Your previous save was backed up automatically first."), false);
-    } else {
-        ShowNotice(tr("Snapshot restored."), false);
+    QString message = result.pre_restore_snapshot.has_value()
+                          ? tr("Snapshot restored. Your previous save was backed up automatically "
+                               "first.")
+                          : tr("Snapshot restored.");
+    if (result.recovery_dir.has_value()) {
+        message += QStringLiteral(" ") +
+                   tr("Excluded live files were preserved in: %1")
+                       .arg(QString::fromStdString(
+                           Common::FS::PathToUTF8String(*result.recovery_dir)));
     }
+    if (result.retained_previous_dir.has_value()) {
+        message += QStringLiteral(" ") +
+                   tr("Previous save folder was retained at: %1")
+                       .arg(QString::fromStdString(
+                           Common::FS::PathToUTF8String(*result.retained_previous_dir)));
+    }
+    const bool has_warning = !result.warning.empty() || result.retained_previous_dir.has_value();
+    if (!result.warning.empty()) {
+        message += QStringLiteral(" ") + QString::fromStdString(result.warning);
+    }
+    ShowNotice(message, false, has_warning);
     RefreshSnapshots();
 }
 
