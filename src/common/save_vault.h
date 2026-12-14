@@ -3,11 +3,16 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
+#include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "common/common_types.h"
@@ -55,7 +60,44 @@ struct DiffSummary {
 struct RestoreResult {
     bool success = false;
     std::string error;
+    std::string warning;
     std::optional<SnapshotMetadata> pre_restore_snapshot;
+    std::optional<std::filesystem::path> recovery_dir;
+    std::optional<std::filesystem::path> retained_previous_dir;
+};
+
+struct WriteEpoch {
+    std::atomic<u64> generation{0};
+    std::atomic<u32> active_writes{0};
+};
+
+[[nodiscard]] std::shared_ptr<WriteEpoch> GetWriteEpoch(
+    const std::filesystem::path& live_save_dir);
+
+class ScopedWriteEpoch final {
+public:
+    explicit ScopedWriteEpoch(std::shared_ptr<WriteEpoch> epoch) noexcept
+        : epoch_{std::move(epoch)} {
+        if (epoch_) {
+            epoch_->active_writes.fetch_add(1, std::memory_order_acq_rel);
+            epoch_->generation.fetch_add(1, std::memory_order_release);
+        }
+    }
+
+    ~ScopedWriteEpoch() {
+        if (epoch_) {
+            epoch_->generation.fetch_add(1, std::memory_order_release);
+            epoch_->active_writes.fetch_sub(1, std::memory_order_acq_rel);
+        }
+    }
+
+    ScopedWriteEpoch(const ScopedWriteEpoch&) = delete;
+    ScopedWriteEpoch& operator=(const ScopedWriteEpoch&) = delete;
+    ScopedWriteEpoch(ScopedWriteEpoch&&) = delete;
+    ScopedWriteEpoch& operator=(ScopedWriteEpoch&&) = delete;
+
+private:
+    std::shared_ptr<WriteEpoch> epoch_;
 };
 
 [[nodiscard]] std::filesystem::path DefaultVaultRoot();
@@ -72,7 +114,7 @@ void EnqueueAutoSnapshot(const std::filesystem::path& vault_root, u64 title_id,
                          std::string_view scope_id, const std::filesystem::path& live_save_dir,
                          const SnapshotOptions& options = {});
 
-void WaitForPendingSnapshots();
+bool WaitForPendingSnapshots(std::optional<std::chrono::milliseconds> timeout = std::nullopt);
 
 [[nodiscard]] std::vector<SnapshotMetadata> ListSnapshots(
     const std::filesystem::path& vault_root, u64 title_id, std::string_view scope_id);
@@ -99,6 +141,8 @@ bool DeleteSnapshot(const std::filesystem::path& vault_root, u64 title_id,
 
 namespace Detail {
 void SetWorkerPausedForTest(bool paused);
+void SetPreVerifyHookForTest(std::function<void()> hook);
+void SetPostSwapHookForTest(std::function<void()> hook);
 } // namespace Detail
 
 } // namespace Common::SaveVault

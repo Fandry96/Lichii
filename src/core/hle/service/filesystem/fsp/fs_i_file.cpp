@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <utility>
+
 #include "common/nx2_activity.h"
 #include "core/file_sys/errors.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -11,8 +13,10 @@
 
 namespace Service::FileSystem {
 
-IFile::IFile(Core::System& system_, FileSys::VirtualFile file_)
-    : ServiceFramework{system_, "IFile"}, backend{std::make_unique<FileSys::Fsa::IFile>(file_)} {
+IFile::IFile(Core::System& system_, FileSys::VirtualFile file_,
+             std::shared_ptr<Common::SaveVault::WriteEpoch> write_epoch_)
+    : ServiceFramework{system_, "IFile"}, backend{std::make_unique<FileSys::Fsa::IFile>(file_)},
+      write_epoch{std::move(write_epoch_)} {
     // clang-format off
     static const FunctionInfo functions[] = {
         {0, D<&IFile::Read>, "Read"},
@@ -53,6 +57,8 @@ Result IFile::Write(
               size);
 
     R_UNLESS(size >= 0 && static_cast<u64>(size) <= buffer.size(), FileSys::ResultInvalidSize);
+
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->Write(offset, buffer.data(), size, option));
 }
 
@@ -65,6 +71,7 @@ Result IFile::Flush() {
 Result IFile::SetSize(s64 size) {
     LOG_DEBUG(Service_FS, "called, size={}", size);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->SetSize(size));
 }
 

@@ -16,10 +16,12 @@
 namespace Service::FileSystem {
 
 IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
-                         bool is_save_data, std::function<void()> on_commit_)
+                         bool is_save_data, std::function<void()> on_commit_,
+                         std::shared_ptr<Common::SaveVault::WriteEpoch> write_epoch_)
     : ServiceFramework{system_, "IFileSystem"},
       backend{std::make_unique<FileSys::Fsa::IFileSystem>(dir_, is_save_data)},
-      size_getter{std::move(size_getter_)}, on_commit{std::move(on_commit_)} {
+      size_getter{std::move(size_getter_)}, on_commit{std::move(on_commit_)},
+      write_epoch{std::move(write_epoch_)} {
     static const FunctionInfo functions[] = {
         {0, D<&IFileSystem::CreateFile>, "CreateFile"},
         {1, D<&IFileSystem::DeleteFile>, "DeleteFile"},
@@ -47,6 +49,7 @@ Result IFileSystem::CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_H
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file={}, option={:#x}, size={:#08x}", path->str, option, size);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->CreateFile(FileSys::Path(path->str), size));
 }
 
@@ -54,6 +57,7 @@ Result IFileSystem::DeleteFile(const InLargeData<FileSys::Sf::Path, BufferAttr_H
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file={}", path->str);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->DeleteFile(FileSys::Path(path->str)));
 }
 
@@ -62,6 +66,7 @@ Result IFileSystem::CreateDirectory(
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->CreateDirectory(FileSys::Path(path->str)));
 }
 
@@ -70,6 +75,7 @@ Result IFileSystem::DeleteDirectory(
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->DeleteDirectory(FileSys::Path(path->str)));
 }
 
@@ -78,6 +84,7 @@ Result IFileSystem::DeleteDirectoryRecursively(
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory={}", path->str);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->DeleteDirectoryRecursively(FileSys::Path(path->str)));
 }
 
@@ -86,6 +93,7 @@ Result IFileSystem::CleanDirectoryRecursively(
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. Directory: {}", path->str);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->CleanDirectoryRecursively(FileSys::Path(path->str)));
 }
 
@@ -96,6 +104,7 @@ Result IFileSystem::RenameFile(
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*new_path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file '{}' to file '{}'", old_path->str, new_path->str);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->RenameFile(FileSys::Path(old_path->str), FileSys::Path(new_path->str)));
 }
 
@@ -106,6 +115,7 @@ Result IFileSystem::RenameDirectory(
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*new_path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. directory '{}' to directory '{}'", old_path->str, new_path->str);
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->RenameDirectory(FileSys::Path(old_path->str), FileSys::Path(new_path->str)));
 }
 
@@ -119,7 +129,7 @@ Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
     R_TRY(backend->OpenFile(&vfs_file, FileSys::Path(path->str),
                             static_cast<FileSys::OpenMode>(mode)));
 
-    *out_interface = std::make_shared<IFile>(system, vfs_file);
+    *out_interface = std::make_shared<IFile>(system, vfs_file, write_epoch);
     R_SUCCEED();
 }
 
@@ -152,7 +162,10 @@ Result IFileSystem::GetEntryType(
 
 Result IFileSystem::Commit() {
     LOG_DEBUG(Service_FS, "called");
-    R_TRY(backend->Commit());
+    {
+        const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
+        R_TRY(backend->Commit());
+    }
     if (on_commit) {
         on_commit();
     }

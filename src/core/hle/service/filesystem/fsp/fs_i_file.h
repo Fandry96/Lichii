@@ -5,6 +5,9 @@
 
 #pragma once
 
+#include <memory>
+
+#include "common/save_vault.h"
 #include "core/file_sys/fsa/fs_i_file.h"
 #include "core/hle/service/cmif_types.h"
 #include "core/hle/service/filesystem/filesystem.h"
@@ -14,10 +17,12 @@ namespace Service::FileSystem {
 
 class IFile final : public ServiceFramework<IFile> {
 public:
-    explicit IFile(Core::System& system_, FileSys::VirtualFile file_);
+    explicit IFile(Core::System& system_, FileSys::VirtualFile file_,
+                   std::shared_ptr<Common::SaveVault::WriteEpoch> write_epoch_ = {});
 
 private:
     std::unique_ptr<FileSys::Fsa::IFile> backend;
+    std::shared_ptr<Common::SaveVault::WriteEpoch> write_epoch;
 
     Result Read(FileSys::ReadOption option, Out<s64> out_size, s64 offset,
                 const OutBuffer<BufferAttr_HipcMapAlias | BufferAttr_HipcMapTransferAllowsNonSecure>
