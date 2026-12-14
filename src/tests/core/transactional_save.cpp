@@ -9,6 +9,10 @@
 #include <string_view>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#endif
+
 #include <catch2/catch_test_macros.hpp>
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
@@ -280,7 +284,7 @@ TEST_CASE("SaveDataController opt-in setting and Account/Device/NoJournal/System
     FileSys::VirtualDir disabled_dir{};
     REQUIRE(controller.CreateSaveData(&disabled_dir, FileSys::SaveDataSpaceId::User, attr) ==
             ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(disabled_dir) == nullptr);
+    CHECK_FALSE(disabled_dir->SupportsTwoPhaseCommit());
 
     // 2. When enabled, wrap ONLY Account and Device (not System/Cache/Temp or NoJournal).
     Settings::values.enable_save_journal.SetValue(true);
@@ -288,48 +292,51 @@ TEST_CASE("SaveDataController opt-in setting and Account/Device/NoJournal/System
     FileSys::VirtualDir account_dir{};
     REQUIRE(controller.CreateSaveData(&account_dir, FileSys::SaveDataSpaceId::User, attr) ==
             ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(account_dir) != nullptr);
+    CHECK(account_dir->SupportsTwoPhaseCommit());
 
     attr.type = FileSys::SaveDataType::Device;
     FileSys::VirtualDir device_dir{};
     REQUIRE(controller.CreateSaveData(&device_dir, FileSys::SaveDataSpaceId::User, attr) ==
             ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(device_dir) != nullptr);
+    CHECK(device_dir->SupportsTwoPhaseCommit());
 
-    // NoJournal Account save is not wrapped on create or reopen.
+    // NoJournal Account save is not wrapped on create, EnsureSaveData (PreserveExisting), or reopen.
     FileSys::SaveDataAttribute no_journal_attr{};
     no_journal_attr.program_id = 0x0100000000099999ULL;
     no_journal_attr.type = FileSys::SaveDataType::Account;
     FileSys::VirtualDir no_journal_create{};
-    REQUIRE(controller.CreateSaveData(&no_journal_create, FileSys::SaveDataSpaceId::User,
-                                      no_journal_attr, true) == ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(no_journal_create) ==
-          nullptr);
+    REQUIRE(controller.CreateSaveData(
+                &no_journal_create, FileSys::SaveDataSpaceId::User, no_journal_attr,
+                Service::FileSystem::SaveDataController::JournalMode::NoJournal) == ResultSuccess);
+    CHECK_FALSE(no_journal_create->SupportsTwoPhaseCommit());
+    FileSys::VirtualDir ensure_save_dir{};
+    REQUIRE(controller.CreateSaveData(&ensure_save_dir, FileSys::SaveDataSpaceId::User,
+                                      no_journal_attr) == ResultSuccess);
+    CHECK_FALSE(ensure_save_dir->SupportsTwoPhaseCommit());
     FileSys::VirtualDir no_journal_open{};
     REQUIRE(controller.OpenSaveData(&no_journal_open, FileSys::SaveDataSpaceId::User,
                                     no_journal_attr) == ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(no_journal_open) ==
-          nullptr);
+    CHECK_FALSE(no_journal_open->SupportsTwoPhaseCommit());
 
     attr.type = FileSys::SaveDataType::System;
     attr.system_save_data_id = 0x8000000000000010ULL;
     FileSys::VirtualDir system_dir{};
     REQUIRE(controller.CreateSaveData(&system_dir, FileSys::SaveDataSpaceId::System, attr) ==
             ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(system_dir) == nullptr);
+    CHECK_FALSE(system_dir->SupportsTwoPhaseCommit());
 
     attr.system_save_data_id = 0;
     attr.type = FileSys::SaveDataType::Cache;
     FileSys::VirtualDir cache_dir{};
     REQUIRE(controller.CreateSaveData(&cache_dir, FileSys::SaveDataSpaceId::User, attr) ==
             ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(cache_dir) == nullptr);
+    CHECK_FALSE(cache_dir->SupportsTwoPhaseCommit());
 
     attr.type = FileSys::SaveDataType::Temporary;
     FileSys::VirtualDir temp_dir{};
     REQUIRE(controller.CreateSaveData(&temp_dir, FileSys::SaveDataSpaceId::Temporary, attr) ==
             ResultSuccess);
-    CHECK(std::dynamic_pointer_cast<FileSys::TransactionalSaveDirectory>(temp_dir) == nullptr);
+    CHECK_FALSE(temp_dir->SupportsTwoPhaseCommit());
 }
 
 TEST_CASE("TransactionalSaveDirectory uses per-file COW without copying untouched files",
@@ -392,7 +399,8 @@ TEST_CASE("TransactionalSaveDirectory tolerates external read locks on untouched
         CHECK(ReadHostFile(live_dir / "slot.bin") == "slot-v2");
     }
 
-    // 2. External read lock on slot.bin itself fails Commit() safely without partial corruption.
+    // 2. On Windows, an external read handle on slot.bin prevents replacement and triggers rollback.
+#ifdef _WIN32
     {
         Common::FS::IOFile target_lock{live_dir / "slot.bin", Common::FS::FileAccessMode::Read};
         REQUIRE(target_lock.IsOpen());
@@ -404,7 +412,317 @@ TEST_CASE("TransactionalSaveDirectory tolerates external read locks on untouched
         CHECK(fsa.Commit() != ResultSuccess);
         CHECK(ReadHostFile(live_dir / "slot.bin") == "slot-v2");
         CHECK_FALSE(std::filesystem::exists(live_dir / "new.bin"));
+        REQUIRE(fsa.Rollback() == ResultSuccess);
+    }
+#endif
+
+    // 3. Portable partial-commit rollback: fail publishing the second file after the first succeeds.
+    {
+        WriteVfsFile(tx->GetFile("slot.bin"), "slot-v3-partial");
+        auto added = tx->CreateFile("z_new.bin");
+        WriteVfsFile(added, "orphan-new");
+
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view rel) {
+                return point == FileSys::SaveJournalFaultPoint::PublishReplace &&
+                       rel == "z_new.bin";
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        CHECK(fsa.Commit() != ResultSuccess);
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "slot-v2");
+        CHECK_FALSE(std::filesystem::exists(live_dir / "z_new.bin"));
     }
 
     REQUIRE(fsa.Rollback() == ResultSuccess);
+}
+
+TEST_CASE("TransactionalSaveDirectory recovers file-to-directory replacement and retains journal on restore failure",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-file-to-dir"};
+    const auto live_dir = temp / "0100000000070000";
+    const auto journal_dir = temp / ".lichii_save_journal";
+    const auto prev_dir = journal_dir / "0100000000070000.prev";
+    const auto committing = journal_dir / "0100000000070000.committing";
+
+    WriteHostFile(live_dir / "slot", "committed-slot-bytes");
+
+    // 1. Interrupted prepare where committed file `slot` was replaced by empty directory `slot`.
+    {
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        REQUIRE(tx->DeleteFile("slot"));
+        REQUIRE(tx->CreateSubdirectory("slot") != nullptr);
+        REQUIRE(tx->PrepareCommit(101) == ResultSuccess);
+        REQUIRE(std::filesystem::is_directory(live_dir / "slot"));
+        REQUIRE(std::filesystem::exists(committing));
+        REQUIRE(std::filesystem::exists(prev_dir / "slot"));
+    }
+
+    // Reopen simulates crash recovery after PrepareCommit without FinalizeCommit.
+    {
+        auto recovered = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK_FALSE(recovered->HasRecoveryFailed());
+        CHECK(std::filesystem::is_regular_file(live_dir / "slot"));
+        CHECK(ReadHostFile(live_dir / "slot") == "committed-slot-bytes");
+        CHECK(ReadVfsFile(recovered->GetFile("slot")) == "committed-slot-bytes");
+        CHECK_FALSE(std::filesystem::exists(committing));
+        CHECK_FALSE(std::filesystem::exists(prev_dir));
+    }
+
+    // 2. Restore failure retains journal (.committing + .prev), and next reopen completes recovery.
+    {
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        REQUIRE(tx->DeleteFile("slot"));
+        auto dir = tx->CreateSubdirectory("slot");
+        REQUIRE(dir != nullptr);
+        WriteVfsFile(dir->CreateFile("child.dat"), "staged-child");
+        REQUIRE(tx->PrepareCommit(102) == ResultSuccess);
+    }
+
+    {
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view rel) {
+                return point == FileSys::SaveJournalFaultPoint::RestoreReplace && rel == "slot";
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        auto failed_recover = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK(failed_recover->HasRecoveryFailed());
+        CHECK(std::filesystem::exists(committing));
+        CHECK(std::filesystem::exists(prev_dir / "slot"));
+        CHECK(failed_recover->CommitDirectory() != ResultSuccess);
+    }
+
+    // Clearing fault and reopening finishes restoring `slot` and cleans up the journal.
+    auto retry_recover = FileSys::TransactionalSaveDirectory::Create(live_dir);
+    CHECK_FALSE(retry_recover->HasRecoveryFailed());
+    CHECK(std::filesystem::is_regular_file(live_dir / "slot"));
+    CHECK(ReadHostFile(live_dir / "slot") == "committed-slot-bytes");
+    CHECK_FALSE(std::filesystem::exists(committing));
+    CHECK_FALSE(std::filesystem::exists(prev_dir));
+}
+
+TEST_CASE("TransactionalSaveDirectory reverts file-to-directory replacement and propagates revert/finalize failures",
+          "[core][vfs]") {
+    ScopedSystemTestContext ctx;
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+
+    const auto save1_dir = ctx.Directory() / "save_f2d";
+    const auto journal_dir = ctx.Directory() / ".lichii_save_journal";
+    const auto prev_dir = journal_dir / "save_f2d.prev";
+    const auto committing = journal_dir / "save_f2d.committing";
+    WriteHostFile(save1_dir / "slot", "slot-original");
+
+    auto tx1 = FileSys::TransactionalSaveDirectory::Create(save1_dir);
+    REQUIRE(tx1->DeleteFile("slot"));
+    REQUIRE(tx1->CreateSubdirectory("slot") != nullptr);
+
+    const Service::FileSystem::SizeGetter zero_sizes{[] { return 0ULL; }, [] { return 0ULL; }};
+    auto fs1 = std::make_shared<Service::FileSystem::IFileSystem>(system, tx1, zero_sizes, true);
+    auto failing_fs = std::make_shared<Service::FileSystem::IFileSystem>(
+        system, std::make_shared<FailingCommitDirectory>(), zero_sizes, true);
+
+    Service::FileSystem::IMultiCommitManager manager{system};
+
+    // 1. Failing revert preserves journal and propagates failure; retry succeeds.
+    {
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view rel) {
+                return point == FileSys::SaveJournalFaultPoint::RestoreReplace && rel == "slot";
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        REQUIRE(manager.Add(fs1) == ResultSuccess);
+        REQUIRE(manager.Add(failing_fs) == ResultSuccess);
+        CHECK(manager.Commit() != ResultSuccess);
+        CHECK(std::filesystem::exists(committing));
+        CHECK(std::filesystem::exists(prev_dir / "slot"));
+    }
+
+    // Retry Commit after clearing fault restores `slot` from retained .prev before committing new state.
+    REQUIRE(manager.Add(fs1) == ResultSuccess);
+    REQUIRE(manager.Commit() == ResultSuccess);
+    CHECK(std::filesystem::is_directory(save1_dir / "slot"));
+
+    // 2. Finalize failure on RemoveCommitMarker retains .prev and skips PostCommitCallback.
+    WriteHostFile(save1_dir / "final.bin", "v1");
+    auto tx2 = FileSys::TransactionalSaveDirectory::Create(save1_dir);
+    WriteVfsFile(tx2->GetFile("final.bin"), "v2");
+    bool callback_fired = false;
+    FileSys::SetSavePostCommitCallback(
+        [&](const std::filesystem::path&, const FileSys::SaveTransactionMeta&) {
+            callback_fired = true;
+        });
+    FileSys::SetSaveJournalFaultHookForTest(
+        [](FileSys::SaveJournalFaultPoint point, std::string_view) {
+            return point == FileSys::SaveJournalFaultPoint::RemoveCommitMarker;
+        });
+    SCOPE_EXIT {
+        FileSys::SetSavePostCommitCallback(nullptr);
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+    };
+
+    CHECK(tx2->CommitDirectory() != ResultSuccess);
+    CHECK_FALSE(callback_fired);
+    CHECK(std::filesystem::exists(committing));
+    CHECK(std::filesystem::exists(prev_dir / "final.bin"));
+    CHECK(tx2->IsDirty());
+}
+
+TEST_CASE("TransactionalSaveDirectory preserves tombstones, freezes prepared mutations, and enforces commit ownership",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-tombstones-owner"};
+    const auto live_dir = temp / "0100000000080000";
+    WriteHostFile(live_dir / "file_slot", "file-v1");
+    WriteHostFile(live_dir / "dir_slot" / "nested.bin", "dir-v1");
+    WriteHostFile(live_dir / "data.bin", "v1");
+
+    auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+
+    // File -> Delete -> CreateDir -> DeleteDir must NOT resurrect live `file_slot`.
+    REQUIRE(tx->DeleteFile("file_slot"));
+    REQUIRE(tx->CreateSubdirectory("file_slot") != nullptr);
+    REQUIRE(tx->DeleteSubdirectory("file_slot"));
+    CHECK(tx->GetFile("file_slot") == nullptr);
+    CHECK(tx->GetSubdirectory("file_slot") == nullptr);
+
+    // Dir -> Delete -> CreateFile -> DeleteFile must NOT resurrect live `dir_slot`.
+    REQUIRE(tx->DeleteSubdirectoryRecursive("dir_slot"));
+    REQUIRE(tx->CreateFile("dir_slot") != nullptr);
+    REQUIRE(tx->DeleteFile("dir_slot"));
+    CHECK(tx->GetFile("dir_slot") == nullptr);
+    CHECK(tx->GetSubdirectory("dir_slot") == nullptr);
+
+    // Prepare with owner 42: reject mutations and reject direct CommitDirectory or wrong-owner Finalize.
+    auto data_file = tx->GetFile("data.bin");
+    WriteVfsFile(data_file, "v2");
+    REQUIRE(tx->PrepareCommit(42) == ResultSuccess);
+
+    const u8 extra = '!';
+    CHECK(data_file->Write(&extra, 1, 0) == 0);
+    CHECK(tx->CreateFile("blocked.bin") == nullptr);
+    CHECK(tx->CommitDirectory() != ResultSuccess);
+    CHECK(tx->FinalizeCommit(99) != ResultSuccess);
+    CHECK_FALSE(tx->RevertPreparedCommit(99));
+
+    REQUIRE(tx->FinalizeCommit(42) == ResultSuccess);
+    CHECK(ReadHostFile(live_dir / "data.bin") == "v2");
+    CHECK_FALSE(std::filesystem::exists(live_dir / "file_slot"));
+    CHECK_FALSE(std::filesystem::exists(live_dir / "dir_slot"));
+}
+
+TEST_CASE("IMultiCommitManager shared decision recovers both saves consistently", "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-multi-decision"};
+    const auto save_a = temp / "save_a";
+    const auto save_b = temp / "save_b";
+    WriteHostFile(save_a / "a.bin", "a-v1");
+    WriteHostFile(save_b / "b.bin", "b-v1");
+
+    {
+        auto tx_a = FileSys::TransactionalSaveDirectory::Create(save_a);
+        auto tx_b = FileSys::TransactionalSaveDirectory::Create(save_b);
+        WriteVfsFile(tx_a->GetFile("a.bin"), "a-v2");
+        WriteVfsFile(tx_b->GetFile("b.bin"), "b-v2");
+
+        const u64 tx_id = 777;
+        const auto decision = tx_a->GetCommitDecisionPath(tx_id);
+        REQUIRE(tx_a->PrepareCommit(tx_id, decision) == ResultSuccess);
+        REQUIRE(tx_b->PrepareCommit(tx_id, decision) == ResultSuccess);
+        REQUIRE(tx_a->RecordCommitDecision(
+                    tx_id, {tx_a->GetCommitMarkerPath(), tx_b->GetCommitMarkerPath()}) ==
+                ResultSuccess);
+        // Simulate crash after finalizing save_a but before finalizing save_b.
+        REQUIRE(tx_a->FinalizeCommit(tx_id) == ResultSuccess);
+    }
+
+    auto reopened_a = FileSys::TransactionalSaveDirectory::Create(save_a);
+    auto reopened_b = FileSys::TransactionalSaveDirectory::Create(save_b);
+    CHECK(ReadHostFile(save_a / "a.bin") == "a-v2");
+    CHECK(ReadHostFile(save_b / "b.bin") == "b-v2");
+    CHECK(ReadVfsFile(reopened_b->GetFile("b.bin")) == "b-v2");
+}
+
+TEST_CASE("SaveDataController recovers pending journal even when save journaling is disabled",
+          "[core][vfs]") {
+    ScopedSystemTestContext ctx;
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+    FileSys::RealVfsFilesystem real;
+    const auto save_root = real.OpenDirectory(FS::PathToUTF8String(ctx.Directory() / "saves"),
+                                              FileSys::OpenMode::ReadWrite);
+    auto factory = std::make_shared<FileSys::SaveDataFactory>(system, 0x0100000000010000ULL,
+                                                              save_root);
+    Service::FileSystem::SaveDataController controller{system, factory};
+
+    const bool prev_enable = Settings::values.enable_save_journal.GetValue();
+    SCOPE_EXIT {
+        Settings::values.enable_save_journal.SetValue(prev_enable);
+    };
+
+    Settings::values.enable_save_journal.SetValue(true);
+    FileSys::SaveDataAttribute attr{};
+    attr.program_id = 0x0100000000010000ULL;
+    attr.type = FileSys::SaveDataType::Account;
+    FileSys::VirtualDir dir{};
+    REQUIRE(controller.CreateSaveData(&dir, FileSys::SaveDataSpaceId::User, attr) == ResultSuccess);
+    WriteVfsFile(dir->CreateFile("slot.bin"), "v1");
+    REQUIRE(dir->CommitDirectory() == ResultSuccess);
+    WriteVfsFile(dir->GetFile("slot.bin"), "v2-interrupted");
+    REQUIRE(dir->PrepareCommit(505) == ResultSuccess);
+    dir.reset();
+
+    // Disable journaling before reopening: pending recovery must still restore v1!
+    Settings::values.enable_save_journal.SetValue(false);
+    FileSys::VirtualDir reopened{};
+    REQUIRE(controller.OpenSaveData(&reopened, FileSys::SaveDataSpaceId::User, attr) ==
+            ResultSuccess);
+    CHECK_FALSE(reopened->SupportsTwoPhaseCommit());
+    CHECK(ReadVfsFile(reopened->GetFile("slot.bin")) == "v1");
+}
+
+TEST_CASE("RealVfsDirectory RenameSubdirectory keeps open file handles readable and handles non-canonical paths",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-real-rename"};
+    FileSys::RealVfsFilesystem real;
+    const auto root_path = temp / "root";
+    WriteHostFile(root_path / "a" / "f.bin", "hello-rename");
+
+    auto root = real.OpenDirectory(FS::PathToUTF8String(root_path), FileSys::OpenMode::ReadWrite);
+    REQUIRE(root != nullptr);
+    auto file = root->GetFileRelative("a/f.bin");
+    REQUIRE(file != nullptr);
+    CHECK(ReadVfsFile(file) == "hello-rename");
+
+    REQUIRE(root->RenameSubdirectory("a", "b"));
+    CHECK(ReadVfsFile(file) == "hello-rename");
+
+    // Non-canonical backing_vfs path (dot component, plus 8.3 short path on Windows).
+    const auto live_dir = temp / "0100000000090000";
+    WriteHostFile(live_dir / "main.bin", "v1");
+    std::filesystem::path alt_path = temp.Path() / "." / "0100000000090000" / "main.bin";
+#ifdef _WIN32
+    const auto wpath = (live_dir / "main.bin").native();
+    const DWORD needed = GetShortPathNameW(wpath.c_str(), nullptr, 0);
+    if (needed > 0) {
+        std::wstring short_buf(needed, L'\0');
+        const DWORD len = GetShortPathNameW(wpath.c_str(), short_buf.data(), needed);
+        if (len > 0) {
+            short_buf.resize(len);
+            alt_path = std::filesystem::path{short_buf};
+        }
+    }
+#endif
+    auto ext_reader = real.OpenFile(FS::PathToUTF8String(alt_path));
+    REQUIRE(ext_reader != nullptr);
+    CHECK(ReadVfsFile(ext_reader) == "v1");
+
+    auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir, &real);
+    WriteVfsFile(tx->GetFile("main.bin"), "v2");
+    REQUIRE(tx->CommitDirectory() == ResultSuccess);
+    CHECK(ReadHostFile(live_dir / "main.bin") == "v2");
 }

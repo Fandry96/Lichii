@@ -75,42 +75,54 @@ bool IsNoJournalByNacp(Core::System& system, u64 program_id) {
            nacp->GetDefaultJournalSaveSize() == 0;
 }
 
-FileSys::VirtualDir WrapSaveDirectoryIfReal(Core::System& system, FileSys::VirtualDir dir,
-                                            const FileSys::SaveDataFactory& factory,
-                                            FileSys::SaveDataSpaceId space,
-                                            const FileSys::SaveDataAttribute& attribute,
-                                            bool no_journal) {
+Result WrapSaveDirectoryIfReal(Core::System& system, FileSys::VirtualDir* out_save_data,
+                               FileSys::VirtualDir dir,
+                               const FileSys::SaveDataFactory& factory,
+                               FileSys::SaveDataSpaceId space,
+                               const FileSys::SaveDataAttribute& attribute, bool force_no_journal) {
     if (dir == nullptr || !ShouldWrapSaveData(attribute.type)) {
-        return dir;
+        *out_save_data = std::move(dir);
+        return ResultSuccess;
     }
-    if (!Settings::values.enable_save_journal.GetValue()) {
-        return dir;
-    }
-    if (no_journal) {
-        return dir;
-    }
-    auto* real_dir = dynamic_cast<FileSys::RealVfsDirectory*>(dir.get());
+    auto* real_dir = dir->AsRealDirectory();
     if (real_dir == nullptr) {
-        return dir;
+        *out_save_data = std::move(dir);
+        return ResultSuccess;
     }
+
+    const auto live_dir = std::filesystem::path{Common::FS::ToU8String(real_dir->GetFullPath())};
     std::error_code ec;
-    if (std::filesystem::exists(GetNoJournalMarkerPath(*real_dir), ec)) {
-        return dir;
-    }
+    const bool has_no_journal_marker =
+        std::filesystem::exists(GetNoJournalMarkerPath(*real_dir), ec);
     const u64 resolved_program_id =
         attribute.program_id != 0 ? attribute.program_id : factory.GetProgramId();
-    if (IsNoJournalByNacp(system, resolved_program_id)) {
-        return dir;
+    const bool can_wrap = Settings::values.enable_save_journal.GetValue() && !force_no_journal &&
+                          !has_no_journal_marker &&
+                          !IsNoJournalByNacp(system, resolved_program_id);
+
+    if (!can_wrap) {
+        // Recover any interrupted journal even when journaling is currently disabled or opted out.
+        if (!FileSys::TransactionalSaveDirectory::RecoverPendingJournal(
+                live_dir, &real_dir->GetFilesystem())) {
+            return ResultUnknown;
+        }
+        *out_save_data = std::move(dir);
+        return ResultSuccess;
     }
+
     const FileSys::SaveTransactionMeta meta{
         .program_id = resolved_program_id,
         .space = space,
         .attribute = attribute,
     };
-    return FileSys::TransactionalSaveDirectory::Create(
-        std::filesystem::path{Common::FS::ToU8String(real_dir->GetFullPath())},
-        &real_dir->GetFilesystem(), meta,
+    auto wrapped = FileSys::TransactionalSaveDirectory::Create(
+        live_dir, &real_dir->GetFilesystem(), meta,
         dir->IsWritable() ? FileSys::OpenMode::ReadWrite : FileSys::OpenMode::Read);
+    if (wrapped->HasRecoveryFailed()) {
+        return ResultUnknown;
+    }
+    *out_save_data = std::move(wrapped);
+    return ResultSuccess;
 }
 
 } // namespace
@@ -123,7 +135,7 @@ SaveDataController::~SaveDataController() = default;
 Result SaveDataController::CreateSaveData(FileSys::VirtualDir* out_save_data,
                                           FileSys::SaveDataSpaceId space,
                                           const FileSys::SaveDataAttribute& attribute,
-                                          bool no_journal) {
+                                          JournalMode journal_mode) {
     LOG_TRACE(Service_FS, "Creating Save Data for space_id={:01X}, save_struct={}", space,
               attribute.DebugInfo());
 
@@ -132,28 +144,34 @@ Result SaveDataController::CreateSaveData(FileSys::VirtualDir* out_save_data,
         return FileSys::ResultTargetNotFound;
     }
 
-    if (auto* real_dir = dynamic_cast<FileSys::RealVfsDirectory*>(save_data.get());
-        real_dir != nullptr) {
+    if (auto* real_dir = save_data->AsRealDirectory(); real_dir != nullptr) {
         const auto marker_path = GetNoJournalMarkerPath(*real_dir);
         std::error_code ec;
-        if (no_journal) {
-            if (Common::FS::CreateDirs(marker_path.parent_path())) {
-                Common::FS::IOFile marker{marker_path, Common::FS::FileAccessMode::Write};
-                if (marker.IsOpen()) {
-                    void(marker.Close());
-                }
+        if (journal_mode == JournalMode::NoJournal) {
+            if (!Common::FS::CreateDirs(marker_path.parent_path())) {
+                return ResultUnknown;
             }
-        } else {
-            std::filesystem::remove(marker_path, ec);
-            if (std::filesystem::is_empty(marker_path.parent_path(), ec)) {
+            Common::FS::IOFile marker{marker_path, Common::FS::FileAccessMode::Write};
+            if (!marker.IsOpen() || !marker.Close()) {
+                return ResultUnknown;
+            }
+        } else if (journal_mode == JournalMode::Enabled) {
+            if (std::filesystem::exists(marker_path, ec)) {
+                if (!std::filesystem::remove(marker_path, ec) || ec) {
+                    return ResultUnknown;
+                }
+            } else if (ec) {
+                return ResultUnknown;
+            }
+            if (std::filesystem::exists(marker_path.parent_path(), ec) &&
+                std::filesystem::is_empty(marker_path.parent_path(), ec)) {
                 std::filesystem::remove(marker_path.parent_path(), ec);
             }
         }
     }
 
-    *out_save_data =
-        WrapSaveDirectoryIfReal(system, std::move(save_data), *factory, space, attribute, no_journal);
-    return ResultSuccess;
+    return WrapSaveDirectoryIfReal(system, out_save_data, std::move(save_data), *factory, space,
+                                   attribute, journal_mode == JournalMode::NoJournal);
 }
 
 Result SaveDataController::OpenSaveData(FileSys::VirtualDir* out_save_data,
@@ -164,9 +182,8 @@ Result SaveDataController::OpenSaveData(FileSys::VirtualDir* out_save_data,
         return FileSys::ResultTargetNotFound;
     }
 
-    *out_save_data =
-        WrapSaveDirectoryIfReal(system, std::move(save_data), *factory, space, attribute, false);
-    return ResultSuccess;
+    return WrapSaveDirectoryIfReal(system, out_save_data, std::move(save_data), *factory, space,
+                                   attribute, false);
 }
 
 Result SaveDataController::OpenSaveDataSpace(FileSys::VirtualDir* out_save_data_space,

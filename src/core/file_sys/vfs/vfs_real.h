@@ -91,6 +91,9 @@ public:
     // Closes every open FileReference under dir_path. Returns false if any closed reference
     // encountered a pending writeback error.
     bool CloseFilesUnderPath(std::string_view dir_path);
+    void RegisterWritebackObserver(std::string_view dir_path,
+                                   std::shared_ptr<std::atomic_bool> failed);
+    bool RenameDirectory(std::string_view old_path, std::string_view new_path);
     bool DeleteFile(std::string_view path) override;
     VirtualDir OpenDirectory(std::string_view path, OpenMode perms = OpenMode::Read) override;
     VirtualDir CreateDirectory(std::string_view path,
@@ -123,6 +126,9 @@ private:
     static void CloseCachedReferenceLocked(RealVfsSharedState& state,
                                            std::unique_lock<std::mutex>& lk,
                                            const std::string& path);
+    static bool CloseFilesUnderPathLocked(RealVfsSharedState& state,
+                                          std::unique_lock<std::mutex>& lk,
+                                          std::string_view dir_path);
     static void CloseReferenceLocked(RealVfsSharedState& state, FileReference& reference);
     static void CloseFileLocked(RealVfsSharedState& state, FileReference& reference);
     static void EvictSingleReferenceLocked(RealVfsSharedState& state);
@@ -196,6 +202,10 @@ public:
 
     RealVfsFilesystem& GetFilesystem() const {
         return base;
+    }
+
+    RealVfsDirectory* AsRealDirectory() override {
+        return this;
     }
 
 private:

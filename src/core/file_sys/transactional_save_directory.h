@@ -31,6 +31,18 @@ using PostCommitCallback =
 
 void SetSavePostCommitCallback(PostCommitCallback cb);
 
+enum class SaveJournalFaultPoint {
+    PublishStageCopy,
+    PublishReplace,
+    RestoreReplace,
+    RemoveCommitMarker,
+};
+
+using SaveJournalFaultHook =
+    std::function<bool(SaveJournalFaultPoint point, std::string_view rel_path)>;
+
+void SetSaveJournalFaultHookForTest(SaveJournalFaultHook hook);
+
 class TransactionalSaveDirectory final : public VfsDirectory {
 public:
     struct TransactionState;
@@ -38,6 +50,8 @@ public:
     static std::shared_ptr<TransactionalSaveDirectory> Create(
         const std::filesystem::path& live_dir, RealVfsFilesystem* backing_vfs = nullptr,
         SaveTransactionMeta meta = {}, OpenMode perms = OpenMode::ReadWrite);
+    static bool RecoverPendingJournal(const std::filesystem::path& live_dir,
+                                      RealVfsFilesystem* backing_vfs = nullptr);
 
     TransactionalSaveDirectory(std::shared_ptr<TransactionState> state_, std::string rel_path_,
                                OpenMode perms_);
@@ -74,12 +88,21 @@ public:
     Result RollbackDirectory() override;
 
     // Two-phase commit hooks used by IMultiCommitManager.
-    Result PrepareCommit();
-    void FinalizeCommit();
-    void RevertPreparedCommit();
+    bool SupportsTwoPhaseCommit() const override {
+        return true;
+    }
+    Result PrepareCommit(u64 owner_id = 0, std::string_view decision_path = {}) override;
+    Result FinalizeCommit(u64 owner_id = 0) override;
+    bool RevertPreparedCommit(u64 owner_id = 0) override;
+    std::string GetCommitDecisionPath(u64 owner_id) const override;
+    std::string GetCommitMarkerPath() const override;
+    Result RecordCommitDecision(u64 owner_id,
+                                const std::vector<std::string>& marker_paths) override;
+    void ClearCommitDecision(u64 owner_id) override;
 
     const std::filesystem::path& GetLivePath() const;
     bool IsDirty() const;
+    bool HasRecoveryFailed() const;
 
 private:
     std::shared_ptr<TransactionState> state;
