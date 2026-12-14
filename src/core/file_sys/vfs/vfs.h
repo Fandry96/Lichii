@@ -223,6 +223,11 @@ public:
         return {};
     }
 
+    // Flushes any buffered writes on open files under this directory. Returns true on success.
+    virtual bool Flush() {
+        return true;
+    }
+
     // Retrieves the file located at path as if the current directory was root. Returns nullptr if
     // not found.
     virtual VirtualFile GetFileRelative(std::string_view path) const;

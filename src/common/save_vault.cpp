@@ -497,16 +497,58 @@ void CollectOrphanBlobs(const fs::path& scope_dir,
     }
 }
 
-std::shared_ptr<std::mutex> GetScopeMutex(const fs::path& scope_dir) {
-    static std::mutex registry_mutex;
-    static std::map<std::string, std::weak_ptr<std::mutex>> scope_mutexes;
+struct ScopeMutexRegistry {
+    std::mutex mutex;
+    std::map<std::string, std::weak_ptr<std::mutex>> scope_mutexes;
+};
+
+std::shared_ptr<ScopeMutexRegistry> GetScopeMutexRegistry() {
+    static std::shared_ptr<ScopeMutexRegistry> registry = std::make_shared<ScopeMutexRegistry>();
+    return registry;
+}
+
+std::shared_ptr<std::mutex> GetScopeMutexFromRegistry(ScopeMutexRegistry& registry,
+                                                      const fs::path& scope_dir) {
     const std::string key = Common::FS::PathToUTF8String(scope_dir.lexically_normal());
-    std::scoped_lock lk{registry_mutex};
-    std::erase_if(scope_mutexes, [](const auto& kv) { return kv.second.expired(); });
-    auto& weak = scope_mutexes[key];
+    std::scoped_lock lk{registry.mutex};
+    std::erase_if(registry.scope_mutexes, [](const auto& kv) { return kv.second.expired(); });
+    auto& weak = registry.scope_mutexes[key];
     auto sp = weak.lock();
     if (!sp) {
         sp = std::make_shared<std::mutex>();
+        weak = sp;
+    }
+    return sp;
+}
+
+std::shared_ptr<std::mutex> GetScopeMutex(const fs::path& scope_dir) {
+    return GetScopeMutexFromRegistry(*GetScopeMutexRegistry(), scope_dir);
+}
+
+struct WriteEpochRegistry {
+    std::mutex mutex;
+    std::map<std::string, std::weak_ptr<WriteEpoch>> epochs;
+};
+
+std::shared_ptr<WriteEpochRegistry> GetWriteEpochRegistry() {
+    static std::shared_ptr<WriteEpochRegistry> registry = std::make_shared<WriteEpochRegistry>();
+    return registry;
+}
+
+std::shared_ptr<WriteEpoch> GetWriteEpochFromRegistry(WriteEpochRegistry& registry,
+                                                      const fs::path& live_save_dir) {
+    if (live_save_dir.empty()) {
+        return nullptr;
+    }
+    const fs::path normalized =
+        Common::FS::RemoveTrailingSeparators(live_save_dir.lexically_normal());
+    const std::string key = Common::FS::PathToUTF8String(normalized);
+    std::scoped_lock lk{registry.mutex};
+    std::erase_if(registry.epochs, [](const auto& kv) { return kv.second.expired(); });
+    auto& weak = registry.epochs[key];
+    auto sp = weak.lock();
+    if (!sp) {
+        sp = std::make_shared<WriteEpoch>();
         weak = sp;
     }
     return sp;
@@ -845,12 +887,10 @@ std::string MakeUniqueSnapshotId(const fs::path& manifests_dir, u64 timestamp_ms
     return fmt::format("{}_{:08x}", ts, static_cast<u32>(NextNonce() & 0xFFFFFFFFU));
 }
 
-std::optional<SnapshotMetadata> CreateSnapshotLocked(const fs::path& scope_dir,
-                                                     const fs::path& live_save_dir, Trigger trigger,
-                                                     std::string_view label,
-                                                     const SnapshotOptions& options,
-                                                     bool run_prune,
-                                                     std::stop_token stop_token = {}) {
+std::optional<SnapshotMetadata> CreateSnapshotLocked(
+    const fs::path& scope_dir, const fs::path& live_save_dir, Trigger trigger,
+    std::string_view label, const SnapshotOptions& options, bool run_prune,
+    std::stop_token stop_token = {}, WriteEpochRegistry* write_epoch_registry = nullptr) {
     const u64 now_ms = options.now_ms_override ? *options.now_ms_override : CurrentEpochMs();
     if (run_prune && options.max_unpinned == 0) {
         (void)PruneSnapshotsLocked(scope_dir, 0, now_ms);
@@ -871,7 +911,9 @@ std::optional<SnapshotMetadata> CreateSnapshotLocked(const fs::path& scope_dir,
         }
     }
 
-    const auto write_epoch = GetWriteEpoch(live_save_dir);
+    const auto write_epoch = write_epoch_registry != nullptr
+                                 ? GetWriteEpochFromRegistry(*write_epoch_registry, live_save_dir)
+                                 : GetWriteEpoch(live_save_dir);
     auto epoch_overlapping = [&write_epoch](u64 start_gen) {
         return write_epoch != nullptr &&
                (write_epoch->active_writes.load(std::memory_order_acquire) != 0 ||
@@ -981,21 +1023,23 @@ std::optional<SnapshotMetadata> CreateSnapshotLocked(const fs::path& scope_dir,
     return meta;
 }
 
-std::optional<SnapshotMetadata> CreateSnapshotInternal(const fs::path& vault_root, u64 title_id,
-                                                       std::string_view scope_id,
-                                                       const fs::path& live_save_dir,
-                                                       Trigger trigger, std::string_view label,
-                                                       const SnapshotOptions& options,
-                                                       std::stop_token stop_token) {
+std::optional<SnapshotMetadata> CreateSnapshotInternal(
+    const fs::path& vault_root, u64 title_id, std::string_view scope_id,
+    const fs::path& live_save_dir, Trigger trigger, std::string_view label,
+    const SnapshotOptions& options, std::stop_token stop_token,
+    ScopeMutexRegistry* scope_mutex_registry = nullptr,
+    WriteEpochRegistry* write_epoch_registry = nullptr) {
     try {
         const fs::path scope_dir = ScopeDir(vault_root, title_id, scope_id);
         if (scope_dir.empty()) {
             return std::nullopt;
         }
-        const auto scope_mutex = GetScopeMutex(scope_dir);
+        const auto scope_mutex = scope_mutex_registry != nullptr
+                                     ? GetScopeMutexFromRegistry(*scope_mutex_registry, scope_dir)
+                                     : GetScopeMutex(scope_dir);
         std::scoped_lock scope_lk{*scope_mutex};
         return CreateSnapshotLocked(scope_dir, live_save_dir, trigger, label, options, true,
-                                    std::move(stop_token));
+                                    std::move(stop_token), write_epoch_registry);
     } catch (const std::exception& e) {
         LOG_ERROR(Common_Filesystem, "SaveVault::CreateSnapshot failed: {}", e.what());
         return std::nullopt;
@@ -1008,23 +1052,7 @@ std::optional<SnapshotMetadata> CreateSnapshotInternal(const fs::path& vault_roo
 } // namespace
 
 std::shared_ptr<WriteEpoch> GetWriteEpoch(const fs::path& live_save_dir) {
-    if (live_save_dir.empty()) {
-        return nullptr;
-    }
-    static std::mutex registry_mutex;
-    static std::map<std::string, std::weak_ptr<WriteEpoch>> epochs;
-    const fs::path normalized =
-        Common::FS::RemoveTrailingSeparators(live_save_dir.lexically_normal());
-    const std::string key = Common::FS::PathToUTF8String(normalized);
-    std::scoped_lock lk{registry_mutex};
-    std::erase_if(epochs, [](const auto& kv) { return kv.second.expired(); });
-    auto& weak = epochs[key];
-    auto sp = weak.lock();
-    if (!sp) {
-        sp = std::make_shared<WriteEpoch>();
-        weak = sp;
-    }
-    return sp;
+    return GetWriteEpochFromRegistry(*GetWriteEpochRegistry(), live_save_dir);
 }
 
 fs::path DefaultVaultRoot() {
@@ -1063,6 +1091,8 @@ using PendingSnapshotKey = std::tuple<std::string, u64, std::string>;
 std::atomic<bool> g_worker_state_destroyed{false};
 
 struct SnapshotWorkerState {
+    std::shared_ptr<ScopeMutexRegistry> scope_mutex_registry{GetScopeMutexRegistry()};
+    std::shared_ptr<WriteEpochRegistry> write_epoch_registry{GetWriteEpochRegistry()};
     std::mutex mutex;
     std::condition_variable_any cv;
     std::condition_variable done_cv;
@@ -1117,7 +1147,8 @@ struct SnapshotWorkerState {
                 try {
                     (void)CreateSnapshotInternal(task->vault_root, task->title_id, task->scope_id,
                                                  task->live_save_dir, Trigger::AutoCommit, {},
-                                                 task->options, st);
+                                                 task->options, st, scope_mutex_registry.get(),
+                                                 write_epoch_registry.get());
                 } catch (const std::exception& e) {
                     LOG_ERROR(Common_Filesystem, "SaveVault async snapshot failed: {}", e.what());
                 } catch (...) {
@@ -1135,6 +1166,9 @@ struct SnapshotWorkerState {
 };
 
 SnapshotWorkerState& GetSnapshotWorkerState() {
+    // Construct registries before worker state so static teardown joins the worker first.
+    (void)GetScopeMutexRegistry();
+    (void)GetWriteEpochRegistry();
     static SnapshotWorkerState state;
     return state;
 }

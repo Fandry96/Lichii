@@ -327,6 +327,13 @@ Result VfsDirectoryServiceWrapper::GetFileTimeStampRaw(
     return ResultSuccess;
 }
 
+Result VfsDirectoryServiceWrapper::Flush() const {
+    if (backing && !backing->Flush()) {
+        return ResultUnknown;
+    }
+    return ResultSuccess;
+}
+
 FileSystemController::FileSystemController(Core::System& system_) : system{system_} {}
 
 FileSystemController::~FileSystemController() = default;

@@ -165,7 +165,7 @@ private:
 
     Result DoCommit() {
         R_UNLESS(!writeback_failed || !writeback_failed->load(), ResultUnknown);
-        R_SUCCEED();
+        R_RETURN(backend.Flush());
     }
 
     Result DoGetFreeSpaceSize(s64* out, const Path& path) {
