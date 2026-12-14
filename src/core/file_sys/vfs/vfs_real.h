@@ -122,6 +122,8 @@ private:
                                            const std::string& path);
     static void CloseReferenceLocked(RealVfsSharedState& state, FileReference& reference);
     static void CloseFileLocked(RealVfsSharedState& state, FileReference& reference);
+    static void NotifyWritebackErrorLocked(RealVfsSharedState& state,
+                                           const FileReference& reference);
     static void EvictSingleReferenceLocked(RealVfsSharedState& state);
     static void InsertReferenceIntoListLocked(RealVfsSharedState& state, FileReference& reference);
     static void RemoveReferenceFromListLocked(RealVfsSharedState& state, FileReference& reference);
@@ -166,6 +168,7 @@ public:
     ~RealVfsDirectory() override;
 
     std::shared_ptr<const std::atomic_bool> WatchWritebackErrors() override;
+    bool Flush() override;
 
     VirtualFile GetFileRelative(std::string_view relative_path) const override;
     VirtualDir GetDirectoryRelative(std::string_view relative_path) const override;

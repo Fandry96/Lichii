@@ -419,18 +419,23 @@ void RealVfsFilesystem::CloseReferenceLocked(RealVfsSharedState& state, FileRefe
     InsertReferenceIntoListLocked(state, reference);
 }
 
+void RealVfsFilesystem::NotifyWritebackErrorLocked(RealVfsSharedState& state,
+                                                   const FileReference& reference) {
+    for (const auto& observer : state.writeback_observers) {
+        if (IsWithinRoot(observer.path, reference.path)) {
+            if (const auto failed = observer.failed.lock()) {
+                failed->store(true);
+            }
+        }
+    }
+}
+
 void RealVfsFilesystem::CloseFileLocked(RealVfsSharedState& state, FileReference& reference) {
     if (reference.wrote) {
         const bool had_error = reference.file->HasError();
         if (!reference.file->Close() || had_error) {
             reference.pending_close_error = true;
-            for (const auto& observer : state.writeback_observers) {
-                if (IsWithinRoot(observer.path, reference.path)) {
-                    if (const auto failed = observer.failed.lock()) {
-                        failed->store(true);
-                    }
-                }
-            }
+            NotifyWritebackErrorLocked(state, reference);
         }
     }
     reference.file.reset();
@@ -668,6 +673,22 @@ std::shared_ptr<const std::atomic_bool> RealVfsDirectory::WatchWritebackErrors()
                   [](const auto& observer) { return observer.failed.expired(); });
     base.state->writeback_observers.push_back({path, failed});
     return failed;
+}
+
+bool RealVfsDirectory::Flush() {
+    std::scoped_lock lk{base.state->list_lock};
+    bool ok = true;
+    for (auto& reference : base.state->open_references) {
+        if (!reference.wrote || !reference.file || !IsWithinRoot(path, reference.path)) {
+            continue;
+        }
+        if (!reference.file->Flush() || reference.file->HasError()) {
+            ok = false;
+            reference.pending_close_error = true;
+            RealVfsFilesystem::NotifyWritebackErrorLocked(*base.state, reference);
+        }
+    }
+    return ok;
 }
 
 VirtualFile RealVfsDirectory::GetFileRelative(std::string_view relative_path) const {

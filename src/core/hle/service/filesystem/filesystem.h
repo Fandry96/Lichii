@@ -280,6 +280,11 @@ public:
     Result GetFileTimeStampRaw(FileSys::FileTimeStampRaw* out_time_stamp_raw,
                                const std::string& path) const;
 
+    /**
+     * Flush buffered writes on open files under the backing directory.
+     */
+    Result Flush() const;
+
 private:
     FileSys::VirtualDir backing;
 };

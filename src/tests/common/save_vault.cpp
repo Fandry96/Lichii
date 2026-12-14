@@ -642,7 +642,9 @@ TEST_CASE("SaveVault rejects captures overlapping live mutations or tree drift",
 
     // Simulate a concurrent mutation between Pass 1 (cached A0) and Pass 2 verification.
     {
+        bool hook_ran = false;
         SaveVault::Detail::SetPreVerifyHookForTest([&] {
+            hook_ran = true;
             WriteBinaryFile(live / "a.bin", "A1");
             WriteBinaryFile(live / "b.bin", "B1");
         });
@@ -650,9 +652,9 @@ TEST_CASE("SaveVault rejects captures overlapping live mutations or tree drift",
             SaveVault::Detail::SetPreVerifyHookForTest({});
         };
         const auto torn = SaveVault::CreateSnapshot(
-            vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
-            SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
-                                       .now_ms_override = BaseEpochMs + 1'000});
+            vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "torn",
+            SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+        CHECK(hook_ran);
         CHECK_FALSE(torn.has_value());
     }
     REQUIRE(SaveVault::ListSnapshots(vault, TestTitleId, TestScope).size() == 1);
