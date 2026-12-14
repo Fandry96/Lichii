@@ -309,7 +309,6 @@ void SaveVaultDialog::ResolveScopes(const FileSys::VirtualFile& game_file) {
         return std::make_pair(u64{0}, u64{0});
     }();
 
-    const bool use_device_save{device_save_size > 0 && user_save_size == 0};
     const auto save_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
     auto vfs_save_dir = system.GetFilesystem()->OpenDirectory(Common::FS::PathToUTF8String(save_dir),
                                                             FileSys::OpenMode::Read);
@@ -325,12 +324,21 @@ void SaveVaultDialog::ResolveScopes(const FileSys::VirtualFile& game_file) {
         return Common::FS::ConcatPathSafe(save_dir, rel);
     };
 
-    if (use_device_save) {
+    const bool has_device_save{
+        device_save_size > 0 ||
+        !Common::SaveVault::ListSnapshots(Common::SaveVault::DefaultVaultRoot(), title_id, "device")
+             .empty()};
+    const bool has_account_save{user_save_size > 0 || device_save_size == 0};
+
+    if (has_device_save) {
         scopes.push_back(ScopeInfo{
             .scope_id = "device",
             .display_name = tr("Device save"),
             .live_save_dir = make_live_path(FileSys::SaveDataType::Device, u128{}),
         });
+    }
+
+    if (!has_account_save) {
         return;
     }
 
