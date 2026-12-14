@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <exception>
 #include <mutex>
@@ -11,6 +12,20 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <cerrno>
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
@@ -48,40 +63,157 @@ bool ShouldInjectFault(SaveJournalFaultPoint point, std::string_view rel_path) {
     return hook && hook(point, rel_path);
 }
 
-bool IsMultiCommitCommitted(const std::filesystem::path& decision_path, u64 tx_id,
-                            std::vector<std::string>& out_markers) {
-    if (decision_path.empty() || tx_id == 0) {
+enum class CommitDecisionStatus {
+    Absent,
+    Committed,
+    Error,
+};
+
+bool SyncFilePath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(
+        path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
         return false;
     }
-    std::error_code ec;
-    if (!std::filesystem::exists(decision_path, ec) || ec) {
+    const BOOL ok = FlushFileBuffers(handle);
+    CloseHandle(handle);
+    return ok != FALSE;
+#else
+    const int fd = ::open(path.c_str(), O_RDONLY);
+    if (fd < 0) {
         return false;
+    }
+    bool ok = true;
+    while (::fsync(fd) != 0) {
+        if (errno != EINTR) {
+            ok = false;
+            break;
+        }
+    }
+    ::close(fd);
+    return ok;
+#endif
+}
+
+bool SyncDirectoryPath(const std::filesystem::path& dir) {
+#ifdef _WIN32
+    std::error_code ec;
+    return std::filesystem::is_directory(dir, ec) && !ec;
+#else
+    int flags = O_RDONLY;
+#ifdef O_DIRECTORY
+    flags |= O_DIRECTORY;
+#endif
+    const int fd = ::open(dir.c_str(), flags);
+    if (fd < 0) {
+        return false;
+    }
+    bool ok = true;
+    while (::fsync(fd) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        if (errno == EINVAL) {
+            ok = true;
+            break;
+        }
+        ok = false;
+        break;
+    }
+    ::close(fd);
+    return ok;
+#endif
+}
+
+bool SyncDirectorySet(const std::set<std::filesystem::path>& dirs) {
+    for (const auto& dir : dirs) {
+        if (!dir.empty() && !SyncDirectoryPath(dir)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool ReadJsonU64(const nlohmann::json& obj, const char* key, u64& out) {
+    const auto it = obj.find(key);
+    if (it == obj.end() || !it->is_number_unsigned() || it->is_boolean()) {
+        return false;
+    }
+    out = it->get<u64>();
+    return true;
+}
+
+bool TryExtractStringArray(const nlohmann::json& obj, std::string_view key,
+                           std::vector<std::string>& out) {
+    out.clear();
+    const std::string key_str{key};
+    const auto it = obj.find(key_str);
+    if (it == obj.end()) {
+        return true;
+    }
+    if (!it->is_array()) {
+        return false;
+    }
+    out.reserve(it->size());
+    for (const auto& item : *it) {
+        if (!item.is_string()) {
+            out.clear();
+            return false;
+        }
+        out.push_back(item.get<std::string>());
+    }
+    return true;
+}
+
+CommitDecisionStatus InspectMultiCommitDecision(const std::filesystem::path& decision_path,
+                                                u64 tx_id,
+                                                std::vector<std::string>& out_markers) {
+    out_markers.clear();
+    if (decision_path.empty()) {
+        return CommitDecisionStatus::Absent;
+    }
+    if (tx_id == 0) {
+        return CommitDecisionStatus::Error;
+    }
+    std::error_code ec;
+    const bool exists = std::filesystem::exists(decision_path, ec);
+    if (ec) {
+        return CommitDecisionStatus::Error;
+    }
+    if (!exists) {
+        return CommitDecisionStatus::Absent;
     }
     std::string raw;
     {
         FS::IOFile file{decision_path, FS::FileAccessMode::Read};
-        if (!file.IsOpen() || file.GetSize() == 0) {
-            return false;
+        const u64 file_size = file.IsOpen() ? file.GetSize() : 0;
+        if (!file.IsOpen() || file_size == 0) {
+            return CommitDecisionStatus::Error;
         }
-        raw.resize(file.GetSize());
+        raw.resize(file_size);
         if (file.ReadSpan(std::span<char>{raw}) != raw.size()) {
-            return false;
+            return CommitDecisionStatus::Error;
         }
     }
     const auto j = nlohmann::json::parse(raw, nullptr, false);
-    if (j.is_discarded() || !j.is_object() || !j.value("committed", false) ||
-        j.value("tx_id", u64{0}) != tx_id) {
-        return false;
+    if (j.is_discarded() || !j.is_object()) {
+        return CommitDecisionStatus::Error;
     }
-    out_markers.clear();
-    if (j.contains("markers") && j["markers"].is_array()) {
-        for (const auto& item : j["markers"]) {
-            if (item.is_string()) {
-                out_markers.push_back(item.get<std::string>());
-            }
-        }
+    const auto committed_it = j.find("committed");
+    if (committed_it == j.end() || !committed_it->is_boolean()) {
+        return CommitDecisionStatus::Error;
     }
-    return true;
+    u64 file_tx_id = 0;
+    if (!ReadJsonU64(j, "tx_id", file_tx_id) || file_tx_id != tx_id) {
+        return CommitDecisionStatus::Error;
+    }
+    if (!TryExtractStringArray(j, "markers", out_markers)) {
+        return CommitDecisionStatus::Error;
+    }
+    return committed_it->get<bool>() ? CommitDecisionStatus::Committed
+                                     : CommitDecisionStatus::Absent;
 }
 
 void CleanupDecisionFileIfAllRecovered(const std::filesystem::path& decision_path,
@@ -97,19 +229,6 @@ void CleanupDecisionFileIfAllRecovered(const std::filesystem::path& decision_pat
         }
     }
     std::filesystem::remove(decision_path, ec);
-}
-
-std::vector<std::string> ExtractStringArray(const nlohmann::json& obj, std::string_view key) {
-    std::vector<std::string> out;
-    const std::string key_str{key};
-    if (obj.contains(key_str) && obj[key_str].is_array()) {
-        for (const auto& item : obj[key_str]) {
-            if (item.is_string()) {
-                out.push_back(item.get<std::string>());
-            }
-        }
-    }
-    return out;
 }
 
 PostCommitCallback GetSavePostCommitCallback() {
@@ -314,7 +433,7 @@ struct TransactionalSaveDirectory::TransactionState {
         work_dir_utf8 = PathToForwardUTF8(work_dir);
 
         work_vfs.RegisterWritebackObserver(work_dir_utf8, writeback_failed);
-        RecoverOnOpenLocked();
+        RecoverOnOpenLocked(true);
     }
 
     bool RestoreLiveFromBackupLocked(const std::vector<std::string>& created_files,
@@ -328,37 +447,64 @@ struct TransactionalSaveDirectory::TransactionState {
             return false;
         }
 
-        // 1. Remove newly created files (including files inside created_dirs or replacing dirs).
+        std::set<std::filesystem::path> live_dirs_to_sync;
+        if (std::filesystem::is_directory(live_dir, ec) && !ec) {
+            live_dirs_to_sync.insert(live_dir);
+        } else if (ec) {
+            return false;
+        }
+
+        // 1. Remove newly created files only when a non-directory file was actually published.
         for (const auto& rel : created_files) {
-            std::filesystem::remove(LiveTargetPath(rel), ec);
+            const auto target = LiveTargetPath(rel);
+            const auto st = std::filesystem::symlink_status(target, ec);
             if (ec) {
+                if (ec == std::errc::no_such_file_or_directory ||
+                    ec == std::errc::not_a_directory) {
+                    ec.clear();
+                    continue;
+                }
                 return false;
             }
+            if (st.type() == std::filesystem::file_type::not_found ||
+                st.type() == std::filesystem::file_type::directory) {
+                continue;
+            }
+            if (!std::filesystem::remove(target, ec) || ec) {
+                return false;
+            }
+            live_dirs_to_sync.insert(target.parent_path());
         }
 
         // 2. Remove replacement created directories deepest-first BEFORE restoring backed-up files.
         for (const auto& rel : SortPathsDeepestFirst(created_dirs_list)) {
             const auto dir_path = LiveTargetPath(rel);
-            const bool dir_exists = std::filesystem::exists(dir_path, ec);
+            const auto st = std::filesystem::symlink_status(dir_path, ec);
             if (ec) {
+                if (ec == std::errc::no_such_file_or_directory ||
+                    ec == std::errc::not_a_directory) {
+                    ec.clear();
+                    continue;
+                }
                 return false;
             }
-            if (dir_exists) {
-                const bool is_dir = std::filesystem::is_directory(dir_path, ec);
-                if (ec) {
+            if (st.type() == std::filesystem::file_type::directory) {
+                if (!std::filesystem::remove(dir_path, ec) || ec) {
                     return false;
                 }
-                if (is_dir && (!std::filesystem::remove(dir_path, ec) || ec)) {
-                    return false;
-                }
+                live_dirs_to_sync.erase(dir_path);
+                live_dirs_to_sync.insert(dir_path.parent_path());
             }
         }
 
         // 3. Recreate directories removed during prepare.
         for (const auto& rel : removed_dirs) {
-            if (!FS::CreateDirs(LiveTargetPath(rel))) {
+            const auto dir_path = LiveTargetPath(rel);
+            if (!FS::CreateDirs(dir_path)) {
                 return false;
             }
+            live_dirs_to_sync.insert(dir_path);
+            live_dirs_to_sync.insert(dir_path.parent_path());
         }
 
         // 4. Restore backed-up files atomically from prev_dir without consuming prev_dir until done.
@@ -375,6 +521,10 @@ struct TransactionalSaveDirectory::TransactionState {
                 std::filesystem::remove(stage_tmp_file, ec);
                 return false;
             }
+            if (!SyncFilePath(stage_tmp_file)) {
+                std::filesystem::remove(stage_tmp_file, ec);
+                return false;
+            }
             if (ShouldInjectFault(SaveJournalFaultPoint::RestoreReplace, rel)) {
                 std::filesystem::remove(stage_tmp_file, ec);
                 return false;
@@ -384,9 +534,17 @@ struct TransactionalSaveDirectory::TransactionState {
                 std::filesystem::remove(stage_tmp_file, ec);
                 return false;
             }
+            if (!SyncFilePath(target)) {
+                return false;
+            }
+            live_dirs_to_sync.insert(target.parent_path());
         }
 
-        // 5. Remove journal marker and backup only after all restorations succeeded.
+        if (!SyncDirectorySet(live_dirs_to_sync)) {
+            return false;
+        }
+
+        // 5. Remove journal marker and backup only after all restorations are durable.
         if (remove_marker_and_prev) {
             if (ShouldInjectFault(SaveJournalFaultPoint::RemoveCommitMarker, {})) {
                 return false;
@@ -397,6 +555,9 @@ struct TransactionalSaveDirectory::TransactionState {
             }
             if (marker_exists) {
                 if (!std::filesystem::remove(committing_marker, ec) || ec) {
+                    return false;
+                }
+                if (!SyncDirectoryPath(journal_dir)) {
                     return false;
                 }
             }
@@ -411,7 +572,7 @@ struct TransactionalSaveDirectory::TransactionState {
         return true;
     }
 
-    void RecoverOnOpenLocked() {
+    void RecoverOnOpenLocked(bool discard_work) {
         std::error_code ec;
         std::filesystem::remove(stage_tmp_file, ec);
         std::filesystem::remove(
@@ -424,8 +585,20 @@ struct TransactionalSaveDirectory::TransactionState {
             return;
         }
         const bool has_live = std::filesystem::exists(live_dir, ec);
+        if (ec) {
+            recovery_failed = true;
+            return;
+        }
         const bool has_prev = std::filesystem::exists(prev_dir, ec);
+        if (ec) {
+            recovery_failed = true;
+            return;
+        }
         const bool has_work = std::filesystem::exists(work_dir, ec);
+        if (ec) {
+            recovery_failed = true;
+            return;
+        }
 
         if (has_committing) {
             std::string raw_manifest;
@@ -449,22 +622,53 @@ struct TransactionalSaveDirectory::TransactionState {
 
             if (!raw_manifest.empty()) {
                 const auto j = nlohmann::json::parse(raw_manifest, nullptr, false);
-                if (j.is_discarded() || !j.is_object() || j.value("version", 0) != 2) {
+                if (j.is_discarded() || !j.is_object()) {
                     LOG_ERROR(Service_FS, "Invalid save journal manifest {}",
                               PathToForwardUTF8(committing_marker));
                     recovery_failed = true;
                     return;
                 }
+                const auto version_it = j.find("version");
+                if (version_it == j.end() || !version_it->is_number_integer() ||
+                    version_it->is_boolean() || version_it->get<s64>() != 2) {
+                    LOG_ERROR(Service_FS, "Invalid save journal manifest version in {}",
+                              PathToForwardUTF8(committing_marker));
+                    recovery_failed = true;
+                    return;
+                }
 
-                const u64 tx_id = j.value("tx_id", u64{0});
-                const std::string decision_utf8 = j.value("decision_file", std::string{});
+                u64 tx_id = 0;
+                if (j.contains("tx_id") && !ReadJsonU64(j, "tx_id", tx_id)) {
+                    LOG_ERROR(Service_FS, "Invalid save journal manifest tx_id in {}",
+                              PathToForwardUTF8(committing_marker));
+                    recovery_failed = true;
+                    return;
+                }
+
+                std::string decision_utf8;
+                if (const auto dec_it = j.find("decision_file"); dec_it != j.end()) {
+                    if (!dec_it->is_string()) {
+                        LOG_ERROR(Service_FS, "Invalid save journal manifest decision_file in {}",
+                                  PathToForwardUTF8(committing_marker));
+                        recovery_failed = true;
+                        return;
+                    }
+                    decision_utf8 = dec_it->get<std::string>();
+                }
+                if (!decision_utf8.empty() && tx_id == 0) {
+                    LOG_ERROR(Service_FS, "Missing save journal manifest tx_id for decision {}",
+                              decision_utf8);
+                    recovery_failed = true;
+                    return;
+                }
+
                 std::vector<std::string> decision_markers;
                 const std::filesystem::path decision_path =
                     decision_utf8.empty() ? std::filesystem::path{}
                                           : std::filesystem::path{FS::ToU8String(decision_utf8)};
 
-                if (!decision_path.empty() &&
-                    IsMultiCommitCommitted(decision_path, tx_id, decision_markers)) {
+                switch (InspectMultiCommitDecision(decision_path, tx_id, decision_markers)) {
+                case CommitDecisionStatus::Committed: {
                     // Shared multi-commit decision was recorded as committed: finalize forward.
                     if (ShouldInjectFault(SaveJournalFaultPoint::RemoveCommitMarker, {})) {
                         recovery_failed = true;
@@ -474,19 +678,59 @@ struct TransactionalSaveDirectory::TransactionState {
                         recovery_failed = true;
                         return;
                     }
+                    if (!SyncDirectoryPath(journal_dir)) {
+                        recovery_failed = true;
+                        return;
+                    }
                     FS::RemoveDirRecursively(prev_dir);
-                    work_vfs.CloseFilesUnderPath(work_dir_utf8);
-                    FS::RemoveDirRecursively(work_dir);
+                    if (discard_work || prepared) {
+                        work_vfs.CloseFilesUnderPath(work_dir_utf8);
+                        FS::RemoveDirRecursively(work_dir);
+                    }
+                    if (prepared) {
+                        staged_files.clear();
+                        tombstones.clear();
+                        created_dirs.clear();
+                        prepared_prev_files.clear();
+                        prepared_created_files.clear();
+                        prepared_created_dirs.clear();
+                        prepared_removed_dirs.clear();
+                        prepared = false;
+                        revert_pending = false;
+                        prepared_by_multi_commit = false;
+                        prepared_owner_id = 0;
+                        prepared_decision_file.clear();
+                        dirty = false;
+                        ++generation;
+                    }
                     CleanupDecisionFileIfAllRecovered(decision_path, decision_markers);
                     recovery_failed = false;
                     CleanupEmptyJournalDir(journal_dir);
                     return;
                 }
+                case CommitDecisionStatus::Error:
+                    LOG_ERROR(Service_FS,
+                              "Failed to inspect multi-commit decision {} for {}; retaining journal",
+                              decision_utf8, live_dir_utf8);
+                    recovery_failed = true;
+                    return;
+                case CommitDecisionStatus::Absent:
+                    break;
+                }
 
-                const auto created_files = ExtractStringArray(j, "created_files");
-                const auto created_dirs_list = ExtractStringArray(j, "created_dirs");
-                const auto removed_dirs = ExtractStringArray(j, "removed_dirs");
-                const auto prev_files = ExtractStringArray(j, "prev_files");
+                std::vector<std::string> created_files;
+                std::vector<std::string> created_dirs_list;
+                std::vector<std::string> removed_dirs;
+                std::vector<std::string> prev_files;
+                if (!TryExtractStringArray(j, "created_files", created_files) ||
+                    !TryExtractStringArray(j, "created_dirs", created_dirs_list) ||
+                    !TryExtractStringArray(j, "removed_dirs", removed_dirs) ||
+                    !TryExtractStringArray(j, "prev_files", prev_files)) {
+                    LOG_ERROR(Service_FS, "Invalid save journal manifest arrays in {}",
+                              PathToForwardUTF8(committing_marker));
+                    recovery_failed = true;
+                    return;
+                }
 
                 if (!RestoreLiveFromBackupLocked(created_files, created_dirs_list, removed_dirs,
                                                  prev_files, true)) {
@@ -497,8 +741,10 @@ struct TransactionalSaveDirectory::TransactionState {
                     return;
                 }
 
-                work_vfs.CloseFilesUnderPath(work_dir_utf8);
-                FS::RemoveDirRecursively(work_dir);
+                if (discard_work) {
+                    work_vfs.CloseFilesUnderPath(work_dir_utf8);
+                    FS::RemoveDirRecursively(work_dir);
+                }
                 recovery_failed = false;
             } else {
                 // Legacy v1 mid-swap marker (empty committing_marker).
@@ -529,13 +775,19 @@ struct TransactionalSaveDirectory::TransactionState {
                     recovery_failed = true;
                     return;
                 }
+                if (!SyncDirectoryPath(journal_dir)) {
+                    recovery_failed = true;
+                    return;
+                }
                 FS::RemoveDirRecursively(prev_dir);
-                work_vfs.CloseFilesUnderPath(work_dir_utf8);
-                FS::RemoveDirRecursively(work_dir);
+                if (discard_work) {
+                    work_vfs.CloseFilesUnderPath(work_dir_utf8);
+                    FS::RemoveDirRecursively(work_dir);
+                }
                 recovery_failed = false;
             }
         } else {
-            if (has_work) {
+            if (has_work && discard_work) {
                 work_vfs.CloseFilesUnderPath(work_dir_utf8);
                 FS::RemoveDirRecursively(work_dir);
             }
@@ -630,13 +882,17 @@ struct TransactionalSaveDirectory::TransactionState {
     }
 
     bool CloseLiveHandlesForPathsLocked(const std::vector<std::string>& rel_paths) {
-        bool ok = true;
+        if (rel_paths.empty()) {
+            return true;
+        }
+        std::vector<std::string> targets;
+        targets.reserve(rel_paths.size());
         for (const auto& rel : rel_paths) {
-            const auto target_utf8 = JoinRelPath(live_dir_utf8, rel);
-            ok = live_vfs.CloseFilesUnderPath(target_utf8) && ok;
-            if (backing_vfs != nullptr) {
-                ok = backing_vfs->CloseFilesUnderPath(target_utf8) && ok;
-            }
+            targets.push_back(JoinRelPath(live_dir_utf8, rel));
+        }
+        bool ok = live_vfs.CloseFilesUnderPaths(targets);
+        if (backing_vfs != nullptr) {
+            ok = backing_vfs->CloseFilesUnderPaths(targets) && ok;
         }
         return ok;
     }
@@ -928,7 +1184,7 @@ struct TransactionalSaveDirectory::TransactionState {
             return ResultUnknown;
         }
         if (recovery_failed) {
-            RecoverOnOpenLocked();
+            RecoverOnOpenLocked(false);
             if (recovery_failed) {
                 return ResultUnknown;
             }
@@ -1011,6 +1267,11 @@ struct TransactionalSaveDirectory::TransactionState {
                               files_to_backup.end());
 
         FS::RemoveDirRecursively(prev_dir);
+        std::set<std::filesystem::path> prev_dirs_to_sync;
+        if (!files_to_backup.empty()) {
+            prev_dirs_to_sync.insert(journal_dir);
+            prev_dirs_to_sync.insert(prev_dir);
+        }
         for (const auto& rel : files_to_backup) {
             const auto src = LiveTargetPath(rel);
             const auto dst = prev_dir / FS::ToU8String(rel);
@@ -1020,10 +1281,18 @@ struct TransactionalSaveDirectory::TransactionState {
             }
             std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing,
                                        ec);
-            if (ec) {
+            if (ec || !SyncFilePath(dst)) {
                 FS::RemoveDirRecursively(prev_dir);
                 return ResultUnknown;
             }
+            for (auto p = dst.parent_path(); !p.empty() && p != prev_dir && p != journal_dir;
+                 p = p.parent_path()) {
+                prev_dirs_to_sync.insert(p);
+            }
+        }
+        if (!SyncDirectorySet(prev_dirs_to_sync)) {
+            FS::RemoveDirRecursively(prev_dir);
+            return ResultUnknown;
         }
 
         std::vector<std::string> dirs_to_create;
@@ -1033,7 +1302,7 @@ struct TransactionalSaveDirectory::TransactionState {
             }
         }
 
-        // Write crash-recovery manifest atomically before mutating live_dir.
+        // Write crash-recovery manifest atomically and durably before mutating live_dir.
         {
             nlohmann::json manifest;
             manifest["version"] = 2;
@@ -1053,15 +1322,16 @@ struct TransactionalSaveDirectory::TransactionState {
                 const auto dumped =
                     manifest.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
                 if (!marker.IsOpen() || marker.WriteString(dumped) != dumped.size() ||
-                    !marker.Close()) {
+                    !marker.Commit() || !marker.Close()) {
                     std::filesystem::remove(tmp_marker, ec);
                     FS::RemoveDirRecursively(prev_dir);
                     return ResultUnknown;
                 }
             }
             ec = live_vfs.ReplaceFileContents(tmp_marker, committing_marker);
-            if (ec) {
+            if (ec || !SyncFilePath(committing_marker) || !SyncDirectoryPath(journal_dir)) {
                 std::filesystem::remove(tmp_marker, ec);
+                std::filesystem::remove(committing_marker, ec);
                 FS::RemoveDirRecursively(prev_dir);
                 return ResultUnknown;
             }
@@ -1071,6 +1341,8 @@ struct TransactionalSaveDirectory::TransactionState {
         std::vector<std::string> applied_created_files;
         std::vector<std::string> applied_created_dirs;
         std::vector<std::string> applied_removed_dirs;
+        std::set<std::filesystem::path> live_dirs_to_sync;
+        live_dirs_to_sync.insert(live_dir);
 
         auto rollback_partial = [&]() {
             CloseLiveHandlesForPathsLocked(affected_paths);
@@ -1090,10 +1362,12 @@ struct TransactionalSaveDirectory::TransactionState {
 
         // 1. Remove tombstoned/replaced files.
         for (const auto& rel : files_to_remove) {
-            if (!FS::RemoveFile(LiveTargetPath(rel), ec)) {
+            const auto target = LiveTargetPath(rel);
+            if (!FS::RemoveFile(target, ec)) {
                 rollback_partial();
                 return ResultUnknown;
             }
+            live_dirs_to_sync.insert(target.parent_path());
             applied_prev_files.push_back(rel);
         }
 
@@ -1105,16 +1379,21 @@ struct TransactionalSaveDirectory::TransactionState {
                     rollback_partial();
                     return ResultUnknown;
                 }
+                live_dirs_to_sync.erase(target);
+                live_dirs_to_sync.insert(target.parent_path());
                 applied_removed_dirs.push_back(d);
             }
         }
 
         // 3. Create new directories.
         for (const auto& d : dirs_to_create) {
-            if (!FS::CreateDirs(LiveTargetPath(d))) {
+            const auto target = LiveTargetPath(d);
+            if (!FS::CreateDirs(target)) {
                 rollback_partial();
                 return ResultUnknown;
             }
+            live_dirs_to_sync.insert(target);
+            live_dirs_to_sync.insert(target.parent_path());
             applied_created_dirs.push_back(d);
         }
 
@@ -1138,6 +1417,11 @@ struct TransactionalSaveDirectory::TransactionState {
                 rollback_partial();
                 return ResultUnknown;
             }
+            if (!SyncFilePath(stage_tmp_file)) {
+                std::filesystem::remove(stage_tmp_file, ec);
+                rollback_partial();
+                return ResultUnknown;
+            }
             if (ShouldInjectFault(SaveJournalFaultPoint::PublishReplace, rel)) {
                 std::filesystem::remove(stage_tmp_file, ec);
                 rollback_partial();
@@ -1153,6 +1437,16 @@ struct TransactionalSaveDirectory::TransactionState {
             } else {
                 applied_created_files.push_back(rel);
             }
+            if (!SyncFilePath(dst)) {
+                rollback_partial();
+                return ResultUnknown;
+            }
+            live_dirs_to_sync.insert(dst.parent_path());
+        }
+
+        if (!SyncDirectorySet(live_dirs_to_sync)) {
+            rollback_partial();
+            return ResultUnknown;
         }
 
         prepared_prev_files = std::move(applied_prev_files);
@@ -1195,6 +1489,9 @@ struct TransactionalSaveDirectory::TransactionState {
             if (!std::filesystem::remove(committing_marker, ec) || ec) {
                 LOG_ERROR(Service_FS, "Failed to remove save commit marker {}: {}",
                           PathToForwardUTF8(committing_marker), ec.message());
+                return ResultUnknown;
+            }
+            if (!SyncDirectoryPath(journal_dir)) {
                 return ResultUnknown;
             }
         }
@@ -1254,6 +1551,24 @@ struct TransactionalSaveDirectory::TransactionState {
         prepared_decision_file.clear();
         ++generation;
         CleanupEmptyJournalDir(journal_dir);
+        return true;
+    }
+
+    bool TryFinalizeCommittedMultiCommitLocked() {
+        if (!prepared || !prepared_by_multi_commit || prepared_decision_file.empty()) {
+            return true;
+        }
+        std::vector<std::string> decision_markers;
+        const auto status =
+            InspectMultiCommitDecision(prepared_decision_file, prepared_owner_id, decision_markers);
+        if (status != CommitDecisionStatus::Committed) {
+            return status == CommitDecisionStatus::Absent;
+        }
+        const auto decision_path = prepared_decision_file;
+        if (FinalizeCommitLocked(prepared_owner_id) != ResultSuccess) {
+            return false;
+        }
+        CleanupDecisionFileIfAllRecovered(decision_path, decision_markers);
         return true;
     }
 };
@@ -1426,7 +1741,10 @@ std::shared_ptr<TransactionalSaveDirectory> TransactionalSaveDirectory::Create(
                 state->meta = meta;
             }
             if (state->recovery_failed) {
-                state->RecoverOnOpenLocked();
+                state->RecoverOnOpenLocked(false);
+            }
+            if (!state->recovery_failed && state->prepared && state->prepared_by_multi_commit) {
+                state->TryFinalizeCommittedMultiCommitLocked();
             }
         }
     }
@@ -1446,9 +1764,12 @@ bool TransactionalSaveDirectory::RecoverPendingJournal(const std::filesystem::pa
             if (auto existing = it->second.lock()) {
                 std::scoped_lock state_lk{existing->mutex};
                 if (existing->recovery_failed) {
-                    existing->RecoverOnOpenLocked();
+                    existing->RecoverOnOpenLocked(false);
                 }
-                return !existing->recovery_failed;
+                if (existing->recovery_failed) {
+                    return false;
+                }
+                return existing->TryFinalizeCommittedMultiCommitLocked();
             }
         }
     }
@@ -1456,12 +1777,26 @@ bool TransactionalSaveDirectory::RecoverPendingJournal(const std::filesystem::pa
     const auto parent = canonical.parent_path();
     const auto leaf = FS::PathToUTF8String(canonical.filename());
     const auto journal_dir = parent / ".lichii_save_journal";
-    std::error_code ec;
-    const bool has_pending =
-        std::filesystem::exists(journal_dir / FS::ToU8String(leaf + ".committing"), ec) ||
-        std::filesystem::exists(journal_dir / FS::ToU8String(leaf + ".prev"), ec) ||
-        std::filesystem::exists(journal_dir / FS::ToU8String(leaf + ".work"), ec) ||
-        std::filesystem::exists(journal_dir / FS::ToU8String(leaf + ".stage_tmp"), ec);
+    const std::array<std::filesystem::path, 4> probes{
+        journal_dir / FS::ToU8String(leaf + ".committing"),
+        journal_dir / FS::ToU8String(leaf + ".prev"),
+        journal_dir / FS::ToU8String(leaf + ".work"),
+        journal_dir / FS::ToU8String(leaf + ".stage_tmp"),
+    };
+    bool has_pending = false;
+    for (const auto& probe : probes) {
+        std::error_code ec;
+        const bool exists = std::filesystem::exists(probe, ec);
+        if (ec) {
+            LOG_ERROR(Service_FS, "Failed to probe save journal {}: {}",
+                      PathToForwardUTF8(probe), ec.message());
+            return false;
+        }
+        if (exists) {
+            has_pending = true;
+            break;
+        }
+    }
     if (!has_pending) {
         return true;
     }
@@ -1500,7 +1835,7 @@ VirtualDir TransactionalSaveDirectory::GetDirectoryRelative(std::string_view rel
     }
     std::scoped_lock lk{state->mutex};
     if (state->prepared || state->recovery_failed) {
-        return false;
+        return nullptr;
     }
     if (state->ResolveEntryTypeLocked(*resolved) != VfsEntryType::Directory) {
         return nullptr;
@@ -1805,22 +2140,57 @@ Result TransactionalSaveDirectory::CommitDirectory() {
     {
         std::scoped_lock lk{state->mutex};
         if (state->prepared) {
-            return ResultTargetLocked;
-        }
-        const bool had_dirty = state->dirty;
-        const u64 local_owner = AllocateCommitOwnerId();
-        const Result prep = state->PrepareCommitLocked(local_owner, {});
-        if (prep != ResultSuccess) {
-            return prep;
-        }
-        if (had_dirty) {
-            const Result fin = state->FinalizeCommitLocked(local_owner);
-            if (fin != ResultSuccess) {
-                return fin;
+            if (pending_direct_commit_owner != 0 &&
+                state->prepared_owner_id == pending_direct_commit_owner &&
+                !state->prepared_by_multi_commit) {
+                const Result fin = state->FinalizeCommitLocked(pending_direct_commit_owner);
+                if (fin != ResultSuccess) {
+                    return fin;
+                }
+                pending_direct_commit_owner = 0;
+                committed_dir = state->live_dir;
+                meta = state->meta;
+                should_notify = true;
+            } else if (state->prepared_by_multi_commit &&
+                       !state->prepared_decision_file.empty()) {
+                std::vector<std::string> decision_markers;
+                const auto status = InspectMultiCommitDecision(
+                    state->prepared_decision_file, state->prepared_owner_id, decision_markers);
+                if (status != CommitDecisionStatus::Committed) {
+                    return status == CommitDecisionStatus::Error ? ResultUnknown
+                                                                 : ResultTargetLocked;
+                }
+                const auto decision_path = state->prepared_decision_file;
+                const Result fin = state->FinalizeCommitLocked(state->prepared_owner_id);
+                if (fin != ResultSuccess) {
+                    return fin;
+                }
+                CleanupDecisionFileIfAllRecovered(decision_path, decision_markers);
+                committed_dir = state->live_dir;
+                meta = state->meta;
+                should_notify = true;
+            } else {
+                return ResultTargetLocked;
             }
-            committed_dir = state->live_dir;
-            meta = state->meta;
-            should_notify = true;
+        } else {
+            pending_direct_commit_owner = 0;
+            const bool had_dirty = state->dirty;
+            const u64 local_owner = AllocateCommitOwnerId();
+            const Result prep = state->PrepareCommitLocked(local_owner, {});
+            if (prep != ResultSuccess) {
+                return prep;
+            }
+            if (had_dirty) {
+                pending_direct_commit_owner = local_owner;
+                const Result fin = state->FinalizeCommitLocked(local_owner);
+                if (fin != ResultSuccess) {
+                    return fin;
+                }
+                pending_direct_commit_owner = 0;
+                committed_dir = state->live_dir;
+                meta = state->meta;
+                should_notify = true;
+            }
         }
     }
     if (should_notify) {
@@ -1837,8 +2207,9 @@ Result TransactionalSaveDirectory::RollbackDirectory() {
             return ResultTargetLocked;
         }
     }
+    pending_direct_commit_owner = 0;
     if (state->recovery_failed) {
-        state->RecoverOnOpenLocked();
+        state->RecoverOnOpenLocked(false);
         if (state->recovery_failed) {
             return ResultUnknown;
         }
@@ -1919,14 +2290,16 @@ Result TransactionalSaveDirectory::RecordCommitDecision(
     std::error_code ec;
     {
         FS::IOFile file{tmp_path, FS::FileAccessMode::Write};
-        if (!file.IsOpen() || file.WriteString(dumped) != dumped.size() || !file.Close()) {
+        if (!file.IsOpen() || file.WriteString(dumped) != dumped.size() || !file.Commit() ||
+            !file.Close()) {
             std::filesystem::remove(tmp_path, ec);
             return ResultUnknown;
         }
     }
     ec = state->live_vfs.ReplaceFileContents(tmp_path, decision_path);
-    if (ec) {
+    if (ec || !SyncFilePath(decision_path) || !SyncDirectoryPath(state->journal_dir)) {
         std::filesystem::remove(tmp_path, ec);
+        std::filesystem::remove(decision_path, ec);
         return ResultUnknown;
     }
     return ResultSuccess;

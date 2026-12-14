@@ -6,7 +6,6 @@
 #include <atomic>
 #include <chrono>
 
-#include "common/scope_exit.h"
 #include "core/file_sys/errors.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/fsp/fs_i_filesystem.h"
@@ -45,17 +44,40 @@ Result IMultiCommitManager::Add(std::shared_ptr<IFileSystem> filesystem) {
             R_THROW(FileSys::ResultInvalidArgument);
         }
     }
+    R_UNLESS(!pending_finalization.has_value(), FileSys::ResultTargetLocked);
     filesystems.push_back(std::move(filesystem));
     R_SUCCEED();
 }
 
 Result IMultiCommitManager::Commit() {
-    SCOPE_EXIT {
+    if (pending_finalization.has_value()) {
+        std::vector<FileSys::VirtualDir> still_remaining;
+        std::vector<std::shared_ptr<IFileSystem>> remaining_fs;
+        for (std::size_t i = 0; i < pending_finalization->remaining_tx.size(); ++i) {
+            const auto& tx = pending_finalization->remaining_tx[i];
+            if (tx->FinalizeCommit(pending_finalization->tx_id) != ResultSuccess) {
+                still_remaining.push_back(tx);
+                if (i < filesystems.size()) {
+                    remaining_fs.push_back(filesystems[i]);
+                }
+            }
+        }
+        if (!still_remaining.empty()) {
+            pending_finalization->remaining_tx = std::move(still_remaining);
+            filesystems = std::move(remaining_fs);
+            R_THROW(ResultUnknown);
+        }
+        if (pending_finalization->decision_owner) {
+            pending_finalization->decision_owner->ClearCommitDecision(pending_finalization->tx_id);
+        }
+        pending_finalization.reset();
         filesystems.clear();
-    };
+        R_SUCCEED();
+    }
 
     for (const auto& fs : filesystems) {
         if (fs->GetFsaFileSystem().HasWritebackError()) {
+            filesystems.clear();
             R_THROW(ResultUnknown);
         }
     }
@@ -73,7 +95,9 @@ Result IMultiCommitManager::Commit() {
         first_tx ? first_tx->GetCommitDecisionPath(tx_id) : std::string{};
 
     std::vector<FileSys::VirtualDir> prepared_tx;
+    std::vector<std::shared_ptr<IFileSystem>> prepared_fs;
     prepared_tx.reserve(filesystems.size());
+    prepared_fs.reserve(filesystems.size());
 
     const auto revert_all = [&prepared_tx, tx_id]() -> bool {
         bool all_reverted = true;
@@ -90,16 +114,21 @@ Result IMultiCommitManager::Commit() {
         if (dir && dir->SupportsTwoPhaseCommit()) {
             const Result res = dir->PrepareCommit(tx_id, decision_path);
             if (res != ResultSuccess) {
-                if (!revert_all()) {
+                const bool reverted = revert_all();
+                filesystems.clear();
+                if (!reverted) {
                     R_THROW(ResultUnknown);
                 }
                 R_RETURN(res);
             }
             prepared_tx.push_back(std::move(dir));
+            prepared_fs.push_back(fs);
         } else {
             const Result res = fs->Commit();
             if (res != ResultSuccess) {
-                if (!revert_all()) {
+                const bool reverted = revert_all();
+                filesystems.clear();
+                if (!reverted) {
                     R_THROW(ResultUnknown);
                 }
                 R_RETURN(res);
@@ -115,20 +144,30 @@ Result IMultiCommitManager::Commit() {
         }
         const Result dec_res = prepared_tx.front()->RecordCommitDecision(tx_id, marker_paths);
         if (dec_res != ResultSuccess) {
-            if (!revert_all()) {
+            const bool reverted = revert_all();
+            filesystems.clear();
+            if (!reverted) {
                 R_THROW(ResultUnknown);
             }
             R_RETURN(dec_res);
         }
     }
 
-    bool all_finalized = true;
-    for (const auto& tx : prepared_tx) {
-        if (tx->FinalizeCommit(tx_id) != ResultSuccess) {
-            all_finalized = false;
+    std::vector<FileSys::VirtualDir> still_remaining;
+    std::vector<std::shared_ptr<IFileSystem>> remaining_fs;
+    for (std::size_t i = 0; i < prepared_tx.size(); ++i) {
+        if (prepared_tx[i]->FinalizeCommit(tx_id) != ResultSuccess) {
+            still_remaining.push_back(prepared_tx[i]);
+            remaining_fs.push_back(prepared_fs[i]);
         }
     }
-    if (!all_finalized) {
+    if (!still_remaining.empty()) {
+        pending_finalization = PendingFinalization{
+            .tx_id = tx_id,
+            .decision_owner = prepared_tx.front(),
+            .remaining_tx = std::move(still_remaining),
+        };
+        filesystems = std::move(remaining_fs);
         R_THROW(ResultUnknown);
     }
 
@@ -136,6 +175,7 @@ Result IMultiCommitManager::Commit() {
         prepared_tx.front()->ClearCommitDecision(tx_id);
     }
 
+    filesystems.clear();
     R_SUCCEED();
 }
 

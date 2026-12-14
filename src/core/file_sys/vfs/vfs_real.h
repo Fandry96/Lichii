@@ -12,6 +12,7 @@
 #include <optional>
 #include <string_view>
 #include <system_error>
+#include <vector>
 #include "common/intrusive_list.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
@@ -26,6 +27,7 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
     std::string path;
     std::optional<u64> size;
     std::shared_ptr<Common::FS::IOFile> file{};
+    std::weak_ptr<VfsFile> self_file{};
     bool pending_close_error{};
     bool detached{};
     bool wrote{};
@@ -56,6 +58,7 @@ public:
     // Closes every open FileReference under dir_path. Returns false if any closed reference
     // encountered a pending writeback error.
     bool CloseFilesUnderPath(std::string_view dir_path);
+    bool CloseFilesUnderPaths(const std::vector<std::string>& dir_paths);
     void RegisterWritebackObserver(std::string_view dir_path,
                                    std::shared_ptr<std::atomic_bool> failed);
     bool RenameDirectory(std::string_view old_path, std::string_view new_path);
@@ -107,6 +110,8 @@ private:
     void DetachReferenceLocked(FileCache::iterator entry);
     void CloseCachedReferenceLocked(std::unique_lock<std::mutex>& lk, const std::string& path);
     bool CloseFilesUnderPathLocked(std::unique_lock<std::mutex>& lk, std::string_view dir_path);
+    bool CloseFilesUnderPathsLocked(std::unique_lock<std::mutex>& lk,
+                                    const std::vector<std::string_view>& dir_paths);
     void CloseReferenceLocked(FileReference& reference);
     void CloseFileLocked(FileReference& reference);
     void EvictSingleReferenceLocked();

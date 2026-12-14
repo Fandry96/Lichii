@@ -6,6 +6,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <iterator>
+#include <set>
+#include <unordered_map>
 #include <utility>
 #ifdef _WIN32
 #include <windows.h>
@@ -182,6 +184,7 @@ VirtualFile RealVfsFilesystem::OpenFileLocked(const std::string& path, std::opti
     reference->path = path;
     reference->size = size;
     auto file = std::make_shared<RealVfsFile>(*this, std::move(reference), perms);
+    file->reference->self_file = file;
     InsertReferenceIntoListLocked(*file->reference);
     cache[path] = {file, file->reference.get()};
 
@@ -249,14 +252,12 @@ std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::pa
     std::filesystem::rename(staging, destination, ec);
 #endif
     if (!ec) {
-        if (const auto entry = cache.find(path); entry != cache.end()) {
-            entry->second.reference->size.reset();
-        } else {
-            const auto canonical_dest = NormalizePathForComparison(path);
-            for (auto& [cached_path, cached_entry] : cache) {
-                if (NormalizePathForComparison(cached_path) == canonical_dest) {
-                    cached_entry.reference->size.reset();
-                }
+        const auto canonical_dest = NormalizePathForComparison(path);
+        for (auto& [cached_path, cached_entry] : cache) {
+            if (cached_path == path ||
+                (!canonical_dest.empty() &&
+                 NormalizePathForComparison(cached_path) == canonical_dest)) {
+                cached_entry.reference->size.reset();
             }
         }
     }
@@ -266,6 +267,16 @@ std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::pa
 bool RealVfsFilesystem::CloseFilesUnderPath(std::string_view dir_path) {
     std::unique_lock lk{list_lock};
     return CloseFilesUnderPathLocked(lk, dir_path);
+}
+
+bool RealVfsFilesystem::CloseFilesUnderPaths(const std::vector<std::string>& dir_paths) {
+    std::vector<std::string_view> views;
+    views.reserve(dir_paths.size());
+    for (const auto& path : dir_paths) {
+        views.push_back(path);
+    }
+    std::unique_lock lk{list_lock};
+    return CloseFilesUnderPathsLocked(lk, views);
 }
 
 void RealVfsFilesystem::RegisterWritebackObserver(std::string_view dir_path,
@@ -287,7 +298,9 @@ bool RealVfsFilesystem::RenameDirectory(std::string_view old_path_, std::string_
         return false;
     }
     std::unique_lock lk{list_lock};
-    CloseFilesUnderPathLocked(lk, old_path);
+    if (!CloseFilesUnderPathLocked(lk, old_path)) {
+        return false;
+    }
 
     const auto canonical_old = NormalizePathForComparison(old_path);
     std::vector<std::pair<std::string, std::string>> to_rekey;
@@ -302,71 +315,124 @@ bool RealVfsFilesystem::RenameDirectory(std::string_view old_path_, std::string_
         return false;
     }
 
+    std::set<FileReference*> rekeyed_refs;
     for (const auto& [old_key, new_key] : to_rekey) {
+        const auto src_it = cache.find(old_key);
+        if (src_it == cache.end()) {
+            continue;
+        }
         if (auto dst_it = cache.find(new_key); dst_it != cache.end()) {
+            if (dst_it == src_it) {
+                src_it->second.reference->path = new_key;
+                rekeyed_refs.insert(src_it->second.reference);
+                continue;
+            }
+            if (rekeyed_refs.contains(dst_it->second.reference)) {
+                src_it->second.reference->path = new_key;
+                rekeyed_refs.insert(src_it->second.reference);
+                cache.erase(src_it);
+                continue;
+            }
             DetachReferenceLocked(dst_it);
         }
-        if (const auto src_it = cache.find(old_key); src_it != cache.end()) {
-            auto node = cache.extract(src_it);
-            node.key() = new_key;
-            node.mapped().reference->path = new_key;
-            cache.insert(std::move(node));
-        }
+        auto node = cache.extract(src_it);
+        node.key() = new_key;
+        node.mapped().reference->path = new_key;
+        rekeyed_refs.insert(node.mapped().reference);
+        cache.insert(std::move(node));
     }
     return true;
 }
 
 bool RealVfsFilesystem::CloseFilesUnderPathLocked(std::unique_lock<std::mutex>& lk,
                                                   std::string_view dir_path) {
-    const auto root = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
-    if (root.empty()) {
+    const std::vector<std::string_view> single{dir_path};
+    return CloseFilesUnderPathsLocked(lk, single);
+}
+
+bool RealVfsFilesystem::CloseFilesUnderPathsLocked(std::unique_lock<std::mutex>& lk,
+                                                   const std::vector<std::string_view>& dir_paths) {
+    struct RootEntry {
+        std::string root;
+        std::string canonical;
+    };
+    std::vector<RootEntry> roots;
+    roots.reserve(dir_paths.size());
+    for (const auto dir_path : dir_paths) {
+        auto root = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
+        if (!root.empty()) {
+            auto canonical = NormalizePathForComparison(root);
+            roots.push_back({std::move(root), std::move(canonical)});
+        }
+    }
+    if (roots.empty()) {
         return true;
     }
-    const auto canonical_root = NormalizePathForComparison(root);
-    const auto matches_root = [&](const std::string& candidate) {
-        if (IsWithinRoot(root, candidate)) {
-            return true;
-        }
-        return !canonical_root.empty() &&
-               IsWithinRoot(canonical_root, NormalizePathForComparison(candidate));
-    };
 
-    bool ok = true;
-    while (true) {
-        FileReference* target = nullptr;
-        for (auto& ref : open_references) {
-            if (matches_root(ref.path)) {
-                target = &ref;
+    struct CheckedRef {
+        std::string path;
+        bool matched{};
+    };
+    std::unordered_map<const FileReference*, CheckedRef> checked_refs;
+
+    const auto matches_any_root = [&](const FileReference& ref) {
+        if (const auto it = checked_refs.find(&ref);
+            it != checked_refs.end() && it->second.path == ref.path) {
+            return it->second.matched;
+        }
+        bool matched = false;
+        for (const auto& r : roots) {
+            if (IsWithinRoot(r.root, ref.path)) {
+                matched = true;
                 break;
             }
         }
-        if (!target) {
-            break;
-        }
-        if (target->active_reads > 0) {
-            if (const auto it = cache.find(target->path);
-                it != cache.end() && it->second.reference == target) {
-                if (auto keep_alive = it->second.file.lock()) {
-                    target->pending_closes++;
-                    reads_cv.wait(lk, [&] { return target->active_reads == 0; });
-                    if (--target->pending_closes == 0) {
-                        reads_cv.notify_all();
+        if (!matched) {
+            const auto canonical_candidate = NormalizePathForComparison(ref.path);
+            if (!canonical_candidate.empty()) {
+                for (const auto& r : roots) {
+                    if (!r.canonical.empty() && IsWithinRoot(r.canonical, canonical_candidate)) {
+                        matched = true;
+                        break;
                     }
-                    if (target->file) {
-                        CloseReferenceLocked(*target);
-                    }
-                    if (target->pending_close_error) {
-                        ok = false;
-                    }
-                    lk.unlock();
-                    keep_alive.reset();
-                    lk.lock();
-                    continue;
                 }
             }
         }
-        CloseReferenceLocked(*target);
-        if (target->pending_close_error) {
+        checked_refs.insert_or_assign(&ref, CheckedRef{ref.path, matched});
+        return matched;
+    };
+
+    bool ok = true;
+    auto it = open_references.begin();
+    while (it != open_references.end()) {
+        FileReference& target = *it;
+        if (!matches_any_root(target)) {
+            ++it;
+            continue;
+        }
+        if (target.active_reads > 0) {
+            if (auto keep_alive = target.self_file.lock()) {
+                target.pending_closes++;
+                reads_cv.wait(lk, [&] { return target.active_reads == 0; });
+                if (--target.pending_closes == 0) {
+                    reads_cv.notify_all();
+                }
+                if (target.file) {
+                    CloseReferenceLocked(target);
+                }
+                if (target.pending_close_error) {
+                    ok = false;
+                }
+                lk.unlock();
+                keep_alive.reset();
+                lk.lock();
+                it = open_references.begin();
+                continue;
+            }
+        }
+        ++it;
+        CloseReferenceLocked(target);
+        if (target.pending_close_error) {
             ok = false;
         }
     }
@@ -723,7 +789,11 @@ bool RealVfsFile::Rename(std::string_view name) {
     const std::string path = reference->path;
     const auto new_path = FS::SanitizePath(FS::GetParentPath(path) + '/' + std::string(name),
                                            FS::DirectorySeparator::PlatformDefault);
-    return base.RenameFileLocked(lk, path, new_path);
+    if (!base.RenameFileLocked(lk, path, new_path)) {
+        return false;
+    }
+    reference->path = new_path;
+    return true;
 }
 
 // TODO(DarkLordZach): MSVC would not let me combine the following two functions using 'if
