@@ -741,7 +741,12 @@ struct System::Impl {
         services.reset();
         service_manager.reset();
         fs_controller.Reset();
-        Common::SaveVault::WaitForPendingSnapshots();
+        if (!Common::SaveVault::WaitForPendingSnapshots(std::chrono::milliseconds{2000})) {
+            LOG_WARNING(Core,
+                        "SaveVault snapshot drain did not complete within 2000 ms; continuing "
+                        "shutdown");
+        }
+        Common::NoteShutdownProgress();
         core_timing.ClearPendingEvents();
         app_loader.reset();
         Common::NoteShutdownProgress();

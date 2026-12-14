@@ -6,8 +6,10 @@
 #pragma once
 
 #include <functional>
+#include <memory>
 
 #include "common/common_funcs.h"
+#include "common/save_vault.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/fsa/fs_i_filesystem.h"
 #include "core/file_sys/vfs/vfs.h"
@@ -28,7 +30,8 @@ class IDirectory;
 class IFileSystem final : public ServiceFramework<IFileSystem> {
 public:
     explicit IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
-                         bool is_save_data = false, std::function<void()> on_commit_ = {});
+                         bool is_save_data = false, std::function<void()> on_commit_ = {},
+                         std::shared_ptr<Common::SaveVault::WriteEpoch> write_epoch_ = {});
 
     Result CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path, s32 option,
                       s64 size);
@@ -63,6 +66,7 @@ private:
     std::unique_ptr<FileSys::Fsa::IFileSystem> backend;
     SizeGetter size_getter;
     std::function<void()> on_commit;
+    std::shared_ptr<Common::SaveVault::WriteEpoch> write_epoch;
 };
 
 } // namespace Service::FileSystem

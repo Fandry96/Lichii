@@ -9,7 +9,9 @@
 #include <filesystem>
 #include <functional>
 #include <iterator>
+#include <memory>
 #include <string>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -17,6 +19,7 @@
 
 #include "common/assert.h"
 #include "common/common_types.h"
+#include "common/fs/path_util.h"
 #include "common/hex_util.h"
 #include "common/logging.h"
 #include "common/save_vault.h"
@@ -54,10 +57,42 @@ namespace Service::FileSystem {
 
 namespace {
 
-std::function<void()> MakeSaveVaultCommitCallback(FileSys::SaveDataSpaceId space_id,
-                                                  const FileSys::SaveDataAttribute& attribute,
-                                                  u64 resolved_program_id,
-                                                  const FileSys::VirtualDir& dir) {
+struct SaveVaultHooks {
+    std::function<void()> on_commit;
+    std::shared_ptr<Common::SaveVault::WriteEpoch> write_epoch;
+};
+
+bool IsCanonicalDeviceSavePath(Core::System& system, u64 resolved_program_id,
+                               const FileSys::SaveDataAttribute& attribute,
+                               const std::filesystem::path& save_path) {
+    if (attribute.user_id == u128{}) {
+        return true;
+    }
+    const auto save_dir = Common::FS::GetEdenPath(Common::FS::EdenPath::SaveDir);
+    const auto vfs = system.GetFilesystem();
+    if (vfs == nullptr) {
+        return false;
+    }
+    const auto vfs_save_dir =
+        vfs->OpenDirectory(Common::FS::PathToUTF8String(save_dir), FileSys::OpenMode::Read);
+    if (vfs_save_dir == nullptr) {
+        return false;
+    }
+    const auto rel = FileSys::SaveDataFactory::GetFullPath(
+        {}, vfs_save_dir, FileSys::SaveDataSpaceId::User, FileSys::SaveDataType::Device,
+        resolved_program_id, u128{}, 0);
+    const auto canonical_path =
+        Common::FS::RemoveTrailingSeparators(Common::FS::ConcatPathSafe(save_dir, rel));
+    std::error_code ec;
+    if (std::filesystem::equivalent(save_path, canonical_path, ec) && !ec) {
+        return true;
+    }
+    return save_path.lexically_normal() == canonical_path.lexically_normal();
+}
+
+SaveVaultHooks MakeSaveVaultHooks(Core::System& system, FileSys::SaveDataSpaceId space_id,
+                                  const FileSys::SaveDataAttribute& attribute,
+                                  u64 resolved_program_id, const FileSys::VirtualDir& dir) {
     if (space_id != FileSys::SaveDataSpaceId::User ||
         (attribute.type != FileSys::SaveDataType::Account &&
          attribute.type != FileSys::SaveDataType::Device) ||
@@ -68,23 +103,33 @@ std::function<void()> MakeSaveVaultCommitCallback(FileSys::SaveDataSpaceId space
     if (!save_path.has_value()) {
         return {};
     }
+    if (attribute.type == FileSys::SaveDataType::Device &&
+        !IsCanonicalDeviceSavePath(system, resolved_program_id, attribute, *save_path)) {
+        return {};
+    }
     std::string scope_id =
         attribute.type == FileSys::SaveDataType::Device
             ? std::string{"device"}
             : fmt::format("{:016X}{:016X}", attribute.user_id[1], attribute.user_id[0]);
-    return [resolved_program_id, scope_id = std::move(scope_id),
-            save_path = std::move(*save_path)]() {
-        if (!Settings::values.enable_save_vault.GetValue()) {
-            return;
-        }
-        try {
-            Common::SaveVault::EnqueueAutoSnapshot(Common::SaveVault::DefaultVaultRoot(),
-                                                   resolved_program_id, scope_id, save_path);
-        } catch (const std::exception& e) {
-            LOG_ERROR(Service_FS, "SaveVault post-commit hook failed: {}", e.what());
-        } catch (...) {
-            LOG_ERROR(Service_FS, "SaveVault post-commit hook failed with unknown exception");
-        }
+    auto write_epoch = Common::SaveVault::GetWriteEpoch(*save_path);
+    return SaveVaultHooks{
+        .on_commit =
+            [resolved_program_id, scope_id = std::move(scope_id),
+             save_path = std::move(*save_path)]() {
+                if (!Settings::values.enable_save_vault.GetValue()) {
+                    return;
+                }
+                try {
+                    Common::SaveVault::EnqueueAutoSnapshot(
+                        Common::SaveVault::DefaultVaultRoot(), resolved_program_id, scope_id,
+                        save_path);
+                } catch (const std::exception& e) {
+                    LOG_ERROR(Service_FS, "SaveVault post-commit hook failed: {}", e.what());
+                } catch (...) {
+                    LOG_ERROR(Service_FS, "SaveVault post-commit hook failed with unknown exception");
+                }
+            },
+        .write_epoch = std::move(write_epoch),
     };
 }
 
@@ -345,11 +390,12 @@ Result FSP_SRV::OpenSaveDataFileSystem(OutInterface<IFileSystem> out_interface,
     }
 
     const u64 resolved_program_id = attribute.program_id != 0 ? attribute.program_id : program_id;
-    std::function<void()> on_commit =
-        MakeSaveVaultCommitCallback(space_id, attribute, resolved_program_id, dir);
+    auto vault_hooks =
+        MakeSaveVaultHooks(system, space_id, attribute, resolved_program_id, dir);
 
     *out_interface = std::make_shared<IFileSystem>(
-        system, std::move(dir), SizeGetter::FromStorageId(fsc, id), true, std::move(on_commit));
+        system, std::move(dir), SizeGetter::FromStorageId(fsc, id), true,
+        std::move(vault_hooks.on_commit), std::move(vault_hooks.write_epoch));
 
     R_SUCCEED();
 }
@@ -395,11 +441,12 @@ Result FSP_SRV::OpenSaveDataFileSystemBySystemSaveDataId(OutInterface<IFileSyste
     }
 
     const u64 resolved_program_id = attribute.program_id != 0 ? attribute.program_id : program_id;
-    std::function<void()> on_commit =
-        MakeSaveVaultCommitCallback(space_id, attribute, resolved_program_id, dir);
+    auto vault_hooks =
+        MakeSaveVaultHooks(system, space_id, attribute, resolved_program_id, dir);
 
     *out_interface = std::make_shared<IFileSystem>(
-        system, std::move(dir), SizeGetter::FromStorageId(fsc, id), true, std::move(on_commit));
+        system, std::move(dir), SizeGetter::FromStorageId(fsc, id), true,
+        std::move(vault_hooks.on_commit), std::move(vault_hooks.write_epoch));
 
     R_SUCCEED();
 }

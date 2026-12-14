@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <filesystem>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -562,4 +563,239 @@ TEST_CASE("SaveVault skips blob collection when manifest inventory is incomplete
     const fs::path blob1 =
         scope_dir / "blobs" / Common::FS::ToU8String(fmt::format("{}.zst", s1->files.front().hash));
     CHECK(fs::exists(blob1));
+}
+
+TEST_CASE("SaveVault treats manifest filename/id mismatch as incomplete inventory",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "save.bin", "payload-1");
+    const auto s1 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "s1",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(s1.has_value());
+
+    WriteBinaryFile(live / "save.bin", "payload-2");
+    const auto s2 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "s2",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(s2.has_value());
+
+    const fs::path scope_dir = SaveVault::ScopeDir(vault, TestTitleId, TestScope);
+    const fs::path orig_manifest = scope_dir / "manifests" / Common::FS::ToU8String(s1->id + ".json");
+    const fs::path renamed_manifest = scope_dir / "manifests" / "renamed_manifest.json";
+    std::error_code ec;
+    fs::rename(orig_manifest, renamed_manifest, ec);
+    REQUIRE(!ec);
+
+    CHECK_FALSE(SaveVault::PruneSnapshots(vault, TestTitleId, TestScope, 1, BaseEpochMs + 2'000));
+    REQUIRE(SaveVault::DeleteSnapshot(vault, TestTitleId, TestScope, s2->id));
+
+    const fs::path blob1 =
+        scope_dir / "blobs" / Common::FS::ToU8String(fmt::format("{}.zst", s1->files.front().hash));
+    CHECK(fs::exists(blob1));
+}
+
+TEST_CASE("SaveVault AutoCommit repairs unreadable matching snapshot instead of skipping",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "save.bin", "same-content");
+    const auto s1 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 30'000,
+                                   .now_ms_override = BaseEpochMs});
+    REQUIRE(s1.has_value());
+
+    const fs::path blob = SaveVault::ScopeDir(vault, TestTitleId, TestScope) / "blobs" /
+                          Common::FS::ToU8String(fmt::format("{}.zst", s1->files.front().hash));
+    WriteBinaryFile(blob, "corrupted-zstd");
+
+    const auto s2 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 30'000,
+                                   .now_ms_override = BaseEpochMs + 60'000});
+    REQUIRE(s2.has_value());
+
+    const fs::path verify_dir = tmp.root / "verify";
+    const auto res = SaveVault::RestoreSnapshot(vault, TestTitleId, TestScope, s2->id, verify_dir);
+    REQUIRE(res.success);
+    CHECK(ReadBinaryFile(verify_dir / "save.bin") == "same-content");
+}
+
+TEST_CASE("SaveVault rejects captures overlapping live mutations or tree drift",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "a.bin", "A0");
+    WriteBinaryFile(live / "b.bin", "B0");
+    const auto base = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "base",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(base.has_value());
+
+    // Simulate a concurrent mutation between Pass 1 (cached A0) and Pass 2 verification.
+    {
+        SaveVault::Detail::SetPreVerifyHookForTest([&] {
+            WriteBinaryFile(live / "a.bin", "A1");
+            WriteBinaryFile(live / "b.bin", "B1");
+        });
+        SCOPE_EXIT {
+            SaveVault::Detail::SetPreVerifyHookForTest({});
+        };
+        const auto torn = SaveVault::CreateSnapshot(
+            vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
+            SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
+                                       .now_ms_override = BaseEpochMs + 1'000});
+        CHECK_FALSE(torn.has_value());
+    }
+    REQUIRE(SaveVault::ListSnapshots(vault, TestTitleId, TestScope).size() == 1);
+
+    // Active WriteEpoch overlap also rejects capture even if files end up identical (ABA).
+    {
+        const SaveVault::ScopedWriteEpoch active_write{SaveVault::GetWriteEpoch(live)};
+        const auto overlapped = SaveVault::CreateSnapshot(
+            vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
+            SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
+                                       .now_ms_override = BaseEpochMs + 2'000});
+        CHECK_FALSE(overlapped.has_value());
+    }
+}
+
+TEST_CASE("SaveVault retains newly created snapshot on clock rollback and returns nullopt for zero cap",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    for (int i = 1; i <= 16; ++i) {
+        WriteBinaryFile(live / "slot.sav", fmt::format("future-{}", i));
+        const auto s = SaveVault::CreateSnapshot(
+            vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, {},
+            SaveVault::SnapshotOptions{.max_unpinned = 16,
+                                       .now_ms_override = BaseEpochMs + static_cast<u64>(i) * HourMs});
+        REQUIRE(s.has_value());
+    }
+
+    // Clock rollback into bucket 16 (older than snapshot 16): new snapshot must still survive.
+    WriteBinaryFile(live / "slot.sav", "rolled-back");
+    const auto rolled = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "rollback",
+        SaveVault::SnapshotOptions{.max_unpinned = 16,
+                                   .now_ms_override = BaseEpochMs + 16 * HourMs - 10'000});
+    REQUIRE(rolled.has_value());
+
+    const auto listed = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+    REQUIRE(listed.size() == 16);
+    bool found_rolled = false;
+    for (const auto& snap : listed) {
+        if (snap.id == rolled->id) {
+            found_rolled = true;
+        }
+    }
+    CHECK(found_rolled);
+
+    // Zero cap cannot retain unpinned snapshots, so CreateSnapshot returns nullopt.
+    WriteBinaryFile(live / "slot.sav", "zero-cap");
+    const auto zero_cap = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, {},
+        SaveVault::SnapshotOptions{.max_unpinned = 0,
+                                   .now_ms_override = BaseEpochMs + 17 * HourMs});
+    CHECK_FALSE(zero_cap.has_value());
+}
+
+TEST_CASE("SaveVault stages target before PreRestore, backs up empty live dir, and surfaces recovery/warnings",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "slot.sav", "nonempty");
+    const auto nonempty = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "nonempty",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(nonempty.has_value());
+
+    // Empty the live directory and corrupt the target blob: restore must fail without writing PreRestore.
+    std::error_code ec;
+    fs::remove(live / "slot.sav", ec);
+    REQUIRE(!ec);
+    const fs::path target_blob =
+        SaveVault::ScopeDir(vault, TestTitleId, TestScope) / "blobs" /
+        Common::FS::ToU8String(fmt::format("{}.zst", nonempty->files.front().hash));
+    std::vector<u8> saved_blob;
+    {
+        const std::string raw_blob = ReadBinaryFile(target_blob);
+        saved_blob.assign(raw_blob.begin(), raw_blob.end());
+    }
+    WriteBinaryFile(target_blob, "corrupt");
+
+    const auto failed_restore = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, nonempty->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    CHECK_FALSE(failed_restore.success);
+    CHECK_FALSE(failed_restore.pre_restore_snapshot.has_value());
+    REQUIRE(SaveVault::ListSnapshots(vault, TestTitleId, TestScope).size() == 1);
+
+    // Repair target blob; restore onto existing empty live dir creates PreRestore backup of empty tree.
+    WriteBinaryFile(target_blob, std::string_view(reinterpret_cast<const char*>(saved_blob.data()),
+                                                  saved_blob.size()));
+    WriteBinaryFile(live / "orphan.tmp", "tmp-data");
+    const auto ok_restore = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, nonempty->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 2'000});
+    REQUIRE(ok_restore.success);
+    REQUIRE(ok_restore.pre_restore_snapshot.has_value());
+    CHECK(ok_restore.pre_restore_snapshot->file_count == 0);
+    REQUIRE(ok_restore.recovery_dir.has_value());
+    CHECK(fs::exists(*ok_restore.recovery_dir / "orphan.tmp"));
+    CHECK(ReadBinaryFile(live / "slot.sav") == "nonempty");
+
+    // Restoring the empty PreRestore snapshot returns live back to empty.
+    const auto undo_to_empty = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, ok_restore.pre_restore_snapshot->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 3'000});
+    REQUIRE(undo_to_empty.success);
+    CHECK(ListFilesInDir(live).empty());
+
+    // Exception during post-commit housekeeping must warn without failing a committed restore.
+    {
+        SaveVault::Detail::SetPostSwapHookForTest(
+            [] { throw std::runtime_error("simulated post-commit failure"); });
+        SCOPE_EXIT {
+            SaveVault::Detail::SetPostSwapHookForTest({});
+        };
+        const auto warned_restore = SaveVault::RestoreSnapshot(
+            vault, TestTitleId, TestScope, nonempty->id, live,
+            SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 4'000});
+        CHECK(warned_restore.success);
+        CHECK_FALSE(warned_restore.warning.empty());
+        CHECK(ReadBinaryFile(live / "slot.sav") == "nonempty");
+    }
+}
+
+TEST_CASE("SaveVault WaitForPendingSnapshots honors bounded timeout", "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+    WriteBinaryFile(live / "save.bin", "timed-wait");
+
+    SaveVault::Detail::SetWorkerPausedForTest(true);
+    {
+        SCOPE_EXIT {
+            SaveVault::Detail::SetWorkerPausedForTest(false);
+        };
+        SaveVault::EnqueueAutoSnapshot(
+            vault, TestTitleId, TestScope, live,
+            SaveVault::SnapshotOptions{.min_auto_interval_ms = 0, .now_ms_override = BaseEpochMs});
+        CHECK_FALSE(SaveVault::WaitForPendingSnapshots(std::chrono::milliseconds{20}));
+    }
+    CHECK(SaveVault::WaitForPendingSnapshots(std::chrono::milliseconds{5'000}));
+    CHECK(SaveVault::ListSnapshots(vault, TestTitleId, TestScope).size() == 1);
 }
