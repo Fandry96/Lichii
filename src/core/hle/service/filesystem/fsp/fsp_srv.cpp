@@ -238,10 +238,12 @@ Result FSP_SRV::CreateSaveDataFileSystem(FileSys::SaveDataCreationInfo save_crea
     LOG_DEBUG(Service_FS, "called save_struct = {}, uid = {:016X}{:016X}", save_struct.DebugInfo(),
               uid[1], uid[0]);
 
-    const bool no_journal = (save_create_struct.journal_size == 0);
+    const auto journal_mode = (save_create_struct.journal_size == 0)
+                                  ? SaveDataController::JournalMode::NoJournal
+                                  : SaveDataController::JournalMode::Enabled;
     FileSys::VirtualDir save_data_dir{};
     R_RETURN(save_data_controller->CreateSaveData(&save_data_dir, FileSys::SaveDataSpaceId::User,
-                                                  save_struct, no_journal));
+                                                  save_struct, journal_mode));
 }
 
 Result FSP_SRV::CreateSaveDataFileSystemBySystemSaveDataId(
@@ -255,12 +257,14 @@ Result FSP_SRV::CreateSaveDataFileSystemBySystemSaveDataId(
 
 Result FSP_SRV::CreateSaveDataFileSystemWithCreationInfo2(
     FileSys::SaveDataCreationInfo2 save_data_creation_info) {
-    const bool no_journal =
+    const auto journal_mode =
         (save_data_creation_info.format_type == FileSys::SaveDataFormatType::NoJournal ||
-         save_data_creation_info.journal_size == 0);
+         save_data_creation_info.journal_size == 0)
+            ? SaveDataController::JournalMode::NoJournal
+            : SaveDataController::JournalMode::Enabled;
     FileSys::VirtualDir save_data_dir{};
     R_RETURN(save_data_controller->CreateSaveData(&save_data_dir, save_data_creation_info.space_id,
-                                                  save_data_creation_info.attribute, no_journal));
+                                                  save_data_creation_info.attribute, journal_mode));
 }
 
 Result FSP_SRV::IsExFatSupported(Out<bool> out_is_supported) {
