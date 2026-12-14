@@ -94,6 +94,9 @@ Result WrapSaveDirectoryIfReal(Core::System& system, FileSys::VirtualDir* out_sa
     std::error_code ec;
     const bool has_no_journal_marker =
         std::filesystem::exists(GetNoJournalMarkerPath(*real_dir), ec);
+    if (ec) {
+        return ResultUnknown;
+    }
     const u64 resolved_program_id =
         attribute.program_id != 0 ? attribute.program_id : factory.GetProgramId();
     const bool can_wrap = Settings::values.enable_save_journal.GetValue() && !force_no_journal &&

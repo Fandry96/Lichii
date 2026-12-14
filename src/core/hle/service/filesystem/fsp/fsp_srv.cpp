@@ -258,8 +258,7 @@ Result FSP_SRV::CreateSaveDataFileSystemBySystemSaveDataId(
 Result FSP_SRV::CreateSaveDataFileSystemWithCreationInfo2(
     FileSys::SaveDataCreationInfo2 save_data_creation_info) {
     const auto journal_mode =
-        (save_data_creation_info.format_type == FileSys::SaveDataFormatType::NoJournal ||
-         save_data_creation_info.journal_size == 0)
+        (save_data_creation_info.format_type == FileSys::SaveDataFormatType::NoJournal)
             ? SaveDataController::JournalMode::NoJournal
             : SaveDataController::JournalMode::Enabled;
     FileSys::VirtualDir save_data_dir{};

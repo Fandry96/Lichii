@@ -6,8 +6,10 @@
 #pragma once
 
 #include <memory>
+#include <optional>
 #include <vector>
 
+#include "core/file_sys/vfs/vfs_types.h"
 #include "core/hle/service/service.h"
 
 namespace Service::FileSystem {
@@ -23,7 +25,14 @@ public:
     Result Commit();
 
 private:
+    struct PendingFinalization {
+        u64 tx_id{};
+        FileSys::VirtualDir decision_owner;
+        std::vector<FileSys::VirtualDir> remaining_tx;
+    };
+
     std::vector<std::shared_ptr<IFileSystem>> filesystems;
+    std::optional<PendingFinalization> pending_finalization;
 };
 
 } // namespace Service::FileSystem

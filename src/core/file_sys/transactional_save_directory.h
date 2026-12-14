@@ -108,6 +108,7 @@ private:
     std::shared_ptr<TransactionState> state;
     std::string rel_path;
     OpenMode perms;
+    u64 pending_direct_commit_owner{};
 };
 
 } // namespace FileSys
