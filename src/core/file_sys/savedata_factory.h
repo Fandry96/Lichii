@@ -48,6 +48,10 @@ public:
 
     void SetAutoCreate(bool state);
 
+    ProgramId GetProgramId() const {
+        return program_id;
+    }
+
 private:
     Core::System& system;
     ProgramId program_id;

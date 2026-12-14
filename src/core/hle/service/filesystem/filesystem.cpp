@@ -230,9 +230,7 @@ Result VfsDirectoryServiceWrapper::RenameDirectory(const std::string& src_path_,
         return FileSys::ResultPathNotFound;
 
     if (Common::FS::GetParentPath(src_path) == Common::FS::GetParentPath(dest_path)) {
-        std::string full_src_path = backing->GetFullPath() + "/" + src_path;
-        std::string full_dest_path = backing->GetFullPath() + "/" + dest_path;
-        if (!Common::FS::RenameDir(full_src_path, full_dest_path)) {
+        if (!backing->RenameSubdirectory(src_path, dest_path)) {
             return ResultUnknown;
         }
         return ResultSuccess;
@@ -325,6 +323,14 @@ Result VfsDirectoryServiceWrapper::GetFileTimeStampRaw(
 
     *out_file_time_stamp_raw = dir->GetFileTimeStamp(Common::FS::GetFilename(path));
     return ResultSuccess;
+}
+
+Result VfsDirectoryServiceWrapper::CommitDirectory() const {
+    R_RETURN(backing->CommitDirectory());
+}
+
+Result VfsDirectoryServiceWrapper::RollbackDirectory() const {
+    R_RETURN(backing->RollbackDirectory());
 }
 
 FileSystemController::FileSystemController(Core::System& system_) : system{system_} {}
