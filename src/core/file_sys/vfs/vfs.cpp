@@ -194,6 +194,32 @@ Result VfsDirectory::RollbackDirectory() {
     return ResultNotImplemented;
 }
 
+Result VfsDirectory::PrepareCommit(u64, std::string_view) {
+    return ResultSuccess;
+}
+
+Result VfsDirectory::FinalizeCommit(u64) {
+    return ResultSuccess;
+}
+
+bool VfsDirectory::RevertPreparedCommit(u64) {
+    return true;
+}
+
+std::string VfsDirectory::GetCommitDecisionPath(u64) const {
+    return {};
+}
+
+std::string VfsDirectory::GetCommitMarkerPath() const {
+    return {};
+}
+
+Result VfsDirectory::RecordCommitDecision(u64, const std::vector<std::string>&) {
+    return ResultSuccess;
+}
+
+void VfsDirectory::ClearCommitDecision(u64) {}
+
 std::optional<u8> VfsFile::ReadByte(std::size_t offset) const {
     u8 out{};
     const std::size_t size = Read(&out, sizeof(u8), offset);

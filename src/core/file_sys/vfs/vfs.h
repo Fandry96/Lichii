@@ -31,6 +31,8 @@ union Result;
 
 namespace FileSys {
 
+class RealVfsDirectory;
+
 // An enumeration representing what can be at the end of a path in a VfsFilesystem
 enum class VfsEntryType {
     None,
@@ -221,6 +223,22 @@ public:
     virtual std::shared_ptr<const std::atomic_bool> WatchWritebackErrors() {
         return {};
     }
+
+    virtual RealVfsDirectory* AsRealDirectory() {
+        return nullptr;
+    }
+
+    virtual bool SupportsTwoPhaseCommit() const {
+        return false;
+    }
+
+    virtual Result PrepareCommit(u64 owner_id = 0, std::string_view decision_path = {});
+    virtual Result FinalizeCommit(u64 owner_id = 0);
+    virtual bool RevertPreparedCommit(u64 owner_id = 0);
+    virtual std::string GetCommitDecisionPath(u64 owner_id) const;
+    virtual std::string GetCommitMarkerPath() const;
+    virtual Result RecordCommitDecision(u64 owner_id, const std::vector<std::string>& marker_paths);
+    virtual void ClearCommitDecision(u64 owner_id);
 
     // Retrieves the file located at path as if the current directory was root. Returns nullptr if
     // not found.

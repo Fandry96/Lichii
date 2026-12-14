@@ -13,12 +13,19 @@ namespace Service::FileSystem {
 
 class SaveDataController {
 public:
+    enum class JournalMode {
+        PreserveExisting,
+        Enabled,
+        NoJournal,
+    };
+
     explicit SaveDataController(Core::System& system,
                                 std::shared_ptr<FileSys::SaveDataFactory> factory_);
     ~SaveDataController();
 
     Result CreateSaveData(FileSys::VirtualDir* out_save_data, FileSys::SaveDataSpaceId space,
-                          const FileSys::SaveDataAttribute& attribute, bool no_journal = false);
+                          const FileSys::SaveDataAttribute& attribute,
+                          JournalMode journal_mode = JournalMode::PreserveExisting);
     Result OpenSaveData(FileSys::VirtualDir* out_save_data, FileSys::SaveDataSpaceId space,
                         const FileSys::SaveDataAttribute& attribute);
     Result OpenSaveDataSpace(FileSys::VirtualDir* out_save_data_space,

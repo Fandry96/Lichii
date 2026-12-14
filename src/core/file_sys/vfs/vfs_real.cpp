@@ -72,6 +72,42 @@ bool IsWithinRoot(std::string_view root, std::string_view full_path) {
            full_path[root.size()] == '/' || full_path[root.size()] == '\\';
 }
 
+std::string NormalizePathForComparison(std::string_view path) {
+    const auto sanitized = FS::SanitizePath(path, FS::DirectorySeparator::PlatformDefault);
+    if (sanitized.empty()) {
+        return {};
+    }
+    std::error_code ec;
+    const auto fs_path = std::filesystem::path{FS::ToU8String(sanitized)};
+    auto canonical = std::filesystem::weakly_canonical(fs_path, ec);
+    const auto& chosen = (ec || canonical.empty()) ? fs_path.lexically_normal() : canonical;
+#ifdef _WIN32
+    auto wide = chosen.native();
+    if (!wide.empty()) {
+        CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size()));
+    }
+    return FS::SanitizePath(FS::PathToUTF8String(std::filesystem::path{std::move(wide)}),
+                            FS::DirectorySeparator::PlatformDefault);
+#else
+    return FS::SanitizePath(FS::PathToUTF8String(chosen), FS::DirectorySeparator::PlatformDefault);
+#endif
+}
+
+std::string RemapRenamedPath(const std::string& existing_path, const std::string& old_root,
+                             const std::string& new_root, const std::string& canonical_old_root) {
+    if (IsWithinRoot(old_root, existing_path)) {
+        return new_root + existing_path.substr(old_root.size());
+    }
+    if (!canonical_old_root.empty()) {
+        const auto canonical_existing = NormalizePathForComparison(existing_path);
+        if (IsWithinRoot(canonical_old_root, canonical_existing)) {
+            const auto suffix = canonical_existing.substr(canonical_old_root.size());
+            return FS::SanitizePath(new_root + suffix, FS::DirectorySeparator::PlatformDefault);
+        }
+    }
+    return {};
+}
+
 constexpr FS::FileAccessMode ModeFlagsToFileAccessMode(OpenMode mode) {
     switch (mode) {
     case OpenMode::Read:
@@ -202,7 +238,7 @@ std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::pa
     const auto path = FS::SanitizePath(FS::PathToUTF8String(destination),
                                        FS::DirectorySeparator::PlatformDefault);
     std::unique_lock lk{list_lock};
-    CloseCachedReferenceLocked(lk, path);
+    CloseFilesUnderPathLocked(lk, path);
 
     std::error_code ec;
 #ifdef _WIN32
@@ -215,23 +251,91 @@ std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::pa
     if (!ec) {
         if (const auto entry = cache.find(path); entry != cache.end()) {
             entry->second.reference->size.reset();
+        } else {
+            const auto canonical_dest = NormalizePathForComparison(path);
+            for (auto& [cached_path, cached_entry] : cache) {
+                if (NormalizePathForComparison(cached_path) == canonical_dest) {
+                    cached_entry.reference->size.reset();
+                }
+            }
         }
     }
     return ec;
 }
 
 bool RealVfsFilesystem::CloseFilesUnderPath(std::string_view dir_path) {
+    std::unique_lock lk{list_lock};
+    return CloseFilesUnderPathLocked(lk, dir_path);
+}
+
+void RealVfsFilesystem::RegisterWritebackObserver(std::string_view dir_path,
+                                                  std::shared_ptr<std::atomic_bool> failed) {
+    if (!failed) {
+        return;
+    }
+    const auto sanitized = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
+    std::scoped_lock lk{list_lock};
+    std::erase_if(writeback_observers,
+                  [](const auto& observer) { return observer.failed.expired(); });
+    writeback_observers.push_back({sanitized, std::move(failed)});
+}
+
+bool RealVfsFilesystem::RenameDirectory(std::string_view old_path_, std::string_view new_path_) {
+    const auto old_path = FS::SanitizePath(old_path_, FS::DirectorySeparator::PlatformDefault);
+    const auto new_path = FS::SanitizePath(new_path_, FS::DirectorySeparator::PlatformDefault);
+    if (old_path.empty() || new_path.empty() || old_path == new_path) {
+        return false;
+    }
+    std::unique_lock lk{list_lock};
+    CloseFilesUnderPathLocked(lk, old_path);
+
+    const auto canonical_old = NormalizePathForComparison(old_path);
+    std::vector<std::pair<std::string, std::string>> to_rekey;
+    for (const auto& [cached_path, entry] : cache) {
+        auto remapped = RemapRenamedPath(cached_path, old_path, new_path, canonical_old);
+        if (!remapped.empty()) {
+            to_rekey.emplace_back(cached_path, std::move(remapped));
+        }
+    }
+
+    if (!FS::RenameDir(old_path, new_path)) {
+        return false;
+    }
+
+    for (const auto& [old_key, new_key] : to_rekey) {
+        if (auto dst_it = cache.find(new_key); dst_it != cache.end()) {
+            DetachReferenceLocked(dst_it);
+        }
+        if (const auto src_it = cache.find(old_key); src_it != cache.end()) {
+            auto node = cache.extract(src_it);
+            node.key() = new_key;
+            node.mapped().reference->path = new_key;
+            cache.insert(std::move(node));
+        }
+    }
+    return true;
+}
+
+bool RealVfsFilesystem::CloseFilesUnderPathLocked(std::unique_lock<std::mutex>& lk,
+                                                  std::string_view dir_path) {
     const auto root = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
     if (root.empty()) {
         return true;
     }
+    const auto canonical_root = NormalizePathForComparison(root);
+    const auto matches_root = [&](const std::string& candidate) {
+        if (IsWithinRoot(root, candidate)) {
+            return true;
+        }
+        return !canonical_root.empty() &&
+               IsWithinRoot(canonical_root, NormalizePathForComparison(candidate));
+    };
 
-    std::unique_lock lk{list_lock};
     bool ok = true;
     while (true) {
         FileReference* target = nullptr;
         for (auto& ref : open_references) {
-            if (IsWithinRoot(root, ref.path)) {
+            if (matches_root(ref.path)) {
                 target = &ref;
                 break;
             }
@@ -350,13 +454,10 @@ VirtualDir RealVfsFilesystem::CopyDirectory(std::string_view old_path_,
 
 VirtualDir RealVfsFilesystem::MoveDirectory(std::string_view old_path_,
                                             std::string_view new_path_) {
-    const auto old_path = FS::SanitizePath(old_path_, FS::DirectorySeparator::PlatformDefault);
-    const auto new_path = FS::SanitizePath(new_path_, FS::DirectorySeparator::PlatformDefault);
-
-    if (!FS::RenameDir(old_path, new_path)) {
+    if (!RenameDirectory(old_path_, new_path_)) {
         return nullptr;
     }
-    return OpenDirectory(new_path, OpenMode::ReadWrite);
+    return OpenDirectory(new_path_, OpenMode::ReadWrite);
 }
 
 bool RealVfsFilesystem::DeleteDirectory(std::string_view path_) {
@@ -456,7 +557,9 @@ void RealVfsFilesystem::CloseFileLocked(FileReference& reference) {
         if (!reference.file->Close() || had_error) {
             reference.pending_close_error = true;
             for (const auto& observer : writeback_observers) {
-                if (IsWithinRoot(observer.path, reference.path)) {
+                if (IsWithinRoot(observer.path, reference.path) ||
+                    IsWithinRoot(NormalizePathForComparison(observer.path),
+                                 NormalizePathForComparison(reference.path))) {
                     if (const auto failed = observer.failed.lock()) {
                         failed->store(true);
                     }
@@ -823,8 +926,7 @@ bool RealVfsDirectory::RenameSubdirectory(std::string_view src_path, std::string
     if (!IsWithinRoot(sanitized_root, full_src) || !IsWithinRoot(sanitized_root, full_dest)) {
         return false;
     }
-    base.CloseFilesUnderPath(full_src);
-    return FS::RenameDir(full_src, full_dest);
+    return base.RenameDirectory(full_src, full_dest);
 }
 
 std::string RealVfsDirectory::GetFullPath() const {
