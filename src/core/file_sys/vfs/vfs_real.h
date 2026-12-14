@@ -53,6 +53,9 @@ public:
     // Publishes a closed staging file. Existing VFS readers reopen the destination on next use.
     std::error_code ReplaceFileContents(const std::filesystem::path& staging,
                                         const std::filesystem::path& destination);
+    // Closes every open FileReference under dir_path. Returns false if any closed reference
+    // encountered a pending writeback error.
+    bool CloseFilesUnderPath(std::string_view dir_path);
     bool DeleteFile(std::string_view path) override;
     VirtualDir OpenDirectory(std::string_view path, OpenMode perms = OpenMode::Read) override;
     VirtualDir CreateDirectory(std::string_view path,
@@ -165,8 +168,13 @@ public:
     bool DeleteFile(std::string_view name) override;
     Result DeleteFileWithResult(std::string_view name) override;
     bool Rename(std::string_view name) override;
+    bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path) override;
     std::string GetFullPath() const override;
     std::map<std::string, VfsEntryType, std::less<>> GetEntries() const override;
+
+    RealVfsFilesystem& GetFilesystem() const {
+        return base;
+    }
 
 private:
     template <typename T, typename R>

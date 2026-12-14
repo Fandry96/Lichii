@@ -160,6 +160,7 @@ add_executable(tests
     core/compressed_storage_read_count.cpp
     core/vfs_real.cpp
     core/vfs_file_flush.cpp
+    core/transactional_save.cpp
     core/kip_ini.cpp
     core/add_on_application_id.cpp
     core/ncz_cache.cpp
