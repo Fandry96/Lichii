@@ -30,6 +30,7 @@ struct FileReference : public Common::IntrusiveListBaseNode<FileReference> {
     std::string path;
     std::optional<u64> size;
     std::shared_ptr<Common::FS::IOFile> file{};
+    std::weak_ptr<VfsFile> self_file{};
     bool pending_close_error{};
     bool detached{};
     bool wrote{};
@@ -91,6 +92,7 @@ public:
     // Closes every open FileReference under dir_path. Returns false if any closed reference
     // encountered a pending writeback error.
     bool CloseFilesUnderPath(std::string_view dir_path);
+    bool CloseFilesUnderPaths(const std::vector<std::string>& dir_paths);
     void RegisterWritebackObserver(std::string_view dir_path,
                                    std::shared_ptr<std::atomic_bool> failed);
     bool RenameDirectory(std::string_view old_path, std::string_view new_path);
@@ -129,6 +131,9 @@ private:
     static bool CloseFilesUnderPathLocked(RealVfsSharedState& state,
                                           std::unique_lock<std::mutex>& lk,
                                           std::string_view dir_path);
+    static bool CloseFilesUnderPathsLocked(RealVfsSharedState& state,
+                                           std::unique_lock<std::mutex>& lk,
+                                           const std::vector<std::string_view>& dir_paths);
     static void CloseReferenceLocked(RealVfsSharedState& state, FileReference& reference);
     static void CloseFileLocked(RealVfsSharedState& state, FileReference& reference);
     static void EvictSingleReferenceLocked(RealVfsSharedState& state);

@@ -14,6 +14,7 @@
 #endif
 
 #include <catch2/catch_test_macros.hpp>
+#include <fmt/format.h>
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
@@ -550,7 +551,8 @@ TEST_CASE("TransactionalSaveDirectory reverts file-to-directory replacement and 
     REQUIRE(manager.Commit() == ResultSuccess);
     CHECK(std::filesystem::is_directory(save1_dir / "slot"));
 
-    // 2. Finalize failure on RemoveCommitMarker retains .prev and skips PostCommitCallback.
+    // 2. Finalize failure on RemoveCommitMarker retains .prev and skips PostCommitCallback;
+    //    retrying CommitDirectory after fault clears finishes finalization and fires callback.
     WriteHostFile(save1_dir / "final.bin", "v1");
     auto tx2 = FileSys::TransactionalSaveDirectory::Create(save1_dir);
     WriteVfsFile(tx2->GetFile("final.bin"), "v2");
@@ -573,6 +575,13 @@ TEST_CASE("TransactionalSaveDirectory reverts file-to-directory replacement and 
     CHECK(std::filesystem::exists(committing));
     CHECK(std::filesystem::exists(prev_dir / "final.bin"));
     CHECK(tx2->IsDirty());
+
+    FileSys::SetSaveJournalFaultHookForTest(nullptr);
+    REQUIRE(tx2->CommitDirectory() == ResultSuccess);
+    CHECK(callback_fired);
+    CHECK_FALSE(std::filesystem::exists(committing));
+    CHECK_FALSE(std::filesystem::exists(prev_dir));
+    CHECK_FALSE(tx2->IsDirty());
 }
 
 TEST_CASE("TransactionalSaveDirectory preserves tombstones, freezes prepared mutations, and enforces commit ownership",
@@ -725,4 +734,193 @@ TEST_CASE("RealVfsDirectory RenameSubdirectory keeps open file handles readable 
     WriteVfsFile(tx->GetFile("main.bin"), "v2");
     REQUIRE(tx->CommitDirectory() == ResultSuccess);
     CHECK(ReadHostFile(live_dir / "main.bin") == "v2");
+}
+
+TEST_CASE("TransactionalSaveDirectory rejects wrong-type manifest and unreadable decision without rollback",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-bad-json"};
+    const auto live_dir = temp / "01000000000A0000";
+    const auto journal_dir = temp / ".lichii_save_journal";
+    const auto prev_dir = journal_dir / "01000000000A0000.prev";
+    const auto committing = journal_dir / "01000000000A0000.committing";
+    WriteHostFile(live_dir / "data.bin", "new-or-live");
+    WriteHostFile(prev_dir / "data.bin", "old-backup");
+
+    // 1. Wrong-type manifest version ("2" string instead of number) must fail recovery safely.
+    WriteHostFile(committing, R"({"version":"2","tx_id":1,"prev_files":["data.bin"]})");
+    {
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK(tx->HasRecoveryFailed());
+        CHECK(std::filesystem::exists(committing));
+        CHECK(std::filesystem::exists(prev_dir / "data.bin"));
+        CHECK(tx->GetDirectoryRelative("") == nullptr);
+    }
+
+    // 2. Corrupt/empty shared commit decision must NOT be treated as absent (no rollback).
+    const auto decision_path = journal_dir / "multi_000000000000002a.committed";
+    WriteHostFile(decision_path, "");
+    WriteHostFile(committing,
+                  fmt::format(R"({{"version":2,"tx_id":42,"decision_file":"{}","prev_files":["data.bin"],"created_files":[],"created_dirs":[],"removed_dirs":[]}})",
+                              FS::PathToUTF8String(decision_path)));
+    {
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK(tx->HasRecoveryFailed());
+        CHECK(ReadHostFile(live_dir / "data.bin") == "new-or-live");
+        CHECK(std::filesystem::exists(committing));
+        CHECK(std::filesystem::exists(prev_dir / "data.bin"));
+    }
+}
+
+TEST_CASE("TransactionalSaveDirectory restores safely before publication and on repeated recovery",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-prepub-restore"};
+    const auto journal_dir = temp / ".lichii_save_journal";
+
+    // 1. Planned creation `slot` where live still has nonempty directory `slot/old.bin`.
+    {
+        const auto live_dir = temp / "save_dir_to_file";
+        const auto committing = journal_dir / "save_dir_to_file.committing";
+        WriteHostFile(live_dir / "slot" / "old.bin", "keep-old");
+        WriteHostFile(
+            committing,
+            R"({"version":2,"tx_id":10,"prev_files":[],"created_files":["slot"],"created_dirs":[],"removed_dirs":["slot"]})");
+
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK_FALSE(tx->HasRecoveryFailed());
+        CHECK(std::filesystem::is_directory(live_dir / "slot"));
+        CHECK(ReadHostFile(live_dir / "slot" / "old.bin") == "keep-old");
+        CHECK_FALSE(std::filesystem::exists(committing));
+    }
+
+    // 2. Planned child `slot/child.dat` where live still has (or already restored) regular file `slot`.
+    {
+        const auto live_dir = temp / "save_file_to_dir";
+        const auto prev_dir = journal_dir / "save_file_to_dir.prev";
+        const auto committing = journal_dir / "save_file_to_dir.committing";
+        WriteHostFile(live_dir / "slot", "orig-file");
+        WriteHostFile(prev_dir / "slot", "orig-file");
+        WriteHostFile(
+            committing,
+            R"({"version":2,"tx_id":11,"prev_files":["slot"],"created_files":["slot/child.dat"],"created_dirs":["slot"],"removed_dirs":[]})");
+
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK_FALSE(tx->HasRecoveryFailed());
+        CHECK(std::filesystem::is_regular_file(live_dir / "slot"));
+        CHECK(ReadHostFile(live_dir / "slot") == "orig-file");
+        CHECK_FALSE(std::filesystem::exists(committing));
+        CHECK_FALSE(std::filesystem::exists(prev_dir));
+    }
+}
+
+TEST_CASE("TransactionalSaveDirectory preserves active overlay during rollback recovery retry",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-overlay-retry"};
+    const auto live_dir = temp / "01000000000B0000";
+    WriteHostFile(live_dir / "a.bin", "a-v1");
+    WriteHostFile(live_dir / "b.bin", "b-v1");
+
+    auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+    WriteVfsFile(tx->GetFile("a.bin"), "a-v2");
+    WriteVfsFile(tx->GetFile("b.bin"), "b-v2");
+
+    // Publish a.bin, fail PublishReplace on b.bin, and fail RestoreReplace on a.bin.
+    FileSys::SetSaveJournalFaultHookForTest(
+        [](FileSys::SaveJournalFaultPoint point, std::string_view rel) {
+            return (point == FileSys::SaveJournalFaultPoint::PublishReplace && rel == "b.bin") ||
+                   (point == FileSys::SaveJournalFaultPoint::RestoreReplace && rel == "a.bin");
+        });
+    SCOPE_EXIT {
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+    };
+
+    CHECK(tx->CommitDirectory() != ResultSuccess);
+    CHECK(tx->HasRecoveryFailed());
+
+    // Clear fault and retry CommitDirectory: must recover a.bin WITHOUT deleting .work,
+    // then publish both a-v2 and b-v2!
+    FileSys::SetSaveJournalFaultHookForTest(nullptr);
+    REQUIRE(tx->CommitDirectory() == ResultSuccess);
+    CHECK_FALSE(tx->HasRecoveryFailed());
+    CHECK_FALSE(tx->IsDirty());
+    CHECK(ReadHostFile(live_dir / "a.bin") == "a-v2");
+    CHECK(ReadHostFile(live_dir / "b.bin") == "b-v2");
+}
+
+TEST_CASE("IMultiCommitManager retries failed finalization with preserved decision and tx_id",
+          "[core][vfs]") {
+    ScopedSystemTestContext ctx;
+    Core::System system{Service::Account::ProfileStorage::Scratch};
+
+    const auto save1_dir = ctx.Directory() / "mc_retry_1";
+    const auto save2_dir = ctx.Directory() / "mc_retry_2";
+    WriteHostFile(save1_dir / "a.bin", "a-v1");
+    WriteHostFile(save2_dir / "b.bin", "b-v1");
+
+    auto tx1 = FileSys::TransactionalSaveDirectory::Create(save1_dir);
+    auto tx2 = FileSys::TransactionalSaveDirectory::Create(save2_dir);
+    WriteVfsFile(tx1->GetFile("a.bin"), "a-v2");
+    WriteVfsFile(tx2->GetFile("b.bin"), "b-v2");
+
+    const Service::FileSystem::SizeGetter zero_sizes{[] { return 0ULL; }, [] { return 0ULL; }};
+    auto fs1 = std::make_shared<Service::FileSystem::IFileSystem>(system, tx1, zero_sizes, true);
+    auto fs2 = std::make_shared<Service::FileSystem::IFileSystem>(system, tx2, zero_sizes, true);
+
+    Service::FileSystem::IMultiCommitManager manager{system};
+    REQUIRE(manager.Add(fs1) == ResultSuccess);
+    REQUIRE(manager.Add(fs2) == ResultSuccess);
+
+    // Fail marker removal only on the second save's finalization.
+    std::atomic<int> marker_calls{0};
+    FileSys::SetSaveJournalFaultHookForTest(
+        [&](FileSys::SaveJournalFaultPoint point, std::string_view) {
+            if (point == FileSys::SaveJournalFaultPoint::RemoveCommitMarker) {
+                return marker_calls.fetch_add(1) == 1;
+            }
+            return false;
+        });
+    SCOPE_EXIT {
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+    };
+
+    CHECK(manager.Commit() != ResultSuccess);
+    CHECK(ReadHostFile(save1_dir / "a.bin") == "a-v2");
+    CHECK(ReadHostFile(save2_dir / "b.bin") == "b-v2");
+
+    // Clear fault and retry Commit() directly on manager without re-adding.
+    FileSys::SetSaveJournalFaultHookForTest(nullptr);
+    REQUIRE(manager.Commit() == ResultSuccess);
+    CHECK_FALSE(tx1->IsDirty());
+    CHECK_FALSE(tx2->IsDirty());
+    CHECK_FALSE(std::filesystem::exists(ctx.Directory() / ".lichii_save_journal" /
+                                          "mc_retry_2.committing"));
+}
+
+TEST_CASE("RealVfsFilesystem invalidates alias sizes and preserves aliased handles across directory rename",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-real-alias"};
+    FileSys::RealVfsFilesystem real;
+    const auto root_path = temp / "root";
+    WriteHostFile(root_path / "a" / "f.bin", "short");
+
+    // 1. Open both exact and alias paths, then ReplaceFileContents with a different-sized file.
+    const auto alias_utf8 = FS::PathToUTF8String(root_path / "." / "a" / "f.bin");
+    auto root_dir = real.OpenDirectory(FS::PathToUTF8String(root_path / "a"));
+    auto exact_file = root_dir->GetFiles().front();
+    auto alias_file = real.OpenFile(alias_utf8);
+    REQUIRE(exact_file != nullptr);
+    REQUIRE(alias_file != nullptr);
+    CHECK(exact_file->GetSize() == 5);
+    CHECK(alias_file->GetSize() == 5);
+
+    const auto staging = temp / "staging.bin";
+    WriteHostFile(staging, "much-longer-content");
+    REQUIRE(!real.ReplaceFileContents(staging, root_path / "a" / "f.bin"));
+    CHECK(exact_file->GetSize() == 19);
+    CHECK(alias_file->GetSize() == 19);
+
+    // 2. RenameDirectory when two cache keys map to one destination must keep BOTH handles readable.
+    auto parent_dir = real.OpenDirectory(FS::PathToUTF8String(root_path), FileSys::OpenMode::ReadWrite);
+    REQUIRE(parent_dir->RenameSubdirectory("a", "b"));
+    CHECK(ReadVfsFile(exact_file) == "much-longer-content");
+    CHECK(ReadVfsFile(alias_file) == "much-longer-content");
 }
