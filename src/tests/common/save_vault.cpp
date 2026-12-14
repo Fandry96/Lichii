@@ -18,6 +18,7 @@
 #include "common/fs/fs_types.h"
 #include "common/fs/fs_util.h"
 #include "common/save_vault.h"
+#include "common/scope_exit.h"
 
 namespace {
 
@@ -402,26 +403,26 @@ TEST_CASE("SaveVault EnqueueAutoSnapshot coalesces and completes asynchronously"
     REQUIRE(snaps.size() == 1);
     CHECK(snaps.front().trigger == SaveVault::Trigger::AutoCommit);
 
-    // Keep worker busy on another scope while enqueueing two updates for TestScope
-    // so they coalesce in the queue before execution.
-    const fs::path busy_live = tmp.root / "busy_live";
+    // Hold the worker paused until both v2 and v3 updates are queued so coalescing is deterministic.
     const fs::path live_v2 = tmp.root / "live_v2";
     const fs::path live_v3 = tmp.root / "live_v3";
-    WriteBinaryFile(busy_live / "big.bin", std::string(512 * 1024, 'Z'));
     WriteBinaryFile(live_v2 / "save.bin", "async-v2");
     WriteBinaryFile(live_v3 / "save.bin", "async-v3");
 
-    SaveVault::EnqueueAutoSnapshot(
-        vault, TestTitleId, "00000000000000000000000000000001", busy_live,
-        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0, .now_ms_override = BaseEpochMs});
-    SaveVault::EnqueueAutoSnapshot(
-        vault, TestTitleId, TestScope, live_v2,
-        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
-                                   .now_ms_override = BaseEpochMs + 1'000});
-    SaveVault::EnqueueAutoSnapshot(
-        vault, TestTitleId, TestScope, live_v3,
-        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
-                                   .now_ms_override = BaseEpochMs + 2'000});
+    SaveVault::Detail::SetWorkerPausedForTest(true);
+    {
+        SCOPE_EXIT {
+            SaveVault::Detail::SetWorkerPausedForTest(false);
+        };
+        SaveVault::EnqueueAutoSnapshot(
+            vault, TestTitleId, TestScope, live_v2,
+            SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
+                                       .now_ms_override = BaseEpochMs + 1'000});
+        SaveVault::EnqueueAutoSnapshot(
+            vault, TestTitleId, TestScope, live_v3,
+            SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
+                                       .now_ms_override = BaseEpochMs + 2'000});
+    }
     SaveVault::WaitForPendingSnapshots();
 
     snaps = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
@@ -431,4 +432,134 @@ TEST_CASE("SaveVault EnqueueAutoSnapshot coalesces and completes asynchronously"
         SaveVault::RestoreSnapshot(vault, TestTitleId, TestScope, snaps.front().id, verify_dir);
     REQUIRE(restore.success);
     CHECK(ReadBinaryFile(verify_dir / "save.bin") == "async-v3");
+}
+
+TEST_CASE("SaveVault distinguishes same-size content in tree_hash and repairs corrupt existing blobs",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "slot", "aa");
+    const auto snap_a = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "a",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(snap_a.has_value());
+
+    WriteBinaryFile(live / "slot", "bb");
+    const auto snap_b = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "b",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(snap_b.has_value());
+    CHECK(snap_a->tree_hash != snap_b->tree_hash);
+
+    // Corrupt snap_b's blob on disk while live still holds "bb", then take a new manual snapshot.
+    const fs::path blob_b = SaveVault::ScopeDir(vault, TestTitleId, TestScope) / "blobs" /
+                            Common::FS::ToU8String(fmt::format("{}.zst", snap_b->files.front().hash));
+    WriteBinaryFile(blob_b, "corrupted-blob-bytes");
+
+    const auto snap_repaired = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "repaired",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 2'000});
+    REQUIRE(snap_repaired.has_value());
+
+    const fs::path verify_dir = tmp.root / "verify";
+    const auto res = SaveVault::RestoreSnapshot(vault, TestTitleId, TestScope, snap_repaired->id,
+                                                verify_dir);
+    REQUIRE(res.success);
+    CHECK(ReadBinaryFile(verify_dir / "slot") == "bb");
+}
+
+TEST_CASE("SaveVault protects restore target and undo snapshot from retention and preserves excluded live files",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    // Create 16 unpinned snapshots in 16 distinct hourly buckets.
+    std::vector<SaveVault::SnapshotMetadata> hourly;
+    for (int i = 16; i >= 1; --i) {
+        WriteBinaryFile(live / "slot.sav", fmt::format("hour-{}", i));
+        const auto s = SaveVault::CreateSnapshot(
+            vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, {},
+            SaveVault::SnapshotOptions{
+                .max_unpinned = 16,
+                .now_ms_override = BaseEpochMs + static_cast<u64>(17 - i) * HourMs,
+            });
+        REQUIRE(s.has_value());
+        hourly.push_back(*s);
+    }
+
+    // Mutate live save and include a live-only excluded .tmp file, then restore the oldest (hour-16).
+    WriteBinaryFile(live / "slot.sav", "current-live");
+    WriteBinaryFile(live / "slot.tmp", "temp-journal-payload");
+    const auto restore_oldest = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, hourly.front().id, live,
+        SaveVault::SnapshotOptions{.max_unpinned = 16,
+                                   .now_ms_override = BaseEpochMs + 17 * HourMs});
+    REQUIRE(restore_oldest.success);
+    REQUIRE(restore_oldest.pre_restore_snapshot.has_value());
+    CHECK(ReadBinaryFile(live / "slot.sav") == "hour-16");
+
+    // Verify excluded slot.tmp was preserved in a recovery directory rather than discarded.
+    const fs::path recovery_root = SaveVault::ScopeDir(vault, TestTitleId, TestScope) / "recovery";
+    REQUIRE(fs::exists(recovery_root));
+    bool found_tmp = false;
+    for (fs::recursive_directory_iterator it(recovery_root), end; it != end; ++it) {
+        if (it->is_regular_file() && it->path().filename() == "slot.tmp") {
+            CHECK(ReadBinaryFile(it->path()) == "temp-journal-payload");
+            found_tmp = true;
+        }
+    }
+    CHECK(found_tmp);
+
+    // Pinned target with max_unpinned = 0 must still preserve the returned PreRestore undo snapshot.
+    REQUIRE(SaveVault::SetSnapshotPinnedAndLabel(vault, TestTitleId, TestScope, hourly.back().id,
+                                                 true, "pinned"));
+    WriteBinaryFile(live / "slot.sav", "before-zero-cap-restore");
+    const auto restore_zero_cap = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, hourly.back().id, live,
+        SaveVault::SnapshotOptions{.max_unpinned = 0,
+                                   .now_ms_override = BaseEpochMs + 18 * HourMs});
+    REQUIRE(restore_zero_cap.success);
+    REQUIRE(restore_zero_cap.pre_restore_snapshot.has_value());
+    CHECK(ReadBinaryFile(live / "slot.sav") == "hour-1");
+    const auto all_after = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+    bool undo_present = false;
+    for (const auto& s : all_after) {
+        if (s.id == restore_zero_cap.pre_restore_snapshot->id) {
+            undo_present = true;
+        }
+    }
+    CHECK(undo_present);
+}
+
+TEST_CASE("SaveVault skips blob collection when manifest inventory is incomplete",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "save.bin", "keep-me-alive");
+    const auto s1 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "s1",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(s1.has_value());
+
+    WriteBinaryFile(live / "save.bin", "second-snap");
+    const auto s2 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "s2",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(s2.has_value());
+
+    const fs::path scope_dir = SaveVault::ScopeDir(vault, TestTitleId, TestScope);
+    const fs::path corrupt_manifest = scope_dir / "manifests" / "unreadable_or_corrupt.json";
+    WriteBinaryFile(corrupt_manifest, "{not-valid-json");
+
+    CHECK_FALSE(SaveVault::PruneSnapshots(vault, TestTitleId, TestScope, 16, BaseEpochMs + 2'000));
+    REQUIRE(SaveVault::DeleteSnapshot(vault, TestTitleId, TestScope, s2->id));
+
+    const fs::path blob1 =
+        scope_dir / "blobs" / Common::FS::ToU8String(fmt::format("{}.zst", s1->files.front().hash));
+    CHECK(fs::exists(blob1));
 }

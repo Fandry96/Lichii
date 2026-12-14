@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -317,6 +318,12 @@ public:
 
     // Returns the full path of this directory as a string, recursively
     virtual std::string GetFullPath() const;
+
+    // Returns the underlying host filesystem path if this directory is backed by a real host
+    // directory, or std::nullopt otherwise.
+    virtual std::optional<std::filesystem::path> GetRealHostPath() const {
+        return std::nullopt;
+    }
 };
 
 // A convenience partial-implementation of VfsDirectory that stubs out methods that should only work

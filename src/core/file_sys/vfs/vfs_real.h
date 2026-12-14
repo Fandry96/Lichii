@@ -166,6 +166,7 @@ public:
     Result DeleteFileWithResult(std::string_view name) override;
     bool Rename(std::string_view name) override;
     std::string GetFullPath() const override;
+    std::optional<std::filesystem::path> GetRealHostPath() const override;
     std::map<std::string, VfsEntryType, std::less<>> GetEntries() const override;
 
 private:
