@@ -307,6 +307,15 @@ public:
     // Returns whether or not this directory was renamed to name.
     virtual bool Rename(std::string_view name) = 0;
 
+    // Renames a subdirectory specified by src_path to dest_path relative to this directory.
+    virtual bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path);
+
+    // Commits any pending directory-level transaction state.
+    virtual Result CommitDirectory();
+
+    // Rolls back any uncommitted directory-level transaction state.
+    virtual Result RollbackDirectory();
+
     // Returns whether or not the file with name src was successfully copied to a new file with name
     // dest.
     virtual bool Copy(std::string_view src, std::string_view dest);
@@ -336,6 +345,7 @@ public:
     bool CleanSubdirectoryRecursive(std::string_view name) override;
     bool DeleteFile(std::string_view name) override;
     bool Rename(std::string_view name) override;
+    bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path) override;
 };
 
 // Compare the two files, byte-for-byte, in increments specified by block_size

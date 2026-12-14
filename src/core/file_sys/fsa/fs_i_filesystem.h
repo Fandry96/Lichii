@@ -122,6 +122,14 @@ public:
         R_RETURN(this->DoFlush());
     }
 
+    bool HasWritebackError() const {
+        return writeback_failed && writeback_failed->load();
+    }
+
+    const VirtualDir& GetBackingDirectory() const {
+        return backend.GetBacking();
+    }
+
 private:
     Result DoCreateFile(const Path& path, s64 size, int flags) {
         R_RETURN(backend.CreateFile(path.GetString(), size));
@@ -165,7 +173,7 @@ private:
 
     Result DoCommit() {
         R_UNLESS(!writeback_failed || !writeback_failed->load(), ResultUnknown);
-        R_SUCCEED();
+        R_RETURN(backend.CommitDirectory());
     }
 
     Result DoGetFreeSpaceSize(s64* out, const Path& path) {
@@ -195,7 +203,7 @@ private:
     }
 
     Result DoRollback() {
-        R_THROW(ResultNotImplemented);
+        R_RETURN(backend.RollbackDirectory());
     }
 
     Result DoFlush() {

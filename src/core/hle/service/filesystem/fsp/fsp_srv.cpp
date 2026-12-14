@@ -281,9 +281,10 @@ Result FSP_SRV::CreateSaveDataFileSystem(FileSys::SaveDataAttribute save_struct,
     LOG_DEBUG(Service_FS, "called save_struct = {}, space_id = {}", save_struct.DebugInfo(),
               save_create_struct.space_id);
 
+    const bool no_journal = (save_create_struct.journal_size == 0);
     FileSys::VirtualDir save_data_dir{};
     R_RETURN(save_data_controller->CreateSaveData(&save_data_dir, save_create_struct.space_id,
-                                                  save_struct));
+                                                  save_struct, no_journal));
 }
 
 Result FSP_SRV::CreateSaveDataFileSystemBySystemSaveDataId(
@@ -299,9 +300,12 @@ Result FSP_SRV::CreateSaveDataFileSystemBySystemSaveDataId(
 Result FSP_SRV::CreateSaveDataFileSystemWithCreationInfo2(
     FileSys::SaveDataCreationInfo2 save_data_creation_info) {
     R_TRY(RequireController(save_data_controller));
+    const bool no_journal =
+        (save_data_creation_info.format_type == FileSys::SaveDataFormatType::NoJournal ||
+         save_data_creation_info.journal_size == 0);
     FileSys::VirtualDir save_data_dir{};
     R_RETURN(save_data_controller->CreateSaveData(&save_data_dir, save_data_creation_info.space_id,
-                                                  save_data_creation_info.attribute));
+                                                  save_data_creation_info.attribute, no_journal));
 }
 
 Result FSP_SRV::IsExFatSupported(Out<bool> out_is_supported) {

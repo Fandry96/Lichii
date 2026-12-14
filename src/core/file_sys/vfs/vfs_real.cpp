@@ -70,7 +70,8 @@ bool IsWithinRoot(std::string_view root, std::string_view full_path) {
     if (full_path.size() < root.size() || full_path.substr(0, root.size()) != root)
         return false;
 
-    return full_path.size() == root.size() || full_path[root.size()] == '/' || full_path[root.size()] == '\\';
+    return full_path.size() == root.size() || root.back() == '/' || root.back() == '\\' ||
+           full_path[root.size()] == '/' || full_path[root.size()] == '\\';
 }
 
 constexpr FS::FileAccessMode ModeFlagsToFileAccessMode(OpenMode mode) {
@@ -227,6 +228,55 @@ std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::pa
         }
     }
     return ec;
+}
+
+bool RealVfsFilesystem::CloseFilesUnderPath(std::string_view dir_path) {
+    const auto root = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
+    if (root.empty()) {
+        return true;
+    }
+
+    std::unique_lock lk{state->list_lock};
+    bool ok = true;
+    while (true) {
+        FileReference* target = nullptr;
+        for (auto& ref : state->open_references) {
+            if (IsWithinRoot(root, ref.path)) {
+                target = &ref;
+                break;
+            }
+        }
+        if (!target) {
+            break;
+        }
+        if (target->active_reads > 0) {
+            if (const auto it = state->cache.find(target->path);
+                it != state->cache.end() && it->second.reference == target) {
+                if (auto keep_alive = it->second.file.lock()) {
+                    target->pending_closes++;
+                    state->reads_cv.wait(lk, [&] { return target->active_reads == 0; });
+                    if (--target->pending_closes == 0) {
+                        state->reads_cv.notify_all();
+                    }
+                    if (target->file) {
+                        CloseReferenceLocked(*state, *target);
+                    }
+                    if (target->pending_close_error) {
+                        ok = false;
+                    }
+                    lk.unlock();
+                    keep_alive.reset();
+                    lk.lock();
+                    continue;
+                }
+            }
+        }
+        CloseReferenceLocked(*state, *target);
+        if (target->pending_close_error) {
+            ok = false;
+        }
+    }
+    return ok;
 }
 
 bool RealVfsFilesystem::RenameFileLocked(RealVfsSharedState& state,
@@ -800,6 +850,19 @@ Result RealVfsDirectory::DeleteFileWithResult(std::string_view name) {
 bool RealVfsDirectory::Rename(std::string_view name) {
     const std::string new_name = (parent_path + '/').append(name);
     return base.MoveDirectory(path, new_name) != nullptr;
+}
+
+bool RealVfsDirectory::RenameSubdirectory(std::string_view src_path, std::string_view dest_path) {
+    const auto sanitized_root = FS::SanitizePath(path, FS::DirectorySeparator::PlatformDefault);
+    const auto full_src = FS::SanitizePath(path + '/' + std::string(src_path),
+                                           FS::DirectorySeparator::PlatformDefault);
+    const auto full_dest = FS::SanitizePath(path + '/' + std::string(dest_path),
+                                            FS::DirectorySeparator::PlatformDefault);
+    if (!IsWithinRoot(sanitized_root, full_src) || !IsWithinRoot(sanitized_root, full_dest)) {
+        return false;
+    }
+    base.CloseFilesUnderPath(full_src);
+    return FS::RenameDir(full_src, full_dest);
 }
 
 std::string RealVfsDirectory::GetFullPath() const {
