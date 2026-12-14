@@ -33,6 +33,32 @@ TEST_CASE("Closing and committing a save keeps its bytes unchanged", "[core][vfs
     CHECK(stored == data);
 }
 
+TEST_CASE("Save commit flushes open written files to host storage", "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-save-flush"};
+    FileSys::RealVfsFilesystem real;
+    const auto root = real.OpenDirectory(Common::FS::PathToUTF8String(temp.Path()),
+                                         FileSys::OpenMode::ReadWrite);
+    FileSys::Fsa::IFileSystem save{root, true};
+    const auto file = root->CreateFile("game_data.sav");
+    REQUIRE(file);
+    const std::array<u8, 5> initial{'A', 'A', 'A', 'A', 'A'};
+    REQUIRE(file->Write(initial.data(), initial.size(), 0) == initial.size());
+    REQUIRE(save.Commit() == ResultSuccess);
+
+    const std::array<u8, 5> updated{'B', 'B', 'B', 'B', 'B'};
+    REQUIRE(file->Write(updated.data(), updated.size(), 0) == updated.size());
+    // Keep the file open without an explicit VFS Flush(); Commit() must make B visible.
+    REQUIRE(save.Commit() == ResultSuccess);
+
+    const Common::FS::IOFile reader{temp / "game_data.sav", Common::FS::FileAccessMode::Read,
+                                    Common::FS::FileType::BinaryFile,
+                                    Common::FS::FileShareFlag::ShareReadWrite};
+    REQUIRE(reader.IsOpen());
+    std::array<u8, 5> observed{};
+    REQUIRE(reader.ReadSpan(std::span<u8>{observed}) == observed.size());
+    CHECK(observed == updated);
+}
+
 #ifdef __linux__
 #include <csignal>
 #include <sys/resource.h>

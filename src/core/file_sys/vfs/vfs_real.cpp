@@ -400,18 +400,22 @@ void RealVfsFilesystem::CloseReferenceLocked(FileReference& reference) {
     InsertReferenceIntoListLocked(reference);
 }
 
+void RealVfsFilesystem::NotifyWritebackErrorLocked(const FileReference& reference) {
+    for (const auto& observer : writeback_observers) {
+        if (IsWithinRoot(observer.path, reference.path)) {
+            if (const auto failed = observer.failed.lock()) {
+                failed->store(true);
+            }
+        }
+    }
+}
+
 void RealVfsFilesystem::CloseFileLocked(FileReference& reference) {
     if (reference.wrote) {
         const bool had_error = reference.file->HasError();
         if (!reference.file->Close() || had_error) {
             reference.pending_close_error = true;
-            for (const auto& observer : writeback_observers) {
-                if (IsWithinRoot(observer.path, reference.path)) {
-                    if (const auto failed = observer.failed.lock()) {
-                        failed->store(true);
-                    }
-                }
-            }
+            NotifyWritebackErrorLocked(reference);
         }
     }
     reference.file.reset();
@@ -638,6 +642,22 @@ std::shared_ptr<const std::atomic_bool> RealVfsDirectory::WatchWritebackErrors()
                   [](const auto& observer) { return observer.failed.expired(); });
     base.writeback_observers.push_back({path, failed});
     return failed;
+}
+
+bool RealVfsDirectory::Flush() {
+    std::scoped_lock lk{base.list_lock};
+    bool ok = true;
+    for (auto& reference : base.open_references) {
+        if (!reference.wrote || !reference.file || !IsWithinRoot(path, reference.path)) {
+            continue;
+        }
+        if (!reference.file->Flush() || reference.file->HasError()) {
+            ok = false;
+            reference.pending_close_error = true;
+            base.NotifyWritebackErrorLocked(reference);
+        }
+    }
+    return ok;
 }
 
 VirtualFile RealVfsDirectory::GetFileRelative(std::string_view relative_path) const {
