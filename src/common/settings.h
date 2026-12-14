@@ -954,6 +954,7 @@ struct Values {
                                                    Specialization::Radio,
                                                    true,
                                                    true};
+    Setting<bool> enable_save_vault{linkage, false, "enable_save_vault", Category::System};
 
     // Controls
     InputSetting<std::array<PlayerInput, 10>> players;

@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include <functional>
+
 #include "common/common_funcs.h"
 #include "core/file_sys/fs_filesystem.h"
 #include "core/file_sys/fsa/fs_i_filesystem.h"
@@ -26,7 +28,7 @@ class IDirectory;
 class IFileSystem final : public ServiceFramework<IFileSystem> {
 public:
     explicit IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
-                         bool is_save_data = false);
+                         bool is_save_data = false, std::function<void()> on_commit_ = {});
 
     Result CreateFile(const InLargeData<FileSys::Sf::Path, BufferAttr_HipcPointer> path, s32 option,
                       s64 size);
@@ -60,6 +62,7 @@ public:
 private:
     std::unique_ptr<FileSys::Fsa::IFileSystem> backend;
     SizeGetter size_getter;
+    std::function<void()> on_commit;
 };
 
 } // namespace Service::FileSystem

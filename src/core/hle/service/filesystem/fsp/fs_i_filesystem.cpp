@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <utility>
+
 #include "common/string_util.h"
 #include "core/file_sys/fssrv/fssrv_sf_path.h"
 #include "core/hle/service/cmif_serialization.h"
@@ -13,10 +15,10 @@
 namespace Service::FileSystem {
 
 IFileSystem::IFileSystem(Core::System& system_, FileSys::VirtualDir dir_, SizeGetter size_getter_,
-                         bool is_save_data)
+                         bool is_save_data, std::function<void()> on_commit_)
     : ServiceFramework{system_, "IFileSystem"},
       backend{std::make_unique<FileSys::Fsa::IFileSystem>(dir_, is_save_data)},
-      size_getter{std::move(size_getter_)} {
+      size_getter{std::move(size_getter_)}, on_commit{std::move(on_commit_)} {
     static const FunctionInfo functions[] = {
         {0, D<&IFileSystem::CreateFile>, "CreateFile"},
         {1, D<&IFileSystem::DeleteFile>, "DeleteFile"},
@@ -136,7 +138,11 @@ Result IFileSystem::GetEntryType(
 
 Result IFileSystem::Commit() {
     LOG_DEBUG(Service_FS, "called");
-    R_RETURN(backend->Commit());
+    R_TRY(backend->Commit());
+    if (on_commit) {
+        on_commit();
+    }
+    R_SUCCEED();
 }
 
 Result IFileSystem::GetFreeSpaceSize(

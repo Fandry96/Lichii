@@ -5,15 +5,22 @@
 
 #include <cinttypes>
 #include <cstring>
+#include <exception>
+#include <filesystem>
+#include <functional>
 #include <iterator>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <fmt/format.h>
+
 #include "common/assert.h"
 #include "common/common_types.h"
+#include "common/fs/path_util.h"
 #include "common/hex_util.h"
 #include "common/logging.h"
+#include "common/save_vault.h"
 #include "common/settings.h"
 #include "common/string_util.h"
 #include "core/core.h"
@@ -29,6 +36,7 @@
 #include "core/file_sys/system_archive/mii_model.h"
 #include "core/file_sys/system_archive/system_archive.h"
 #include "core/file_sys/vfs/vfs.h"
+#include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/result.h"
 #include "core/hle/service/cmif_serialization.h"
 #include "core/hle/service/filesystem/filesystem.h"
@@ -301,8 +309,39 @@ Result FSP_SRV::OpenSaveDataFileSystem(OutInterface<IFileSystem> out_interface,
         break;
     }
 
-    *out_interface = std::make_shared<IFileSystem>(system, std::move(dir),
-                                                   SizeGetter::FromStorageId(fsc, id), true);
+    std::function<void()> on_commit;
+    const u64 resolved_program_id = attribute.program_id != 0 ? attribute.program_id : program_id;
+    if (space_id == FileSys::SaveDataSpaceId::User &&
+        (attribute.type == FileSys::SaveDataType::Account ||
+         attribute.type == FileSys::SaveDataType::Device) &&
+        resolved_program_id != 0) {
+        if (auto* real_dir = dynamic_cast<FileSys::RealVfsDirectory*>(dir.get())) {
+            std::string scope_id =
+                attribute.type == FileSys::SaveDataType::Device
+                    ? std::string{"device"}
+                    : fmt::format("{:016X}{:016X}", attribute.user_id[1], attribute.user_id[0]);
+            std::filesystem::path save_path = Common::FS::RemoveTrailingSeparators(
+                std::filesystem::path{Common::FS::ToU8String(real_dir->GetFullPath())});
+            on_commit = [resolved_program_id, scope_id = std::move(scope_id),
+                         save_path = std::move(save_path)]() {
+                if (!Settings::values.enable_save_vault.GetValue()) {
+                    return;
+                }
+                try {
+                    Common::SaveVault::EnqueueAutoSnapshot(Common::SaveVault::DefaultVaultRoot(),
+                                                           resolved_program_id, scope_id,
+                                                           save_path);
+                } catch (const std::exception& e) {
+                    LOG_ERROR(Service_FS, "SaveVault post-commit hook failed: {}", e.what());
+                } catch (...) {
+                    LOG_ERROR(Service_FS, "SaveVault post-commit hook failed with unknown exception");
+                }
+            };
+        }
+    }
+
+    *out_interface = std::make_shared<IFileSystem>(
+        system, std::move(dir), SizeGetter::FromStorageId(fsc, id), true, std::move(on_commit));
 
     R_SUCCEED();
 }
@@ -347,8 +386,39 @@ Result FSP_SRV::OpenSaveDataFileSystemBySystemSaveDataId(OutInterface<IFileSyste
         break;
     }
 
-    *out_interface = std::make_shared<IFileSystem>(system, std::move(dir),
-                                                   SizeGetter::FromStorageId(fsc, id), true);
+    std::function<void()> on_commit;
+    const u64 resolved_program_id = attribute.program_id != 0 ? attribute.program_id : program_id;
+    if (space_id == FileSys::SaveDataSpaceId::User &&
+        (attribute.type == FileSys::SaveDataType::Account ||
+         attribute.type == FileSys::SaveDataType::Device) &&
+        resolved_program_id != 0) {
+        if (auto* real_dir = dynamic_cast<FileSys::RealVfsDirectory*>(dir.get())) {
+            std::string scope_id =
+                attribute.type == FileSys::SaveDataType::Device
+                    ? std::string{"device"}
+                    : fmt::format("{:016X}{:016X}", attribute.user_id[1], attribute.user_id[0]);
+            std::filesystem::path save_path = Common::FS::RemoveTrailingSeparators(
+                std::filesystem::path{Common::FS::ToU8String(real_dir->GetFullPath())});
+            on_commit = [resolved_program_id, scope_id = std::move(scope_id),
+                         save_path = std::move(save_path)]() {
+                if (!Settings::values.enable_save_vault.GetValue()) {
+                    return;
+                }
+                try {
+                    Common::SaveVault::EnqueueAutoSnapshot(Common::SaveVault::DefaultVaultRoot(),
+                                                           resolved_program_id, scope_id,
+                                                           save_path);
+                } catch (const std::exception& e) {
+                    LOG_ERROR(Service_FS, "SaveVault post-commit hook failed: {}", e.what());
+                } catch (...) {
+                    LOG_ERROR(Service_FS, "SaveVault post-commit hook failed with unknown exception");
+                }
+            };
+        }
+    }
+
+    *out_interface = std::make_shared<IFileSystem>(
+        system, std::move(dir), SizeGetter::FromStorageId(fsc, id), true, std::move(on_commit));
 
     R_SUCCEED();
 }
