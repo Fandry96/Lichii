@@ -9,6 +9,7 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/save_vault.h"
 #include "common/settings.h"
 #include "core/core.h"
 #include "core/file_sys/bis_factory.h"
@@ -329,7 +330,9 @@ Result VfsDirectoryServiceWrapper::GetFileTimeStampRaw(
 
 FileSystemController::FileSystemController(Core::System& system_) : system{system_} {}
 
-FileSystemController::~FileSystemController() = default;
+FileSystemController::~FileSystemController() {
+    Common::SaveVault::WaitForPendingSnapshots();
+}
 
 Result FileSystemController::RegisterProcess(
     ProcessId process_id, ProgramId program_id,
