@@ -9,10 +9,12 @@
 #include <chrono>
 #include <condition_variable>
 #include <cctype>
+#include <cstddef>
 #include <ctime>
 #include <deque>
 #include <exception>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <set>
 #include <span>
@@ -164,9 +166,24 @@ std::string ComputeTreeHash(const std::vector<FileEntry>& files) {
     if (EVP_DigestInit_ex(ctx, EVP_sha256(), nullptr) != 1) {
         return {};
     }
+    std::vector<const FileEntry*> sorted;
+    sorted.reserve(files.size());
     for (const auto& entry : files) {
-        const std::string line = fmt::format("{}\0{}\0{}\n", entry.rel_path, entry.size, entry.hash);
-        if (EVP_DigestUpdate(ctx, line.data(), line.size()) != 1) {
+        sorted.push_back(&entry);
+    }
+    std::ranges::sort(sorted, [](const FileEntry* a, const FileEntry* b) {
+        return std::tie(a->rel_path, a->size, a->hash) < std::tie(b->rel_path, b->size, b->hash);
+    });
+    constexpr char sep = '\0';
+    constexpr char nl = '\n';
+    for (const FileEntry* entry : sorted) {
+        const std::string size_str = fmt::format("{}", entry->size);
+        if (EVP_DigestUpdate(ctx, entry->rel_path.data(), entry->rel_path.size()) != 1 ||
+            EVP_DigestUpdate(ctx, &sep, 1) != 1 ||
+            EVP_DigestUpdate(ctx, size_str.data(), size_str.size()) != 1 ||
+            EVP_DigestUpdate(ctx, &sep, 1) != 1 ||
+            EVP_DigestUpdate(ctx, entry->hash.data(), entry->hash.size()) != 1 ||
+            EVP_DigestUpdate(ctx, &nl, 1) != 1) {
             return {};
         }
     }
@@ -222,18 +239,25 @@ std::string FormatTimestampUtc(u64 timestamp_ms) {
 }
 
 bool ReadFileBytes(const fs::path& path, std::vector<u8>& out) {
+    out.clear();
     Common::FS::IOFile file(path, Common::FS::FileAccessMode::Read,
                            Common::FS::FileType::BinaryFile,
                            Common::FS::FileShareFlag::ShareReadWrite);
     if (!file.IsOpen()) {
         return false;
     }
-    const u64 size = file.GetSize();
-    out.resize(static_cast<std::size_t>(size));
-    if (size == 0) {
-        return true;
+    std::array<u8, 65536> chunk{};
+    while (true) {
+        const std::size_t read_bytes = file.ReadSpan<u8>(chunk);
+        if (read_bytes > 0) {
+            out.insert(out.end(), chunk.begin(),
+                       chunk.begin() + static_cast<std::ptrdiff_t>(read_bytes));
+        }
+        if (read_bytes < chunk.size()) {
+            break;
+        }
     }
-    return file.ReadSpan<u8>(out) == size;
+    return !file.HasError();
 }
 
 bool WriteBytesAtomic(const fs::path& dest_path, std::span<const u8> bytes) {
@@ -257,7 +281,9 @@ bool WriteBytesAtomic(const fs::path& dest_path, std::span<const u8> bytes) {
             fs::remove(tmp_path, ec);
             return false;
         }
-        if (!file.Flush() || !file.Close()) {
+        const bool flushed = file.Flush();
+        const bool closed = file.Close();
+        if (!flushed || !closed) {
             fs::remove(tmp_path, ec);
             return false;
         }
@@ -467,6 +493,269 @@ void CollectOrphanBlobs(const fs::path& scope_dir,
     }
 }
 
+std::shared_ptr<std::mutex> GetScopeMutex(const fs::path& scope_dir) {
+    static std::mutex registry_mutex;
+    static std::map<std::string, std::weak_ptr<std::mutex>> scope_mutexes;
+    const std::string key = Common::FS::PathToUTF8String(scope_dir.lexically_normal());
+    std::scoped_lock lk{registry_mutex};
+    std::erase_if(scope_mutexes, [](const auto& kv) { return kv.second.expired(); });
+    auto& weak = scope_mutexes[key];
+    auto sp = weak.lock();
+    if (!sp) {
+        sp = std::make_shared<std::mutex>();
+        weak = sp;
+    }
+    return sp;
+}
+
+std::optional<std::vector<u8>> ReadAndVerifyBlob(const fs::path& blob_path, u64 expected_size,
+                                                 std::string_view expected_hash,
+                                                 std::string& error_out,
+                                                 std::string_view rel_path) {
+    std::vector<u8> compressed;
+    if (!ReadFileBytes(blob_path, compressed)) {
+        error_out = fmt::format("Missing compressed blob for {}.", rel_path);
+        return std::nullopt;
+    }
+    auto decompressed = Common::Compression::TryDecompressDataZSTD(
+        compressed, static_cast<std::size_t>(expected_size));
+    if (!decompressed.has_value() || decompressed->size() != expected_size) {
+        error_out = fmt::format("Failed to decompress blob for {}.", rel_path);
+        return std::nullopt;
+    }
+    if (Sha256Hex(*decompressed) != expected_hash) {
+        error_out = fmt::format("Corrupt blob checksum for {}.", rel_path);
+        return std::nullopt;
+    }
+    return decompressed;
+}
+
+bool VerifyBlob(const fs::path& blob_path, u64 expected_size, std::string_view expected_hash) {
+    std::string ignored_error;
+    return ReadAndVerifyBlob(blob_path, expected_size, expected_hash, ignored_error, {}).has_value();
+}
+
+struct SnapshotInventory {
+    std::vector<SnapshotMetadata> snapshots;
+    bool complete = false;
+};
+
+SnapshotInventory LoadSnapshotInventoryLocked(const fs::path& scope_dir) {
+    SnapshotInventory inv;
+    try {
+        const fs::path manifests_dir = ManifestsDir(scope_dir);
+        std::error_code ec;
+        const bool exists = fs::exists(manifests_dir, ec);
+        if (ec) {
+            return inv;
+        }
+        if (!exists) {
+            inv.complete = true;
+            return inv;
+        }
+        const bool is_dir = fs::is_directory(manifests_dir, ec);
+        if (ec || !is_dir) {
+            return inv;
+        }
+
+        bool all_ok = true;
+        for (fs::directory_iterator it(manifests_dir, ec), end; it != end && !ec;
+             it.increment(ec)) {
+            std::error_code entry_ec;
+            const bool is_file = it->is_regular_file(entry_ec);
+            if (entry_ec) {
+                all_ok = false;
+                continue;
+            }
+            if (!is_file || it->path().extension() != ".json") {
+                continue;
+            }
+            if (auto meta = ParseManifestFile(it->path())) {
+                inv.snapshots.push_back(std::move(*meta));
+            } else {
+                all_ok = false;
+            }
+        }
+        if (ec) {
+            all_ok = false;
+        }
+
+        std::ranges::sort(inv.snapshots, [](const SnapshotMetadata& a, const SnapshotMetadata& b) {
+            if (a.timestamp_ms != b.timestamp_ms) {
+                return a.timestamp_ms > b.timestamp_ms;
+            }
+            return a.id > b.id;
+        });
+        inv.complete = all_ok;
+    } catch (const std::exception& e) {
+        LOG_ERROR(Common_Filesystem, "SaveVault::LoadSnapshotInventoryLocked failed: {}", e.what());
+        inv.complete = false;
+    } catch (...) {
+        LOG_ERROR(Common_Filesystem,
+                  "SaveVault::LoadSnapshotInventoryLocked failed with unknown exception");
+        inv.complete = false;
+    }
+    return inv;
+}
+
+bool PruneSnapshotsLocked(const fs::path& scope_dir, std::size_t max_unpinned,
+                          std::optional<u64> now_ms_override,
+                          std::string_view protected_snapshot_id = {}) {
+    auto inv = LoadSnapshotInventoryLocked(scope_dir);
+    if (!inv.complete) {
+        return false;
+    }
+    auto& snapshots = inv.snapshots;
+    if (snapshots.empty()) {
+        CollectOrphanBlobs(scope_dir, snapshots);
+        return true;
+    }
+
+    const u64 now_ms = now_ms_override ? *now_ms_override : CurrentEpochMs();
+    u64 max_ts = now_ms;
+    for (const auto& snap : snapshots) {
+        max_ts = std::max(max_ts, snap.timestamp_ms);
+    }
+
+    std::vector<std::size_t> unpinned_indices;
+    for (std::size_t i = 0; i < snapshots.size(); ++i) {
+        if (!snapshots[i].pinned) {
+            unpinned_indices.push_back(i);
+        }
+    }
+
+    std::set<std::size_t> keep_unpinned;
+    // Keep the 5 newest unpinned unconditionally (subject to max_unpinned cap).
+    const std::size_t immediate_keep =
+        std::min({KeepNewestUnpinned, max_unpinned, unpinned_indices.size()});
+    for (std::size_t k = 0; k < immediate_keep; ++k) {
+        keep_unpinned.insert(unpinned_indices[k]);
+    }
+
+    // Staggered retention: oldest-per-hour within 24h, oldest-per-day within 7d, oldest-per-week
+    // > 7d. Because unpinned_indices is sorted newest-first, later items in each bucket are
+    // older, so overwriting the bucket map entry yields the oldest unpinned snapshot in that
+    // bucket.
+    enum class Tier : u8 { Hour, Day, Week };
+    std::map<std::pair<Tier, u64>, std::size_t> bucket_oldest;
+    for (const std::size_t idx : unpinned_indices) {
+        const u64 ts = snapshots[idx].timestamp_ms;
+        const u64 age_ms = max_ts >= ts ? (max_ts - ts) : 0;
+        if (age_ms <= DayMs) {
+            bucket_oldest[{Tier::Hour, ts / HourMs}] = idx;
+        } else if (age_ms <= WeekMs) {
+            bucket_oldest[{Tier::Day, ts / DayMs}] = idx;
+        } else {
+            bucket_oldest[{Tier::Week, ts / WeekMs}] = idx;
+        }
+    }
+
+    for (const auto& [bucket, idx] : bucket_oldest) {
+        (void)bucket;
+        keep_unpinned.insert(idx);
+    }
+
+    // Enforce max_unpinned by preserving newest entries in keep_unpinned.
+    if (keep_unpinned.size() > max_unpinned) {
+        std::set<std::size_t> capped;
+        for (const std::size_t idx : keep_unpinned) {
+            if (capped.size() >= max_unpinned) {
+                break;
+            }
+            capped.insert(idx);
+        }
+        keep_unpinned = std::move(capped);
+    }
+
+    std::vector<SnapshotMetadata> remaining;
+    remaining.reserve(snapshots.size());
+    bool all_removed = true;
+    for (std::size_t i = 0; i < snapshots.size(); ++i) {
+        const bool is_protected =
+            !protected_snapshot_id.empty() && snapshots[i].id == protected_snapshot_id;
+        if (snapshots[i].pinned || keep_unpinned.contains(i) || is_protected) {
+            remaining.push_back(snapshots[i]);
+        } else {
+            std::error_code ec;
+            const fs::path manifest_path = ManifestPath(scope_dir, snapshots[i].id);
+            const bool removed = fs::remove(manifest_path, ec);
+            if (ec || (!removed && fs::exists(manifest_path, ec))) {
+                all_removed = false;
+                remaining.push_back(snapshots[i]);
+            }
+        }
+    }
+
+    CollectOrphanBlobs(scope_dir, remaining);
+    return all_removed;
+}
+
+bool PreserveExcludedEntries(const fs::path& src_root, const fs::path& recovery_dir,
+                             bool& any_preserved) {
+    any_preserved = false;
+    std::error_code ec;
+    const bool exists = fs::exists(src_root, ec);
+    if (ec) {
+        return false;
+    }
+    if (!exists) {
+        return true;
+    }
+    const bool is_dir = fs::is_directory(src_root, ec);
+    if (ec || !is_dir) {
+        return false;
+    }
+    for (fs::recursive_directory_iterator it(src_root, ec), end; it != end && !ec;
+         it.increment(ec)) {
+        const fs::path rel = it->path().lexically_relative(src_root);
+        if (rel.empty()) {
+            continue;
+        }
+        const std::string top_utf8 = Common::FS::PathToUTF8String(*rel.begin());
+        if (top_utf8.starts_with(".vault_restore_")) {
+            std::error_code dir_ec;
+            if (it->is_directory(dir_ec)) {
+                it.disable_recursion_pending();
+            }
+            if (dir_ec) {
+                return false;
+            }
+            continue;
+        }
+        std::error_code type_ec;
+        const fs::file_status st = it->symlink_status(type_ec);
+        if (type_ec) {
+            return false;
+        }
+        const bool is_sym = fs::is_symlink(st);
+        const bool skipped = ShouldSkipSaveEntry(rel);
+        if (is_sym || skipped) {
+            if (is_sym || fs::is_directory(st)) {
+                it.disable_recursion_pending();
+            }
+            const fs::path dest = recovery_dir / rel;
+            fs::create_directories(dest.parent_path(), ec);
+            if (ec) {
+                return false;
+            }
+            std::error_code rm_ec;
+            if (fs::symlink_status(dest, rm_ec).type() != fs::file_type::not_found) {
+                fs::remove_all(dest, ec);
+                if (ec) {
+                    return false;
+                }
+            }
+            fs::copy(it->path(), dest,
+                     fs::copy_options::recursive | fs::copy_options::copy_symlinks, ec);
+            if (ec) {
+                return false;
+            }
+            any_preserved = true;
+        }
+    }
+    return !ec;
+}
+
 std::string MakeUniqueSnapshotId(const fs::path& manifests_dir, u64 timestamp_ms,
                                  std::string_view tree_hash) {
     const std::string ts = FormatTimestampUtc(timestamp_ms);
@@ -485,6 +774,107 @@ std::string MakeUniqueSnapshotId(const fs::path& manifests_dir, u64 timestamp_ms
         }
     }
     return fmt::format("{}_{:08x}", ts, static_cast<u32>(NextNonce() & 0xFFFFFFFFU));
+}
+
+std::optional<SnapshotMetadata> CreateSnapshotLocked(const fs::path& scope_dir,
+                                                     const fs::path& live_save_dir, Trigger trigger,
+                                                     std::string_view label,
+                                                     const SnapshotOptions& options,
+                                                     bool run_prune) {
+    const u64 now_ms = options.now_ms_override ? *options.now_ms_override : CurrentEpochMs();
+    const auto existing = LoadSnapshotInventoryLocked(scope_dir).snapshots;
+
+    if (trigger == Trigger::AutoCommit && !existing.empty()) {
+        for (const auto& snap : existing) {
+            if (snap.trigger == Trigger::AutoCommit) {
+                if (now_ms >= snap.timestamp_ms &&
+                    (now_ms - snap.timestamp_ms) < options.min_auto_interval_ms) {
+                    return std::nullopt;
+                }
+                break;
+            }
+        }
+    }
+
+    LiveTreeScan scan;
+    if (!ScanLiveSaveDir(live_save_dir, scan)) {
+        return std::nullopt;
+    }
+    if (trigger == Trigger::AutoCommit && scan.files.empty()) {
+        return std::nullopt;
+    }
+    if (trigger == Trigger::AutoCommit && !existing.empty() &&
+        existing.front().tree_hash == scan.tree_hash) {
+        return std::nullopt;
+    }
+
+    const fs::path blobs_dir = BlobsDir(scope_dir);
+    const fs::path manifests_dir = ManifestsDir(scope_dir);
+    std::error_code ec;
+    fs::create_directories(blobs_dir, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+    fs::create_directories(manifests_dir, ec);
+    if (ec) {
+        return std::nullopt;
+    }
+
+    std::unordered_set<std::string> written_this_pass;
+    for (const auto& file : scan.files) {
+        if (written_this_pass.contains(file.entry.hash)) {
+            continue;
+        }
+        const fs::path dest_blob = BlobPath(scope_dir, file.entry.hash);
+        const bool blob_exists = fs::exists(dest_blob, ec);
+        if (ec) {
+            return std::nullopt;
+        }
+        if (blob_exists && VerifyBlob(dest_blob, file.entry.size, file.entry.hash)) {
+            written_this_pass.insert(file.entry.hash);
+            continue;
+        }
+        std::vector<u8> raw;
+        if (!ReadFileBytes(file.full_path, raw)) {
+            return std::nullopt;
+        }
+        if (raw.size() != file.entry.size || Sha256Hex(raw) != file.entry.hash) {
+            return std::nullopt;
+        }
+        const u8 dummy = 0;
+        const u8* src_ptr = raw.empty() ? &dummy : raw.data();
+        const std::vector<u8> compressed =
+            Common::Compression::CompressDataZSTDDefault(src_ptr, raw.size());
+        if (compressed.empty()) {
+            return std::nullopt;
+        }
+        if (!WriteBytesAtomic(dest_blob, compressed)) {
+            return std::nullopt;
+        }
+        written_this_pass.insert(file.entry.hash);
+    }
+
+    SnapshotMetadata meta;
+    meta.id = MakeUniqueSnapshotId(manifests_dir, now_ms, scan.tree_hash);
+    meta.timestamp_ms = now_ms;
+    meta.trigger = trigger;
+    meta.pinned = false;
+    meta.label = std::string(label);
+    meta.total_bytes = scan.total_bytes;
+    meta.file_count = static_cast<u64>(scan.entries.size());
+    meta.tree_hash = std::move(scan.tree_hash);
+    meta.files = std::move(scan.entries);
+
+    const std::string payload =
+        SerializeManifest(meta).dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+    if (!WriteStringAtomic(ManifestPath(scope_dir, meta.id), payload)) {
+        return std::nullopt;
+    }
+
+    if (run_prune) {
+        (void)PruneSnapshotsLocked(scope_dir, options.max_unpinned, now_ms);
+    }
+    return meta;
 }
 
 } // namespace
@@ -511,92 +901,9 @@ std::optional<SnapshotMetadata> CreateSnapshot(const fs::path& vault_root, u64 t
         if (scope_dir.empty()) {
             return std::nullopt;
         }
-
-        const u64 now_ms = options.now_ms_override ? *options.now_ms_override : CurrentEpochMs();
-        const auto existing = ListSnapshots(vault_root, title_id, scope_id);
-
-        if (trigger == Trigger::AutoCommit && !existing.empty()) {
-            for (const auto& snap : existing) {
-                if (snap.trigger == Trigger::AutoCommit) {
-                    if (now_ms >= snap.timestamp_ms &&
-                        (now_ms - snap.timestamp_ms) < options.min_auto_interval_ms) {
-                        return std::nullopt;
-                    }
-                    break;
-                }
-            }
-        }
-
-        LiveTreeScan scan;
-        if (!ScanLiveSaveDir(live_save_dir, scan)) {
-            return std::nullopt;
-        }
-        if (trigger == Trigger::AutoCommit && scan.files.empty()) {
-            return std::nullopt;
-        }
-        if (trigger == Trigger::AutoCommit && !existing.empty() &&
-            existing.front().tree_hash == scan.tree_hash) {
-            return std::nullopt;
-        }
-
-        const fs::path blobs_dir = BlobsDir(scope_dir);
-        const fs::path manifests_dir = ManifestsDir(scope_dir);
-        std::error_code ec;
-        fs::create_directories(blobs_dir, ec);
-        if (ec) {
-            return std::nullopt;
-        }
-        fs::create_directories(manifests_dir, ec);
-        if (ec) {
-            return std::nullopt;
-        }
-
-        std::unordered_set<std::string> written_this_pass;
-        for (const auto& file : scan.files) {
-            if (written_this_pass.contains(file.entry.hash)) {
-                continue;
-            }
-            const fs::path dest_blob = BlobPath(scope_dir, file.entry.hash);
-            if (fs::exists(dest_blob, ec)) {
-                written_this_pass.insert(file.entry.hash);
-                continue;
-            }
-            std::vector<u8> raw;
-            if (!ReadFileBytes(file.full_path, raw)) {
-                return std::nullopt;
-            }
-            const u8 dummy = 0;
-            const u8* src_ptr = raw.empty() ? &dummy : raw.data();
-            const std::vector<u8> compressed =
-                Common::Compression::CompressDataZSTDDefault(src_ptr, raw.size());
-            if (compressed.empty()) {
-                return std::nullopt;
-            }
-            if (!WriteBytesAtomic(dest_blob, compressed)) {
-                return std::nullopt;
-            }
-            written_this_pass.insert(file.entry.hash);
-        }
-
-        SnapshotMetadata meta;
-        meta.id = MakeUniqueSnapshotId(manifests_dir, now_ms, scan.tree_hash);
-        meta.timestamp_ms = now_ms;
-        meta.trigger = trigger;
-        meta.pinned = false;
-        meta.label = std::string(label);
-        meta.total_bytes = scan.total_bytes;
-        meta.file_count = static_cast<u64>(scan.entries.size());
-        meta.tree_hash = std::move(scan.tree_hash);
-        meta.files = std::move(scan.entries);
-
-        const std::string payload =
-            SerializeManifest(meta).dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
-        if (!WriteStringAtomic(ManifestPath(scope_dir, meta.id), payload)) {
-            return std::nullopt;
-        }
-
-        PruneSnapshots(vault_root, title_id, scope_id, options.max_unpinned, now_ms);
-        return meta;
+        const auto scope_mutex = GetScopeMutex(scope_dir);
+        std::scoped_lock scope_lk{*scope_mutex};
+        return CreateSnapshotLocked(scope_dir, live_save_dir, trigger, label, options, true);
     } catch (const std::exception& e) {
         LOG_ERROR(Common_Filesystem, "SaveVault::CreateSnapshot failed: {}", e.what());
         return std::nullopt;
@@ -618,6 +925,8 @@ struct PendingSnapshotTask {
 
 using PendingSnapshotKey = std::tuple<std::string, u64, std::string>;
 
+std::atomic<bool> g_worker_state_destroyed{false};
+
 struct SnapshotWorkerState {
     std::mutex mutex;
     std::condition_variable_any cv;
@@ -625,9 +934,11 @@ struct SnapshotWorkerState {
     std::deque<PendingSnapshotKey> queue;
     std::map<PendingSnapshotKey, PendingSnapshotTask> tasks;
     bool active = false;
+    bool paused_for_test = false;
     std::jthread worker;
 
     ~SnapshotWorkerState() {
+        g_worker_state_destroyed.store(true, std::memory_order_release);
         {
             std::scoped_lock lk{mutex};
             queue.clear();
@@ -652,7 +963,9 @@ struct SnapshotWorkerState {
             std::optional<PendingSnapshotTask> task;
             {
                 std::unique_lock lk{mutex};
-                cv.wait(lk, st, [&] { return !queue.empty() || st.stop_requested(); });
+                cv.wait(lk, st, [&] {
+                    return (!paused_for_test && !queue.empty()) || st.stop_requested();
+                });
                 if (st.stop_requested()) {
                     return;
                 }
@@ -680,8 +993,8 @@ struct SnapshotWorkerState {
                     std::scoped_lock lk{mutex};
                     active = false;
                 }
-                done_cv.notify_all();
             }
+            done_cv.notify_all();
         }
     }
 };
@@ -695,74 +1008,84 @@ SnapshotWorkerState& GetSnapshotWorkerState() {
 
 void EnqueueAutoSnapshot(const fs::path& vault_root, u64 title_id, std::string_view scope_id,
                          const fs::path& live_save_dir, const SnapshotOptions& options) {
-    if (vault_root.empty() || live_save_dir.empty() || !IsValidScopeId(scope_id)) {
+    if (vault_root.empty() || live_save_dir.empty() || !IsValidScopeId(scope_id) ||
+        g_worker_state_destroyed.load(std::memory_order_acquire)) {
         return;
     }
     auto& state = GetSnapshotWorkerState();
     PendingSnapshotKey key{Common::FS::PathToUTF8String(vault_root), title_id,
                            std::string{scope_id}};
+    PendingSnapshotTask task{
+        .vault_root = vault_root,
+        .title_id = title_id,
+        .scope_id = std::string{scope_id},
+        .live_save_dir = live_save_dir,
+        .options = options,
+    };
     {
         std::scoped_lock lk{state.mutex};
         state.EnsureStartedLocked();
-        if (!state.tasks.contains(key)) {
-            state.queue.push_back(key);
+        if (const auto it = state.tasks.find(key); it != state.tasks.end()) {
+            it->second = std::move(task);
+        } else {
+            auto [ins_it, inserted] = state.tasks.emplace(key, std::move(task));
+            (void)inserted;
+            try {
+                state.queue.push_back(std::move(key));
+            } catch (...) {
+                state.tasks.erase(ins_it);
+                throw;
+            }
         }
-        state.tasks.insert_or_assign(std::move(key), PendingSnapshotTask{
-                                                         .vault_root = vault_root,
-                                                         .title_id = title_id,
-                                                         .scope_id = std::string{scope_id},
-                                                         .live_save_dir = live_save_dir,
-                                                         .options = options,
-                                                     });
     }
     state.cv.notify_one();
 }
 
 void WaitForPendingSnapshots() {
+    if (g_worker_state_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
     auto& state = GetSnapshotWorkerState();
     std::unique_lock lk{state.mutex};
     state.done_cv.wait(lk, [&] { return state.queue.empty() && !state.active; });
 }
 
+namespace Detail {
+
+void SetWorkerPausedForTest(bool paused) {
+    if (g_worker_state_destroyed.load(std::memory_order_acquire)) {
+        return;
+    }
+    auto& state = GetSnapshotWorkerState();
+    {
+        std::scoped_lock lk{state.mutex};
+        state.EnsureStartedLocked();
+        state.paused_for_test = paused;
+    }
+    if (!paused) {
+        state.cv.notify_all();
+    }
+}
+
+} // namespace Detail
+
 std::vector<SnapshotMetadata> ListSnapshots(const fs::path& vault_root, u64 title_id,
                                             std::string_view scope_id) {
-    std::vector<SnapshotMetadata> out;
     try {
         const fs::path scope_dir = ScopeDir(vault_root, title_id, scope_id);
         if (scope_dir.empty()) {
-            return out;
+            return {};
         }
-        const fs::path manifests_dir = ManifestsDir(scope_dir);
-        std::error_code ec;
-        if (!fs::exists(manifests_dir, ec) || !fs::is_directory(manifests_dir, ec)) {
-            return out;
-        }
-        for (fs::directory_iterator it(manifests_dir, ec), end; it != end && !ec;
-             it.increment(ec)) {
-            if (!it->is_regular_file(ec)) {
-                continue;
-            }
-            if (it->path().extension() != ".json") {
-                continue;
-            }
-            if (auto meta = ParseManifestFile(it->path())) {
-                out.push_back(std::move(*meta));
-            }
-        }
-        std::ranges::sort(out, [](const SnapshotMetadata& a, const SnapshotMetadata& b) {
-            if (a.timestamp_ms != b.timestamp_ms) {
-                return a.timestamp_ms > b.timestamp_ms;
-            }
-            return a.id > b.id;
-        });
+        const auto scope_mutex = GetScopeMutex(scope_dir);
+        std::scoped_lock scope_lk{*scope_mutex};
+        return LoadSnapshotInventoryLocked(scope_dir).snapshots;
     } catch (const std::exception& e) {
         LOG_ERROR(Common_Filesystem, "SaveVault::ListSnapshots failed: {}", e.what());
-        out.clear();
+        return {};
     } catch (...) {
         LOG_ERROR(Common_Filesystem, "SaveVault::ListSnapshots failed with unknown exception");
-        out.clear();
+        return {};
     }
-    return out;
 }
 
 bool PruneSnapshots(const fs::path& vault_root, u64 title_id, std::string_view scope_id,
@@ -772,81 +1095,9 @@ bool PruneSnapshots(const fs::path& vault_root, u64 title_id, std::string_view s
         if (scope_dir.empty()) {
             return false;
         }
-        auto snapshots = ListSnapshots(vault_root, title_id, scope_id);
-        if (snapshots.empty()) {
-            CollectOrphanBlobs(scope_dir, snapshots);
-            return true;
-        }
-
-        const u64 now_ms = now_ms_override ? *now_ms_override : CurrentEpochMs();
-        u64 max_ts = now_ms;
-        for (const auto& snap : snapshots) {
-            max_ts = std::max(max_ts, snap.timestamp_ms);
-        }
-
-        std::vector<std::size_t> unpinned_indices;
-        for (std::size_t i = 0; i < snapshots.size(); ++i) {
-            if (!snapshots[i].pinned) {
-                unpinned_indices.push_back(i);
-            }
-        }
-
-        std::set<std::size_t> keep_unpinned;
-        // Keep the 5 newest unpinned unconditionally (subject to max_unpinned cap).
-        const std::size_t immediate_keep =
-            std::min({KeepNewestUnpinned, max_unpinned, unpinned_indices.size()});
-        for (std::size_t k = 0; k < immediate_keep; ++k) {
-            keep_unpinned.insert(unpinned_indices[k]);
-        }
-
-        // Staggered retention: oldest-per-hour within 24h, oldest-per-day within 7d, oldest-per-week
-        // > 7d. Because unpinned_indices is sorted newest-first, later items in each bucket are
-        // older, so overwriting the bucket map entry yields the oldest unpinned snapshot in that
-        // bucket.
-        enum class Tier : u8 { Hour, Day, Week };
-        std::map<std::pair<Tier, u64>, std::size_t> bucket_oldest;
-        for (const std::size_t idx : unpinned_indices) {
-            const u64 ts = snapshots[idx].timestamp_ms;
-            const u64 age_ms = max_ts >= ts ? (max_ts - ts) : 0;
-            if (age_ms <= DayMs) {
-                bucket_oldest[{Tier::Hour, ts / HourMs}] = idx;
-            } else if (age_ms <= WeekMs) {
-                bucket_oldest[{Tier::Day, ts / DayMs}] = idx;
-            } else {
-                bucket_oldest[{Tier::Week, ts / WeekMs}] = idx;
-            }
-        }
-
-        for (const auto& [bucket, idx] : bucket_oldest) {
-            (void)bucket;
-            keep_unpinned.insert(idx);
-        }
-
-        // Enforce max_unpinned by preserving newest entries in keep_unpinned.
-        if (keep_unpinned.size() > max_unpinned) {
-            std::set<std::size_t> capped;
-            for (const std::size_t idx : keep_unpinned) {
-                if (capped.size() >= max_unpinned) {
-                    break;
-                }
-                capped.insert(idx);
-            }
-            keep_unpinned = std::move(capped);
-        }
-
-        std::vector<SnapshotMetadata> remaining;
-        remaining.reserve(snapshots.size());
-        std::error_code ec;
-        for (std::size_t i = 0; i < snapshots.size(); ++i) {
-            if (snapshots[i].pinned || keep_unpinned.contains(i)) {
-                remaining.push_back(snapshots[i]);
-            } else {
-                fs::remove(ManifestPath(scope_dir, snapshots[i].id), ec);
-            }
-        }
-
-        CollectOrphanBlobs(scope_dir, remaining);
-        return true;
+        const auto scope_mutex = GetScopeMutex(scope_dir);
+        std::scoped_lock scope_lk{*scope_mutex};
+        return PruneSnapshotsLocked(scope_dir, max_unpinned, now_ms_override);
     } catch (const std::exception& e) {
         LOG_ERROR(Common_Filesystem, "SaveVault::PruneSnapshots failed: {}", e.what());
         return false;
@@ -866,6 +1117,8 @@ bool SetSnapshotPinnedAndLabel(const fs::path& vault_root, u64 title_id, std::st
         if (scope_dir.empty()) {
             return false;
         }
+        const auto scope_mutex = GetScopeMutex(scope_dir);
+        std::scoped_lock scope_lk{*scope_mutex};
         const fs::path manifest_path = ManifestPath(scope_dir, snapshot_id);
         auto meta = ParseManifestFile(manifest_path);
         if (!meta.has_value()) {
@@ -896,16 +1149,20 @@ bool DeleteSnapshot(const fs::path& vault_root, u64 title_id, std::string_view s
         if (scope_dir.empty()) {
             return false;
         }
+        const auto scope_mutex = GetScopeMutex(scope_dir);
+        std::scoped_lock scope_lk{*scope_mutex};
         const fs::path manifest_path = ManifestPath(scope_dir, snapshot_id);
         std::error_code ec;
-        if (!fs::exists(manifest_path, ec)) {
+        if (!fs::exists(manifest_path, ec) || ec) {
             return false;
         }
         if (!fs::remove(manifest_path, ec) || ec) {
             return false;
         }
-        const auto remaining = ListSnapshots(vault_root, title_id, scope_id);
-        CollectOrphanBlobs(scope_dir, remaining);
+        const auto inv = LoadSnapshotInventoryLocked(scope_dir);
+        if (inv.complete) {
+            CollectOrphanBlobs(scope_dir, inv.snapshots);
+        }
         return true;
     } catch (const std::exception& e) {
         LOG_ERROR(Common_Filesystem, "SaveVault::DeleteSnapshot failed: {}", e.what());
@@ -921,13 +1178,15 @@ std::optional<DiffSummary> DiffSnapshotAgainstLive(const fs::path& vault_root, u
                                                    std::string_view snapshot_id,
                                                    const fs::path& live_save_dir) {
     try {
-        if (!IsValidSnapshotId(snapshot_id)) {
+        if (!IsValidSnapshotId(snapshot_id) || live_save_dir.empty()) {
             return std::nullopt;
         }
         const fs::path scope_dir = ScopeDir(vault_root, title_id, scope_id);
         if (scope_dir.empty()) {
             return std::nullopt;
         }
+        const auto scope_mutex = GetScopeMutex(scope_dir);
+        std::scoped_lock scope_lk{*scope_mutex};
         const auto meta = ParseManifestFile(ManifestPath(scope_dir, snapshot_id));
         if (!meta.has_value()) {
             return std::nullopt;
@@ -935,8 +1194,13 @@ std::optional<DiffSummary> DiffSnapshotAgainstLive(const fs::path& vault_root, u
 
         LiveTreeScan live;
         std::error_code ec;
-        if (fs::exists(live_save_dir, ec) && fs::is_directory(live_save_dir, ec)) {
-            if (!ScanLiveSaveDir(live_save_dir, live)) {
+        const bool live_exists = fs::exists(live_save_dir, ec);
+        if (ec) {
+            return std::nullopt;
+        }
+        if (live_exists) {
+            const bool live_is_dir = fs::is_directory(live_save_dir, ec);
+            if (ec || !live_is_dir || !ScanLiveSaveDir(live_save_dir, live)) {
                 return std::nullopt;
             }
         }
@@ -991,24 +1255,59 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
             result.error = "Invalid save vault scope.";
             return result;
         }
+        const auto scope_mutex = GetScopeMutex(scope_dir);
+        std::scoped_lock scope_lk{*scope_mutex};
+
         const auto target = ParseManifestFile(ManifestPath(scope_dir, snapshot_id));
         if (!target.has_value()) {
             result.error = "Snapshot manifest is missing or corrupt.";
             return result;
         }
 
+        const u64 now_ms = options.now_ms_override ? *options.now_ms_override : CurrentEpochMs();
+        const u64 nonce = NextNonce();
+        const fs::path recovery_dir =
+            scope_dir / "recovery" /
+            Common::FS::ToU8String(fmt::format("{}_{:016x}", FormatTimestampUtc(now_ms), nonce));
+        bool recovery_created = false;
+        bool staging_committed = false;
+
         std::error_code ec;
-        if (fs::exists(live_save_dir, ec) && fs::is_directory(live_save_dir, ec)) {
+        const bool live_exists = fs::exists(live_save_dir, ec);
+        if (ec) {
+            result.error = "Failed to inspect live save directory before restore.";
+            return result;
+        }
+        if (live_exists) {
+            const bool live_is_dir = fs::is_directory(live_save_dir, ec);
+            if (ec || !live_is_dir) {
+                result.error = "Live save path is not a directory.";
+                return result;
+            }
+            if (!PreserveExcludedEntries(live_save_dir, recovery_dir, recovery_created)) {
+                std::error_code cleanup_ec;
+                fs::remove_all(recovery_dir, cleanup_ec);
+                result.error = "Failed to preserve excluded live save files before restore.";
+                return result;
+            }
             LiveTreeScan live;
             if (!ScanLiveSaveDir(live_save_dir, live)) {
+                if (recovery_created) {
+                    std::error_code cleanup_ec;
+                    fs::remove_all(recovery_dir, cleanup_ec);
+                }
                 result.error = "Failed to inspect live save directory before restore.";
                 return result;
             }
             if (!live.entries.empty() && live.tree_hash != target->tree_hash) {
-                result.pre_restore_snapshot =
-                    CreateSnapshot(vault_root, title_id, scope_id, live_save_dir, Trigger::PreRestore,
-                                   "Before restore", options);
+                result.pre_restore_snapshot = CreateSnapshotLocked(
+                    scope_dir, live_save_dir, Trigger::PreRestore, "Before restore", options,
+                    false);
                 if (!result.pre_restore_snapshot.has_value()) {
+                    if (recovery_created) {
+                        std::error_code cleanup_ec;
+                        fs::remove_all(recovery_dir, cleanup_ec);
+                    }
                     result.error = "Failed to create PreRestore safety snapshot.";
                     return result;
                 }
@@ -1018,24 +1317,33 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
         const fs::path parent_dir = live_save_dir.parent_path();
         fs::create_directories(parent_dir, ec);
         if (ec) {
+            if (recovery_created) {
+                std::error_code cleanup_ec;
+                fs::remove_all(recovery_dir, cleanup_ec);
+            }
             result.error = "Failed to prepare save parent directory.";
             return result;
         }
 
-        const u64 nonce = NextNonce();
         const fs::path staging_dir =
             parent_dir / Common::FS::ToU8String(fmt::format(".vault_restore_staging_{:016x}", nonce));
         fs::remove_all(staging_dir, ec);
         fs::create_directories(staging_dir, ec);
         if (ec) {
+            if (recovery_created) {
+                std::error_code cleanup_ec;
+                fs::remove_all(recovery_dir, cleanup_ec);
+            }
             result.error = "Failed to create restore staging directory.";
             return result;
         }
-        bool staging_committed = false;
         SCOPE_EXIT {
             if (!staging_committed) {
                 std::error_code cleanup_ec;
                 fs::remove_all(staging_dir, cleanup_ec);
+                if (recovery_created) {
+                    fs::remove_all(recovery_dir, cleanup_ec);
+                }
             }
         };
 
@@ -1045,19 +1353,9 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
                 return result;
             }
             const fs::path blob_path = BlobPath(scope_dir, entry.hash);
-            std::vector<u8> compressed;
-            if (!ReadFileBytes(blob_path, compressed)) {
-                result.error = fmt::format("Missing compressed blob for {}.", entry.rel_path);
-                return result;
-            }
-            const auto decompressed = Common::Compression::TryDecompressDataZSTD(
-                compressed, static_cast<std::size_t>(entry.size));
-            if (!decompressed.has_value() || decompressed->size() != entry.size) {
-                result.error = fmt::format("Failed to decompress blob for {}.", entry.rel_path);
-                return result;
-            }
-            if (Sha256Hex(*decompressed) != entry.hash) {
-                result.error = fmt::format("Corrupt blob checksum for {}.", entry.rel_path);
+            const auto decompressed =
+                ReadAndVerifyBlob(blob_path, entry.size, entry.hash, result.error, entry.rel_path);
+            if (!decompressed.has_value()) {
                 return result;
             }
 
@@ -1068,7 +1366,22 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
             }
         }
 
-        if (fs::exists(live_save_dir, ec)) {
+        if (result.pre_restore_snapshot.has_value()) {
+            const bool undo_exists =
+                fs::exists(ManifestPath(scope_dir, result.pre_restore_snapshot->id), ec);
+            if (ec || !undo_exists) {
+                result.pre_restore_snapshot.reset();
+                result.error = "PreRestore safety snapshot is unavailable before swap.";
+                return result;
+            }
+        }
+
+        const bool swap_existing = fs::exists(live_save_dir, ec);
+        if (ec) {
+            result.error = fmt::format("Failed to inspect live save directory: {}", ec.message());
+            return result;
+        }
+        if (swap_existing) {
             const fs::path prev_dir =
                 parent_dir / Common::FS::ToU8String(fmt::format(".vault_restore_prev_{:016x}", nonce));
             fs::remove_all(prev_dir, ec);
@@ -1083,13 +1396,32 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
             if (ec) {
                 std::error_code rollback_ec;
                 fs::rename(prev_dir, live_save_dir, rollback_ec);
-                result.error = fmt::format("Failed to swap restored save directory into place: {}",
-                                           ec.message());
+                if (rollback_ec) {
+                    result.error = fmt::format(
+                        "Failed to swap restored save directory into place ({}); rollback also "
+                        "failed ({}). Previous save remains at: {}",
+                        ec.message(), rollback_ec.message(),
+                        Common::FS::PathToUTF8String(prev_dir));
+                } else {
+                    result.error = fmt::format("Failed to swap restored save directory into place: {}",
+                                               ec.message());
+                }
                 return result;
             }
             staging_committed = true;
-            std::error_code cleanup_ec;
-            fs::remove_all(prev_dir, cleanup_ec);
+            bool post_preserved = false;
+            if (PreserveExcludedEntries(prev_dir, recovery_dir, post_preserved)) {
+                if (post_preserved) {
+                    recovery_created = true;
+                }
+                std::error_code cleanup_ec;
+                fs::remove_all(prev_dir, cleanup_ec);
+            } else {
+                LOG_WARNING(Common_Filesystem,
+                            "SaveVault::RestoreSnapshot left previous save directory at {} "
+                            "because excluded files could not be copied to recovery",
+                            Common::FS::PathToUTF8String(prev_dir));
+            }
         } else {
             fs::rename(staging_dir, live_save_dir, ec);
             if (ec) {
@@ -1097,6 +1429,11 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
                 return result;
             }
             staging_committed = true;
+        }
+
+        if (result.pre_restore_snapshot.has_value()) {
+            (void)PruneSnapshotsLocked(scope_dir, options.max_unpinned, now_ms,
+                                       result.pre_restore_snapshot->id);
         }
 
         result.success = true;

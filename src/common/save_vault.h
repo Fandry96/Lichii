@@ -97,4 +97,8 @@ bool DeleteSnapshot(const std::filesystem::path& vault_root, u64 title_id,
     std::string_view snapshot_id, const std::filesystem::path& live_save_dir,
     const SnapshotOptions& options = {});
 
+namespace Detail {
+void SetWorkerPausedForTest(bool paused);
+} // namespace Detail
+
 } // namespace Common::SaveVault

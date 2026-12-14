@@ -770,6 +770,10 @@ std::string RealVfsDirectory::GetFullPath() const {
     return out;
 }
 
+std::optional<std::filesystem::path> RealVfsDirectory::GetRealHostPath() const {
+    return FS::RemoveTrailingSeparators(std::filesystem::path{FS::ToU8String(path)});
+}
+
 std::map<std::string, VfsEntryType, std::less<>> RealVfsDirectory::GetEntries() const {
     if (perms == OpenMode::AllowAppend) {
         return {};
