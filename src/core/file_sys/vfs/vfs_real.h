@@ -105,6 +105,11 @@ public:
     bool DeleteDirectory(std::string_view path) override;
 
 private:
+    struct PendingRekey {
+        FileReference* reference;
+        std::string old_key;
+        std::string new_key;
+    };
     std::shared_ptr<RealVfsSharedState> state;
 
 private:
@@ -120,6 +125,12 @@ private:
 
 private:
     VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms);
+    static std::vector<PendingRekey> CollectRenamedReferencesLocked(RealVfsSharedState& state,
+                                                                    const std::string& old_path,
+                                                                    const std::string& new_path,
+                                                                    bool match_children);
+    static void ApplyRenamedReferencesLocked(RealVfsSharedState& state,
+                                             const std::vector<PendingRekey>& refs_to_rekey);
     static bool RenameFileLocked(RealVfsSharedState& state, std::unique_lock<std::mutex>& lk,
                                  const std::string& old_path, const std::string& new_path);
     Result DeleteFileWithResult(std::string_view path);
