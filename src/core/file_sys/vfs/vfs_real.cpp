@@ -74,6 +74,19 @@ bool IsWithinRoot(std::string_view root, std::string_view full_path) {
            full_path[root.size()] == '/' || full_path[root.size()] == '\\';
 }
 
+std::string FormatPathForComparison(const std::filesystem::path& path) {
+#ifdef _WIN32
+    auto wide = path.native();
+    if (!wide.empty()) {
+        CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size()));
+    }
+    return FS::SanitizePath(FS::PathToUTF8String(std::filesystem::path{std::move(wide)}),
+                            FS::DirectorySeparator::PlatformDefault);
+#else
+    return FS::SanitizePath(FS::PathToUTF8String(path), FS::DirectorySeparator::PlatformDefault);
+#endif
+}
+
 std::string NormalizePathForComparison(std::string_view path) {
     const auto sanitized = FS::SanitizePath(path, FS::DirectorySeparator::PlatformDefault);
     if (sanitized.empty()) {
@@ -83,30 +96,58 @@ std::string NormalizePathForComparison(std::string_view path) {
     const auto fs_path = std::filesystem::path{FS::ToU8String(sanitized)};
     auto canonical = std::filesystem::weakly_canonical(fs_path, ec);
     const auto& chosen = (ec || canonical.empty()) ? fs_path.lexically_normal() : canonical;
-#ifdef _WIN32
-    auto wide = chosen.native();
-    if (!wide.empty()) {
-        CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size()));
+    return FormatPathForComparison(chosen);
+}
+
+std::string NormalizeEntryPathForComparison(std::string_view path) {
+    const auto sanitized = FS::SanitizePath(path, FS::DirectorySeparator::PlatformDefault);
+    if (sanitized.empty()) {
+        return {};
     }
-    return FS::SanitizePath(FS::PathToUTF8String(std::filesystem::path{std::move(wide)}),
-                            FS::DirectorySeparator::PlatformDefault);
-#else
-    return FS::SanitizePath(FS::PathToUTF8String(chosen), FS::DirectorySeparator::PlatformDefault);
-#endif
+    std::error_code ec;
+    const auto fs_path = FS::RemoveTrailingSeparators(
+        std::filesystem::path{FS::ToU8String(sanitized)}.lexically_normal());
+    const auto leaf = fs_path.filename();
+    std::filesystem::path chosen;
+    if (leaf.empty() || leaf == "." || leaf == "..") {
+        auto canonical = std::filesystem::weakly_canonical(fs_path, ec);
+        chosen = (ec || canonical.empty()) ? fs_path : canonical;
+    } else {
+        const auto parent = fs_path.parent_path();
+        if (parent.empty()) {
+            auto canonical_cwd = std::filesystem::weakly_canonical(std::filesystem::path{"."}, ec);
+            chosen = (ec || canonical_cwd.empty()) ? leaf : (canonical_cwd / leaf);
+        } else {
+            auto canonical_parent = std::filesystem::weakly_canonical(parent, ec);
+            chosen = ((ec || canonical_parent.empty()) ? parent : canonical_parent) / leaf;
+        }
+    }
+    return FormatPathForComparison(chosen);
 }
 
 std::string RemapRenamedPath(const std::string& existing_path, const std::string& old_root,
-                             const std::string& new_root, const std::string& canonical_old_root,
+                             const std::string& new_root, const std::string& entry_old_root,
                              bool match_children) {
     if (match_children) {
         if (IsWithinRoot(old_root, existing_path)) {
             return new_root + existing_path.substr(old_root.size());
         }
-        if (!canonical_old_root.empty()) {
-            const auto canonical_existing = NormalizePathForComparison(existing_path);
-            if (IsWithinRoot(canonical_old_root, canonical_existing)) {
-                const auto suffix = canonical_existing.substr(canonical_old_root.size());
-                return FS::SanitizePath(new_root + suffix, FS::DirectorySeparator::PlatformDefault);
+        if (!entry_old_root.empty()) {
+            std::filesystem::path cur = FS::RemoveTrailingSeparators(
+                std::filesystem::path{FS::ToU8String(existing_path)}.lexically_normal());
+            std::filesystem::path suffix;
+            while (true) {
+                const auto leaf = cur.filename();
+                const auto parent = cur.parent_path();
+                if (leaf.empty() || parent.empty() || parent == cur) {
+                    break;
+                }
+                suffix = suffix.empty() ? leaf : (leaf / suffix);
+                cur = FS::RemoveTrailingSeparators(parent);
+                if (NormalizeEntryPathForComparison(FS::PathToUTF8String(cur)) == entry_old_root) {
+                    return FS::SanitizePath(new_root + '/' + FS::PathToUTF8String(suffix),
+                                            FS::DirectorySeparator::PlatformDefault);
+                }
             }
         }
         return {};
@@ -114,8 +155,8 @@ std::string RemapRenamedPath(const std::string& existing_path, const std::string
     if (existing_path == old_root) {
         return new_root;
     }
-    if (!canonical_old_root.empty() &&
-        NormalizePathForComparison(existing_path) == canonical_old_root) {
+    if (!entry_old_root.empty() &&
+        NormalizeEntryPathForComparison(existing_path) == entry_old_root) {
         return new_root;
     }
     return {};
@@ -312,7 +353,7 @@ void RealVfsFilesystem::RegisterWritebackObserver(std::string_view dir_path,
 
 std::vector<RealVfsFilesystem::PendingRekey> RealVfsFilesystem::CollectRenamedReferencesLocked(
     const std::string& old_path, const std::string& new_path, bool match_children) {
-    const auto canonical_old = NormalizePathForComparison(old_path);
+    const auto entry_old = NormalizeEntryPathForComparison(old_path);
     std::vector<PendingRekey> refs_to_rekey;
     const auto collect_refs = [&](ReferenceListType& refs) {
         for (auto& ref : refs) {
@@ -320,7 +361,7 @@ std::vector<RealVfsFilesystem::PendingRekey> RealVfsFilesystem::CollectRenamedRe
                 continue;
             }
             auto remapped =
-                RemapRenamedPath(ref.path, old_path, new_path, canonical_old, match_children);
+                RemapRenamedPath(ref.path, old_path, new_path, entry_old, match_children);
             if (!remapped.empty()) {
                 refs_to_rekey.push_back({&ref, ref.path, std::move(remapped)});
             }
