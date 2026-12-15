@@ -245,7 +245,8 @@ std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::pa
 
     std::error_code ec;
 #ifdef _WIN32
-    if (!MoveFileExW(staging.c_str(), destination.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!MoveFileExW(staging.c_str(), destination.c_str(),
+                     MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
         ec = std::error_code{static_cast<int>(GetLastError()), std::system_category()};
     }
 #else
@@ -253,13 +254,20 @@ std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::pa
 #endif
     if (!ec) {
         const auto canonical_dest = NormalizePathForComparison(path);
-        for (auto& [cached_path, cached_entry] : cache) {
-            if (cached_path == path ||
-                (!canonical_dest.empty() &&
-                 NormalizePathForComparison(cached_path) == canonical_dest)) {
-                cached_entry.reference->size.reset();
+        const auto invalidate_sizes = [&](ReferenceListType& refs) {
+            for (auto& ref : refs) {
+                if (ref.detached) {
+                    continue;
+                }
+                if (ref.path == path ||
+                    (!canonical_dest.empty() &&
+                     NormalizePathForComparison(ref.path) == canonical_dest)) {
+                    ref.size.reset();
+                }
             }
-        }
+        };
+        invalidate_sizes(open_references);
+        invalidate_sizes(closed_references);
     }
     return ec;
 }
@@ -303,43 +311,61 @@ bool RealVfsFilesystem::RenameDirectory(std::string_view old_path_, std::string_
     }
 
     const auto canonical_old = NormalizePathForComparison(old_path);
-    std::vector<std::pair<std::string, std::string>> to_rekey;
-    for (const auto& [cached_path, entry] : cache) {
-        auto remapped = RemapRenamedPath(cached_path, old_path, new_path, canonical_old);
-        if (!remapped.empty()) {
-            to_rekey.emplace_back(cached_path, std::move(remapped));
+    struct PendingRekey {
+        FileReference* reference;
+        std::string old_key;
+        std::string new_key;
+    };
+    std::vector<PendingRekey> refs_to_rekey;
+    const auto collect_refs = [&](ReferenceListType& refs) {
+        for (auto& ref : refs) {
+            if (ref.detached) {
+                continue;
+            }
+            auto remapped = RemapRenamedPath(ref.path, old_path, new_path, canonical_old);
+            if (!remapped.empty()) {
+                refs_to_rekey.push_back({&ref, ref.path, std::move(remapped)});
+            }
         }
-    }
+    };
+    collect_refs(open_references);
+    collect_refs(closed_references);
 
     if (!FS::RenameDir(old_path, new_path)) {
         return false;
     }
 
     std::set<FileReference*> rekeyed_refs;
-    for (const auto& [old_key, new_key] : to_rekey) {
-        const auto src_it = cache.find(old_key);
-        if (src_it == cache.end()) {
-            continue;
-        }
-        if (auto dst_it = cache.find(new_key); dst_it != cache.end()) {
-            if (dst_it == src_it) {
-                src_it->second.reference->path = new_key;
-                rekeyed_refs.insert(src_it->second.reference);
+    for (const auto& entry : refs_to_rekey) {
+        entry.reference->path = entry.new_key;
+        rekeyed_refs.insert(entry.reference);
+    }
+    for (const auto& entry : refs_to_rekey) {
+        const auto src_it = cache.find(entry.old_key);
+        if (src_it != cache.end() && src_it->second.reference == entry.reference) {
+            if (src_it->first == entry.new_key) {
                 continue;
             }
-            if (rekeyed_refs.contains(dst_it->second.reference)) {
-                src_it->second.reference->path = new_key;
-                rekeyed_refs.insert(src_it->second.reference);
-                cache.erase(src_it);
-                continue;
+            if (auto dst_it = cache.find(entry.new_key); dst_it != cache.end()) {
+                if (rekeyed_refs.contains(dst_it->second.reference)) {
+                    cache.erase(src_it);
+                    continue;
+                }
+                DetachReferenceLocked(dst_it);
             }
-            DetachReferenceLocked(dst_it);
+            auto node = cache.extract(src_it);
+            node.key() = entry.new_key;
+            cache.insert(std::move(node));
+        } else {
+            if (auto dst_it = cache.find(entry.new_key); dst_it != cache.end()) {
+                if (!rekeyed_refs.contains(dst_it->second.reference)) {
+                    DetachReferenceLocked(dst_it);
+                    cache[entry.new_key] = {entry.reference->self_file, entry.reference};
+                }
+            } else {
+                cache[entry.new_key] = {entry.reference->self_file, entry.reference};
+            }
         }
-        auto node = cache.extract(src_it);
-        node.key() = new_key;
-        node.mapped().reference->path = new_key;
-        rekeyed_refs.insert(node.mapped().reference);
-        cache.insert(std::move(node));
     }
     return true;
 }
@@ -434,6 +460,13 @@ bool RealVfsFilesystem::CloseFilesUnderPathsLocked(std::unique_lock<std::mutex>&
         CloseReferenceLocked(target);
         if (target.pending_close_error) {
             ok = false;
+        }
+    }
+    for (const auto& closed_ref : closed_references) {
+        if (!closed_ref.detached && closed_ref.pending_close_error &&
+            matches_any_root(closed_ref)) {
+            ok = false;
+            break;
         }
     }
     return ok;

@@ -15,6 +15,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
+#include <nlohmann/json.hpp>
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
@@ -758,16 +759,42 @@ TEST_CASE("TransactionalSaveDirectory rejects wrong-type manifest and unreadable
 
     // 2. Corrupt/empty shared commit decision must NOT be treated as absent (no rollback).
     const auto decision_path = journal_dir / "multi_000000000000002a.committed";
+    nlohmann::json manifest;
+    manifest["version"] = 2;
+    manifest["tx_id"] = 42;
+    manifest["decision_file"] = FS::PathToUTF8String(decision_path);
+    manifest["prev_files"] = std::vector<std::string>{"data.bin"};
+    manifest["created_files"] = std::vector<std::string>{};
+    manifest["created_dirs"] = std::vector<std::string>{};
+    manifest["removed_dirs"] = std::vector<std::string>{};
+    const auto manifest_str =
+        manifest.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+
     WriteHostFile(decision_path, "");
-    WriteHostFile(committing,
-                  fmt::format(R"({{"version":2,"tx_id":42,"decision_file":"{}","prev_files":["data.bin"],"created_files":[],"created_dirs":[],"removed_dirs":[]}})",
-                              FS::PathToUTF8String(decision_path)));
+    WriteHostFile(committing, manifest_str);
     {
         auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
         CHECK(tx->HasRecoveryFailed());
         CHECK(ReadHostFile(live_dir / "data.bin") == "new-or-live");
         CHECK(std::filesystem::exists(committing));
         CHECK(std::filesystem::exists(prev_dir / "data.bin"));
+    }
+
+    // 3. Valid matching decision with the same manifest must succeed recovery and clean up.
+    nlohmann::json decision;
+    decision["version"] = 1;
+    decision["tx_id"] = 42;
+    decision["committed"] = true;
+    decision["markers"] = std::vector<std::string>{FS::PathToUTF8String(committing)};
+    WriteHostFile(decision_path,
+                  decision.dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
+    {
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK_FALSE(tx->HasRecoveryFailed());
+        CHECK(ReadHostFile(live_dir / "data.bin") == "new-or-live");
+        CHECK_FALSE(std::filesystem::exists(committing));
+        CHECK_FALSE(std::filesystem::exists(prev_dir));
+        CHECK_FALSE(std::filesystem::exists(decision_path));
     }
 }
 
@@ -902,13 +929,27 @@ TEST_CASE("RealVfsFilesystem invalidates alias sizes and preserves aliased handl
     const auto root_path = temp / "root";
     WriteHostFile(root_path / "a" / "f.bin", "short");
 
-    // 1. Open both exact and alias paths, then ReplaceFileContents with a different-sized file.
-    const auto alias_utf8 = FS::PathToUTF8String(root_path / "." / "a" / "f.bin");
-    auto root_dir = real.OpenDirectory(FS::PathToUTF8String(root_path / "a"));
-    auto exact_file = root_dir->GetFiles().front();
-    auto alias_file = real.OpenFile(alias_utf8);
+#ifdef _WIN32
+    const auto alias_root = temp / "ROOT";
+#else
+    const auto alias_root = temp / "root_link";
+    std::filesystem::create_directory_symlink(root_path, alias_root);
+#endif
+
+    // 1. Obtain two size-bearing handles via enumeration using distinct cache keys.
+    auto exact_dir = real.OpenDirectory(FS::PathToUTF8String(root_path / "a"));
+    auto alias_dir = real.OpenDirectory(FS::PathToUTF8String(alias_root / "a"));
+    REQUIRE(exact_dir != nullptr);
+    REQUIRE(alias_dir != nullptr);
+    const auto exact_files = exact_dir->GetFiles();
+    const auto alias_files = alias_dir->GetFiles();
+    REQUIRE(exact_files.size() == 1);
+    REQUIRE(alias_files.size() == 1);
+    auto exact_file = exact_files.front();
+    auto alias_file = alias_files.front();
     REQUIRE(exact_file != nullptr);
     REQUIRE(alias_file != nullptr);
+    REQUIRE(exact_file != alias_file);
     CHECK(exact_file->GetSize() == 5);
     CHECK(alias_file->GetSize() == 5);
 
@@ -918,9 +959,104 @@ TEST_CASE("RealVfsFilesystem invalidates alias sizes and preserves aliased handl
     CHECK(exact_file->GetSize() == 19);
     CHECK(alias_file->GetSize() == 19);
 
-    // 2. RenameDirectory when two cache keys map to one destination must keep BOTH handles readable.
+    // 2. Consecutive RenameDirectory calls across cache-key collision must keep BOTH handles valid.
     auto parent_dir = real.OpenDirectory(FS::PathToUTF8String(root_path), FileSys::OpenMode::ReadWrite);
+    REQUIRE(parent_dir != nullptr);
     REQUIRE(parent_dir->RenameSubdirectory("a", "b"));
     CHECK(ReadVfsFile(exact_file) == "much-longer-content");
     CHECK(ReadVfsFile(alias_file) == "much-longer-content");
+
+    REQUIRE(parent_dir->RenameSubdirectory("b", "c"));
+    CHECK(ReadVfsFile(exact_file) == "much-longer-content");
+    CHECK(ReadVfsFile(alias_file) == "much-longer-content");
+
+    const auto staging2 = temp / "staging2.bin";
+    WriteHostFile(staging2, "tiny");
+    REQUIRE(!real.ReplaceFileContents(staging2, root_path / "c" / "f.bin"));
+    CHECK(exact_file->GetSize() == 4);
+    CHECK(alias_file->GetSize() == 4);
+}
+
+TEST_CASE("TransactionalSaveDirectory shares pending direct commit owner, blocks raw reopen while prepared, and notifies once on reopen finalization",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-r3-semantics"};
+
+    // 1. Pending direct commit owner in TransactionState lets a new handle finish after failure.
+    {
+        const auto live_dir = temp / "direct_retry";
+        WriteHostFile(live_dir / "slot.bin", "v1");
+
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view) {
+                return point == FileSys::SaveJournalFaultPoint::RemoveCommitMarker;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        auto tx_a = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        auto tx_b = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        WriteVfsFile(tx_a->GetFile("slot.bin"), "v2");
+        CHECK(tx_a->CommitDirectory() != ResultSuccess);
+        // Raw reopen must remain blocked while shared state is prepared.
+        CHECK_FALSE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(live_dir));
+        tx_a.reset();
+
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        REQUIRE(tx_b->CommitDirectory() == ResultSuccess);
+        CHECK_FALSE(tx_b->IsDirty());
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "v2");
+    }
+
+    // 2. Multi-commit: raw reopen blocked before decision, notifies once when reopen finalizes,
+    //    and subsequent manager FinalizeCommit retry does not fire a second callback.
+    {
+        const auto save_a = temp / "mc_a";
+        const auto save_b = temp / "mc_b";
+        WriteHostFile(save_a / "a.bin", "a1");
+        WriteHostFile(save_b / "b.bin", "b1");
+
+        auto tx_a = FileSys::TransactionalSaveDirectory::Create(save_a);
+        auto tx_b = FileSys::TransactionalSaveDirectory::Create(save_b);
+        WriteVfsFile(tx_a->GetFile("a.bin"), "a2");
+        WriteVfsFile(tx_b->GetFile("b.bin"), "b2");
+
+        const u64 tx_id = 909;
+        const auto decision = tx_a->GetCommitDecisionPath(tx_id);
+        REQUIRE(tx_a->PrepareCommit(tx_id, decision) == ResultSuccess);
+        REQUIRE(tx_b->PrepareCommit(tx_id, decision) == ResultSuccess);
+
+        // Undecided prepared state must block raw reopen.
+        CHECK_FALSE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(save_b));
+
+        REQUIRE(tx_a->RecordCommitDecision(
+                    tx_id, {tx_a->GetCommitMarkerPath(), tx_b->GetCommitMarkerPath()}) ==
+                ResultSuccess);
+
+        int callback_count = 0;
+        FileSys::SetSavePostCommitCallback(
+            [&](const std::filesystem::path&, const FileSys::SaveTransactionMeta&) {
+                ++callback_count;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSavePostCommitCallback(nullptr);
+        };
+
+        // Simulate B failing finalization first.
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view) {
+                return point == FileSys::SaveJournalFaultPoint::RemoveCommitMarker;
+            });
+        CHECK(tx_b->FinalizeCommit(tx_id) != ResultSuccess);
+        CHECK(callback_count == 0);
+
+        // Reopen finishes B and notifies once; manager retry succeeds without a second callback.
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        REQUIRE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(save_b));
+        CHECK(callback_count == 1);
+        REQUIRE(tx_b->FinalizeCommit(tx_id) == ResultSuccess);
+        CHECK(callback_count == 1);
+        REQUIRE(tx_a->FinalizeCommit(tx_id) == ResultSuccess);
+        CHECK(callback_count == 2);
+    }
 }
