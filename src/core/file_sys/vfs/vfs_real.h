@@ -76,6 +76,11 @@ private:
         std::weak_ptr<VfsFile> file;
         FileReference* reference;
     };
+    struct PendingRekey {
+        FileReference* reference;
+        std::string old_key;
+        std::string new_key;
+    };
     using FileCache = std::map<std::string, CacheEntry, std::less<>>;
     FileCache cache;
     struct WritebackObserver {
@@ -104,6 +109,10 @@ private:
 
 private:
     VirtualFile OpenFileLocked(const std::string& path, std::optional<u64> size, OpenMode perms);
+    std::vector<PendingRekey> CollectRenamedReferencesLocked(const std::string& old_path,
+                                                             const std::string& new_path,
+                                                             bool match_children);
+    void ApplyRenamedReferencesLocked(const std::vector<PendingRekey>& refs_to_rekey);
     bool RenameFileLocked(std::unique_lock<std::mutex>& lk, const std::string& old_path,
                           const std::string& new_path);
     Result DeleteFileWithResult(std::string_view path);

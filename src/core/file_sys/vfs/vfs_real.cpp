@@ -96,16 +96,27 @@ std::string NormalizePathForComparison(std::string_view path) {
 }
 
 std::string RemapRenamedPath(const std::string& existing_path, const std::string& old_root,
-                             const std::string& new_root, const std::string& canonical_old_root) {
-    if (IsWithinRoot(old_root, existing_path)) {
-        return new_root + existing_path.substr(old_root.size());
-    }
-    if (!canonical_old_root.empty()) {
-        const auto canonical_existing = NormalizePathForComparison(existing_path);
-        if (IsWithinRoot(canonical_old_root, canonical_existing)) {
-            const auto suffix = canonical_existing.substr(canonical_old_root.size());
-            return FS::SanitizePath(new_root + suffix, FS::DirectorySeparator::PlatformDefault);
+                             const std::string& new_root, const std::string& canonical_old_root,
+                             bool match_children) {
+    if (match_children) {
+        if (IsWithinRoot(old_root, existing_path)) {
+            return new_root + existing_path.substr(old_root.size());
         }
+        if (!canonical_old_root.empty()) {
+            const auto canonical_existing = NormalizePathForComparison(existing_path);
+            if (IsWithinRoot(canonical_old_root, canonical_existing)) {
+                const auto suffix = canonical_existing.substr(canonical_old_root.size());
+                return FS::SanitizePath(new_root + suffix, FS::DirectorySeparator::PlatformDefault);
+            }
+        }
+        return {};
+    }
+    if (existing_path == old_root) {
+        return new_root;
+    }
+    if (!canonical_old_root.empty() &&
+        NormalizePathForComparison(existing_path) == canonical_old_root) {
+        return new_root;
     }
     return {};
 }
@@ -299,30 +310,17 @@ void RealVfsFilesystem::RegisterWritebackObserver(std::string_view dir_path,
     writeback_observers.push_back({sanitized, std::move(failed)});
 }
 
-bool RealVfsFilesystem::RenameDirectory(std::string_view old_path_, std::string_view new_path_) {
-    const auto old_path = FS::SanitizePath(old_path_, FS::DirectorySeparator::PlatformDefault);
-    const auto new_path = FS::SanitizePath(new_path_, FS::DirectorySeparator::PlatformDefault);
-    if (old_path.empty() || new_path.empty() || old_path == new_path) {
-        return false;
-    }
-    std::unique_lock lk{list_lock};
-    if (!CloseFilesUnderPathLocked(lk, old_path)) {
-        return false;
-    }
-
+std::vector<RealVfsFilesystem::PendingRekey> RealVfsFilesystem::CollectRenamedReferencesLocked(
+    const std::string& old_path, const std::string& new_path, bool match_children) {
     const auto canonical_old = NormalizePathForComparison(old_path);
-    struct PendingRekey {
-        FileReference* reference;
-        std::string old_key;
-        std::string new_key;
-    };
     std::vector<PendingRekey> refs_to_rekey;
     const auto collect_refs = [&](ReferenceListType& refs) {
         for (auto& ref : refs) {
             if (ref.detached) {
                 continue;
             }
-            auto remapped = RemapRenamedPath(ref.path, old_path, new_path, canonical_old);
+            auto remapped =
+                RemapRenamedPath(ref.path, old_path, new_path, canonical_old, match_children);
             if (!remapped.empty()) {
                 refs_to_rekey.push_back({&ref, ref.path, std::move(remapped)});
             }
@@ -330,11 +328,11 @@ bool RealVfsFilesystem::RenameDirectory(std::string_view old_path_, std::string_
     };
     collect_refs(open_references);
     collect_refs(closed_references);
+    return refs_to_rekey;
+}
 
-    if (!FS::RenameDir(old_path, new_path)) {
-        return false;
-    }
-
+void RealVfsFilesystem::ApplyRenamedReferencesLocked(
+    const std::vector<PendingRekey>& refs_to_rekey) {
     std::set<FileReference*> rekeyed_refs;
     for (const auto& entry : refs_to_rekey) {
         entry.reference->path = entry.new_key;
@@ -367,6 +365,26 @@ bool RealVfsFilesystem::RenameDirectory(std::string_view old_path_, std::string_
             }
         }
     }
+}
+
+bool RealVfsFilesystem::RenameDirectory(std::string_view old_path_, std::string_view new_path_) {
+    const auto old_path = FS::SanitizePath(old_path_, FS::DirectorySeparator::PlatformDefault);
+    const auto new_path = FS::SanitizePath(new_path_, FS::DirectorySeparator::PlatformDefault);
+    if (old_path.empty() || new_path.empty() || old_path == new_path) {
+        return false;
+    }
+    std::unique_lock lk{list_lock};
+    if (!CloseFilesUnderPathLocked(lk, old_path)) {
+        return false;
+    }
+
+    const auto refs_to_rekey = CollectRenamedReferencesLocked(old_path, new_path, true);
+
+    if (!FS::RenameDir(old_path, new_path)) {
+        return false;
+    }
+
+    ApplyRenamedReferencesLocked(refs_to_rekey);
     return true;
 }
 
@@ -474,27 +492,24 @@ bool RealVfsFilesystem::CloseFilesUnderPathsLocked(std::unique_lock<std::mutex>&
 
 bool RealVfsFilesystem::RenameFileLocked(std::unique_lock<std::mutex>& lk,
                                          const std::string& old_path, const std::string& new_path) {
-    if (old_path == new_path) {
+    if (old_path.empty() || new_path.empty() || old_path == new_path) {
         return false;
     }
-#ifdef _WIN32
-    CloseCachedReferenceLocked(lk, old_path);
-#endif
+    if (!CloseFilesUnderPathLocked(lk, old_path)) {
+        return false;
+    }
+
+    const auto refs_to_rekey = CollectRenamedReferencesLocked(old_path, new_path, false);
+
     if (!FS::RenameFile(old_path, new_path)) {
         return false;
     }
 
-    if (auto destination = cache.find(new_path); destination != cache.end()) {
-        DetachReferenceLocked(destination);
-    }
-#ifndef _WIN32
-    CloseCachedReferenceLocked(lk, old_path);
-#endif
-    if (const auto source = cache.find(old_path); source != cache.end()) {
-        auto entry = cache.extract(source);
-        entry.key() = new_path;
-        entry.mapped().reference->path = new_path;
-        cache.insert(std::move(entry));
+    ApplyRenamedReferencesLocked(refs_to_rekey);
+    if (refs_to_rekey.empty()) {
+        if (auto destination = cache.find(new_path); destination != cache.end()) {
+            DetachReferenceLocked(destination);
+        }
     }
     return true;
 }
