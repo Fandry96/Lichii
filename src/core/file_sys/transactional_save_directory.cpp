@@ -442,6 +442,7 @@ struct TransactionalSaveDirectory::TransactionState {
     bool prepared{};
     bool finalize_cleanup_pending{};
     bool revert_pending{};
+    bool revert_cleanup_pending{};
     bool recovery_failed{};
     bool marker_sync_pending{};
     bool prepared_by_multi_commit{};
@@ -618,34 +619,41 @@ struct TransactionalSaveDirectory::TransactionState {
 
         // 5. Remove journal marker and backup only after all restorations are durable.
         if (remove_marker_and_prev) {
-            if (ShouldInjectFault(SaveJournalFaultPoint::RemoveCommitMarker, {})) {
+            return CleanupCommitMarkerAndBackupLocked();
+        }
+        return true;
+    }
+
+    bool CleanupCommitMarkerAndBackupLocked() {
+        std::error_code ec;
+        if (ShouldInjectFault(SaveJournalFaultPoint::RemoveCommitMarker, {})) {
+            return false;
+        }
+        const bool marker_exists = std::filesystem::exists(committing_marker, ec);
+        if (ec) {
+            return false;
+        }
+        bool need_journal_sync = marker_sync_pending;
+        if (marker_exists) {
+            if (!std::filesystem::remove(committing_marker, ec) || ec) {
                 return false;
             }
-            const bool marker_exists = std::filesystem::exists(committing_marker, ec);
-            if (ec) {
+            marker_sync_pending = true;
+            need_journal_sync = true;
+        }
+        const bool prev_exists = std::filesystem::exists(prev_dir, ec);
+        if (ec) {
+            return false;
+        }
+        if (need_journal_sync || prev_exists) {
+            if (!SyncDirectoryPath(journal_dir)) {
                 return false;
             }
-            bool need_journal_sync = marker_sync_pending;
-            if (marker_exists) {
-                if (!std::filesystem::remove(committing_marker, ec) || ec) {
-                    return false;
-                }
-                marker_sync_pending = true;
-                need_journal_sync = true;
-            }
-            const bool prev_exists = std::filesystem::exists(prev_dir, ec);
-            if (ec) {
-                return false;
-            }
-            if (need_journal_sync || prev_exists) {
-                if (!SyncDirectoryPath(journal_dir)) {
-                    return false;
-                }
-                marker_sync_pending = false;
-            }
-            if (prev_exists && !FS::RemoveDirRecursively(prev_dir)) {
-                return false;
-            }
+            marker_sync_pending = false;
+        }
+        if (prev_exists && (ShouldInjectFault(SaveJournalFaultPoint::RemoveBackupDir, {}) ||
+                            !FS::RemoveDirRecursively(prev_dir))) {
+            return false;
         }
         return true;
     }
@@ -771,6 +779,7 @@ struct TransactionalSaveDirectory::TransactionState {
                     if (prepared) {
                         prepared = false;
                         revert_pending = false;
+                        revert_cleanup_pending = false;
                         finalize_cleanup_pending = true;
                         prepared_prev_files.clear();
                         prepared_created_files.clear();
@@ -797,6 +806,7 @@ struct TransactionalSaveDirectory::TransactionState {
                         prepared = false;
                         finalize_cleanup_pending = false;
                         revert_pending = false;
+                        revert_cleanup_pending = false;
                         prepared_by_multi_commit = false;
                         prepared_owner_id = 0;
                         pending_direct_commit_owner = 0;
@@ -917,6 +927,10 @@ struct TransactionalSaveDirectory::TransactionState {
                             recovery_failed = true;
                             return false;
                         }
+                    }
+                    if (!SyncDirectoryPath(journal_dir)) {
+                        recovery_failed = true;
+                        return false;
                     }
                     std::filesystem::rename(prev_dir, live_dir, ec);
                     if (ec) {
@@ -1628,6 +1642,7 @@ struct TransactionalSaveDirectory::TransactionState {
         prepared_by_multi_commit = !decision_path.empty();
         prepared = true;
         revert_pending = false;
+        revert_cleanup_pending = false;
         return ResultSuccess;
     }
 
@@ -1654,7 +1669,6 @@ struct TransactionalSaveDirectory::TransactionState {
             if (ec) {
                 return ResultUnknown;
             }
-            bool need_journal_sync = marker_sync_pending;
             if (marker_exists) {
                 if (!std::filesystem::remove(committing_marker, ec) || ec) {
                     LOG_ERROR(Service_FS, "Failed to remove save commit marker {}: {}",
@@ -1662,22 +1676,13 @@ struct TransactionalSaveDirectory::TransactionState {
                     return ResultUnknown;
                 }
                 marker_sync_pending = true;
-                need_journal_sync = true;
             }
-            const bool prev_exists_for_sync = std::filesystem::exists(prev_dir, ec);
-            if (ec) {
-                return ResultUnknown;
-            }
-            if (need_journal_sync || prev_exists_for_sync) {
-                if (!SyncDirectoryPath(journal_dir)) {
-                    return ResultUnknown;
-                }
-                marker_sync_pending = false;
-            }
-            // Marker removal is durable: transition out of prepared so rollback/restore
-            // cannot run even if backup cleanup fails below.
+            // Marker removal has occurred (or marker was already absent): enter finalize-only
+            // state immediately so rollback cannot run even if journal_dir sync or backup cleanup
+            // fails below.
             prepared = false;
             revert_pending = false;
+            revert_cleanup_pending = false;
             finalize_cleanup_pending = true;
             prepared_prev_files.clear();
             prepared_created_files.clear();
@@ -1687,6 +1692,12 @@ struct TransactionalSaveDirectory::TransactionState {
         const bool prev_exists = std::filesystem::exists(prev_dir, ec);
         if (ec) {
             return ResultUnknown;
+        }
+        if (marker_sync_pending || prev_exists) {
+            if (!SyncDirectoryPath(journal_dir)) {
+                return ResultUnknown;
+            }
+            marker_sync_pending = false;
         }
         if (prev_exists &&
             (ShouldInjectFault(SaveJournalFaultPoint::RemoveBackupDir, {}) ||
@@ -1707,6 +1718,7 @@ struct TransactionalSaveDirectory::TransactionState {
         prepared = false;
         finalize_cleanup_pending = false;
         revert_pending = false;
+        revert_cleanup_pending = false;
         prepared_by_multi_commit = false;
         prepared_owner_id = 0;
         pending_direct_commit_owner = 0;
@@ -1728,26 +1740,36 @@ struct TransactionalSaveDirectory::TransactionState {
             return false;
         }
         revert_pending = true;
-        std::set<std::string> affected_set;
-        affected_set.insert(prepared_prev_files.begin(), prepared_prev_files.end());
-        affected_set.insert(prepared_created_files.begin(), prepared_created_files.end());
-        std::vector<std::string> affected_paths(affected_set.begin(), affected_set.end());
-        CloseLiveHandlesForPathsLocked(affected_paths);
+        if (!revert_cleanup_pending) {
+            std::set<std::string> affected_set;
+            affected_set.insert(prepared_prev_files.begin(), prepared_prev_files.end());
+            affected_set.insert(prepared_created_files.begin(), prepared_created_files.end());
+            std::vector<std::string> affected_paths(affected_set.begin(), affected_set.end());
+            CloseLiveHandlesForPathsLocked(affected_paths);
 
-        if (!RestoreLiveFromBackupLocked(prepared_created_files, prepared_created_dirs,
-                                         prepared_removed_dirs, prepared_prev_files, true)) {
+            if (!RestoreLiveFromBackupLocked(prepared_created_files, prepared_created_dirs,
+                                             prepared_removed_dirs, prepared_prev_files, false)) {
+                LOG_ERROR(Service_FS,
+                          "Failed to revert prepared commit for {}; retaining journal",
+                          live_dir_utf8);
+                return false;
+            }
+            revert_cleanup_pending = true;
+            prepared_prev_files.clear();
+            prepared_created_files.clear();
+            prepared_created_dirs.clear();
+            prepared_removed_dirs.clear();
+        }
+        if (!CleanupCommitMarkerAndBackupLocked()) {
             LOG_ERROR(Service_FS,
-                      "Failed to revert prepared commit for {}; retaining journal",
+                      "Failed to clean up journal after reverting {}; retaining journal",
                       live_dir_utf8);
             return false;
         }
 
-        prepared_prev_files.clear();
-        prepared_created_files.clear();
-        prepared_created_dirs.clear();
-        prepared_removed_dirs.clear();
         prepared = false;
         revert_pending = false;
+        revert_cleanup_pending = false;
         prepared_by_multi_commit = false;
         prepared_owner_id = 0;
         pending_direct_commit_owner = 0;
@@ -1774,14 +1796,16 @@ struct TransactionalSaveDirectory::TransactionState {
         std::vector<std::string> decision_markers;
         const auto status =
             InspectMultiCommitDecision(prepared_decision_file, prepared_owner_id, decision_markers);
-        if (status != CommitDecisionStatus::Committed) {
+        if (!finalize_cleanup_pending && status != CommitDecisionStatus::Committed) {
             return {.ok = false, .finalized = false};
         }
         const auto decision_path = prepared_decision_file;
         if (FinalizeCommitLocked(prepared_owner_id) != ResultSuccess) {
             return {.ok = false, .finalized = false};
         }
-        CleanupDecisionFileIfAllRecovered(decision_path, decision_markers);
+        if (status == CommitDecisionStatus::Committed) {
+            CleanupDecisionFileIfAllRecovered(decision_path, decision_markers);
+        }
         return {
             .ok = true,
             .finalized = true,
@@ -2414,23 +2438,20 @@ Result TransactionalSaveDirectory::CommitDirectory() {
             } else if (state->prepared_by_multi_commit &&
                        !state->prepared_decision_file.empty()) {
                 std::vector<std::string> decision_markers;
-                if (!state->finalize_cleanup_pending) {
-                    const auto status = InspectMultiCommitDecision(
-                        state->prepared_decision_file, state->prepared_owner_id, decision_markers);
-                    if (status != CommitDecisionStatus::Committed) {
-                        return status == CommitDecisionStatus::Error ? ResultUnknown
-                                                                     : ResultTargetLocked;
-                    }
-                } else {
-                    InspectMultiCommitDecision(
-                        state->prepared_decision_file, state->prepared_owner_id, decision_markers);
+                const auto status = InspectMultiCommitDecision(
+                    state->prepared_decision_file, state->prepared_owner_id, decision_markers);
+                if (!state->finalize_cleanup_pending && status != CommitDecisionStatus::Committed) {
+                    return status == CommitDecisionStatus::Error ? ResultUnknown
+                                                                 : ResultTargetLocked;
                 }
                 const auto decision_path = state->prepared_decision_file;
                 const Result fin = state->FinalizeCommitLocked(state->prepared_owner_id);
                 if (fin != ResultSuccess) {
                     return fin;
                 }
-                CleanupDecisionFileIfAllRecovered(decision_path, decision_markers);
+                if (status == CommitDecisionStatus::Committed) {
+                    CleanupDecisionFileIfAllRecovered(decision_path, decision_markers);
+                }
                 committed_dir = state->live_dir;
                 meta = state->meta;
                 should_notify = true;

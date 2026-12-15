@@ -1068,7 +1068,9 @@ TEST_CASE("TransactionalSaveDirectory retries live dir sync, orphan prev barrier
 
     // 1. Thread PRRT_kwDOVeLPD87EITNg: retry live dir sync even if created file/dir is already gone.
     {
-        const auto live_dir = temp / "retry_live_sync";
+        const auto canonical_root =
+            FS::RemoveTrailingSeparators(std::filesystem::weakly_canonical(temp.Path()));
+        const auto live_dir = canonical_root / "retry_live_sync";
         WriteHostFile(live_dir / "sub" / "keep.bin", "keep-sub");
         WriteHostFile(live_dir / "sub2" / "keep2.bin", "keep-sub2");
 
@@ -1129,7 +1131,9 @@ TEST_CASE("TransactionalSaveDirectory retries live dir sync, orphan prev barrier
 
     // 2. Thread PRRT_kwDOVeLPD87EITNn: retry barriers after orphan .prev restore across reopen.
     {
-        const auto parent_dir = temp / "orphan_prev_parent";
+        const auto canonical_root =
+            FS::RemoveTrailingSeparators(std::filesystem::weakly_canonical(temp.Path()));
+        const auto parent_dir = canonical_root / "orphan_prev_parent";
         const auto live_dir = parent_dir / "save";
         const auto journal_dir = parent_dir / ".lichii_save_journal";
         const auto prev_dir = journal_dir / "save.prev";
@@ -1256,4 +1260,254 @@ TEST_CASE("TransactionalSaveDirectory retries live dir sync, orphan prev barrier
         CHECK(ReadVfsFile(exact_file) == "payload-r4");
         CHECK(ReadVfsFile(alias_file) == "payload-r4");
     }
+}
+
+TEST_CASE("TransactionalSaveDirectory round-5 finalization, rollback cleanup, orphan sync, and VFS symlink rename guards",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-r5"};
+    const auto canonical_root =
+        FS::RemoveTrailingSeparators(std::filesystem::weakly_canonical(temp.Path()));
+    const auto normalize_fwd = [](const std::filesystem::path& p) {
+        auto s = FS::PathToUTF8String(p);
+        std::replace(s.begin(), s.end(), '\\', '/');
+        return s;
+    };
+
+    // 1. PRRT_kwDOVeLPD87ErAFs: block rollback once finalization unlinks the marker even if sync fails.
+    {
+        const auto r5_root = canonical_root / "post_unlink_sync_fail";
+        const auto live_dir = r5_root / "save";
+        const auto journal_dir = r5_root / ".lichii_save_journal";
+        const auto prev_dir = journal_dir / "save.prev";
+        const auto committing = journal_dir / "save.committing";
+        const auto journal_utf8 = normalize_fwd(journal_dir);
+        WriteHostFile(live_dir / "a.bin", "a1");
+        WriteHostFile(live_dir / "b.bin", "b1");
+
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        WriteVfsFile(tx->GetFile("a.bin"), "a2");
+        WriteVfsFile(tx->GetFile("b.bin"), "b2");
+
+        bool fail_post_unlink_sync = false;
+        FileSys::SetSaveJournalFaultHookForTest(
+            [&](FileSys::SaveJournalFaultPoint point, std::string_view path) {
+                return fail_post_unlink_sync &&
+                       point == FileSys::SaveJournalFaultPoint::SyncDirectory &&
+                       path == journal_utf8;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        REQUIRE(tx->PrepareCommit(601) == ResultSuccess);
+        fail_post_unlink_sync = true;
+        CHECK(tx->FinalizeCommit(601) != ResultSuccess);
+        CHECK_FALSE(std::filesystem::exists(committing));
+        CHECK(std::filesystem::exists(prev_dir / "a.bin"));
+        CHECK_FALSE(tx->RevertPreparedCommit(601));
+        CHECK(tx->RollbackDirectory() == FileSys::ResultTargetLocked);
+
+        fail_post_unlink_sync = false;
+        REQUIRE(tx->FinalizeCommit(601) == ResultSuccess);
+        CHECK_FALSE(std::filesystem::exists(prev_dir));
+        CHECK(ReadHostFile(live_dir / "a.bin") == "a2");
+        CHECK(ReadHostFile(live_dir / "b.bin") == "b2");
+    }
+
+    // 2. PRRT_kwDOVeLPD87ErAFg: retry backup cleanup without repeating a completed rollback.
+    {
+        const auto r5_root = canonical_root / "revert_cleanup_retry";
+        const auto live_dir = r5_root / "save";
+        const auto prev_dir = r5_root / ".lichii_save_journal" / "save.prev";
+        WriteHostFile(live_dir / "a.bin", "a1");
+        WriteHostFile(live_dir / "b.bin", "b1");
+
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        WriteVfsFile(tx->GetFile("a.bin"), "a2");
+        WriteVfsFile(tx->GetFile("b.bin"), "b2");
+        REQUIRE(tx->PrepareCommit(701) == ResultSuccess);
+
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view) {
+                return point == FileSys::SaveJournalFaultPoint::RemoveBackupDir;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        CHECK_FALSE(tx->RevertPreparedCommit(701));
+        CHECK(ReadHostFile(live_dir / "a.bin") == "a1");
+        CHECK(ReadHostFile(live_dir / "b.bin") == "b1");
+        // Simulate partial recursive removal of .prev before failure.
+        std::filesystem::remove(prev_dir / "a.bin");
+
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        REQUIRE(tx->RevertPreparedCommit(701));
+        CHECK_FALSE(std::filesystem::exists(prev_dir));
+        CHECK(ReadHostFile(live_dir / "a.bin") == "a1");
+        CHECK(ReadHostFile(live_dir / "b.bin") == "b1");
+    }
+
+    // 3. PRRT_kwDOVeLPD87ErAF8: keep unreadable shared decision on cleanup retry.
+    {
+        const auto r5_root = canonical_root / "unreadable_decision_retry";
+        const auto save_a = r5_root / "save_a";
+        const auto save_b = r5_root / "save_b";
+        WriteHostFile(save_a / "a.bin", "a1");
+        WriteHostFile(save_b / "b.bin", "b1");
+
+        auto tx_a = FileSys::TransactionalSaveDirectory::Create(save_a);
+        auto tx_b = FileSys::TransactionalSaveDirectory::Create(save_b);
+        WriteVfsFile(tx_a->GetFile("a.bin"), "a2");
+        WriteVfsFile(tx_b->GetFile("b.bin"), "b2");
+
+        const u64 tx_id = 808;
+        const auto decision = tx_a->GetCommitDecisionPath(tx_id);
+        REQUIRE(tx_a->PrepareCommit(tx_id, decision) == ResultSuccess);
+        REQUIRE(tx_b->PrepareCommit(tx_id, decision) == ResultSuccess);
+        REQUIRE(tx_a->RecordCommitDecision(
+                    tx_id, {tx_a->GetCommitMarkerPath(), tx_b->GetCommitMarkerPath()}) ==
+                ResultSuccess);
+
+        int callback_count = 0;
+        FileSys::SetSavePostCommitCallback(
+            [&](const std::filesystem::path&, const FileSys::SaveTransactionMeta&) {
+                ++callback_count;
+            });
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view) {
+                return point == FileSys::SaveJournalFaultPoint::RemoveBackupDir;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSavePostCommitCallback(nullptr);
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        CHECK(tx_b->FinalizeCommit(tx_id) != ResultSuccess);
+        CHECK(callback_count == 0);
+
+        // Corrupt/truncate decision while A still has its marker; B's local retry must keep it.
+        WriteHostFile(std::filesystem::path{FS::ToU8String(decision)}, "");
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        REQUIRE(tx_b->CommitDirectory() == ResultSuccess);
+        CHECK(callback_count == 1);
+        CHECK(std::filesystem::exists(std::filesystem::path{FS::ToU8String(decision)}));
+        CHECK(std::filesystem::exists(std::filesystem::path{FS::ToU8String(tx_a->GetCommitMarkerPath())}));
+    }
+
+    // 4. PRRT_kwDOVeLPD87ErAF1: reopen finishes local cleanup after shared decision is removed.
+    {
+        const auto r5_root = canonical_root / "reopen_after_decision_removed";
+        const auto save_a = r5_root / "save_a";
+        const auto save_b = r5_root / "save_b";
+        WriteHostFile(save_a / "a.bin", "a1");
+        WriteHostFile(save_b / "b.bin", "b1");
+
+        auto tx_a = FileSys::TransactionalSaveDirectory::Create(save_a);
+        auto tx_b = FileSys::TransactionalSaveDirectory::Create(save_b);
+        WriteVfsFile(tx_a->GetFile("a.bin"), "a2");
+        WriteVfsFile(tx_b->GetFile("b.bin"), "b2");
+
+        const u64 tx_id = 809;
+        const auto decision = tx_a->GetCommitDecisionPath(tx_id);
+        REQUIRE(tx_a->PrepareCommit(tx_id, decision) == ResultSuccess);
+        REQUIRE(tx_b->PrepareCommit(tx_id, decision) == ResultSuccess);
+        REQUIRE(tx_a->RecordCommitDecision(
+                    tx_id, {tx_a->GetCommitMarkerPath(), tx_b->GetCommitMarkerPath()}) ==
+                ResultSuccess);
+
+        int callback_count = 0;
+        FileSys::SetSavePostCommitCallback(
+            [&](const std::filesystem::path&, const FileSys::SaveTransactionMeta&) {
+                ++callback_count;
+            });
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view) {
+                return point == FileSys::SaveJournalFaultPoint::RemoveBackupDir;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSavePostCommitCallback(nullptr);
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        CHECK(tx_b->FinalizeCommit(tx_id) != ResultSuccess);
+        CHECK(callback_count == 0);
+
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        REQUIRE(tx_a->FinalizeCommit(tx_id) == ResultSuccess);
+        tx_a->ClearCommitDecision(tx_id);
+        CHECK(callback_count == 1);
+        CHECK_FALSE(std::filesystem::exists(std::filesystem::path{FS::ToU8String(decision)}));
+
+        REQUIRE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(save_b));
+        CHECK(callback_count == 2);
+        REQUIRE(tx_b->FinalizeCommit(tx_id) == ResultSuccess);
+        CHECK(callback_count == 2);
+    }
+
+    // 5. PRRT_kwDOVeLPD87ErAFm: orphan .prev restore leaves .prev in place if pre-rename journal sync fails.
+    {
+        const auto parent_dir = canonical_root / "orphan_pre_rename_sync_fail";
+        const auto live_dir = parent_dir / "save";
+        const auto journal_dir = parent_dir / ".lichii_save_journal";
+        const auto prev_dir = journal_dir / "save.prev";
+        const auto journal_utf8 = normalize_fwd(journal_dir);
+        WriteHostFile(prev_dir / "slot.bin", "restored-v1");
+
+        FileSys::SetSaveJournalFaultHookForTest(
+            [&](FileSys::SaveJournalFaultPoint point, std::string_view path) {
+                return point == FileSys::SaveJournalFaultPoint::SyncDirectory &&
+                       path == journal_utf8;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        CHECK_FALSE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(live_dir));
+        CHECK(std::filesystem::exists(prev_dir / "slot.bin"));
+        CHECK_FALSE(std::filesystem::exists(live_dir));
+
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        REQUIRE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(live_dir));
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "restored-v1");
+        CHECK_FALSE(std::filesystem::exists(prev_dir));
+    }
+
+#ifndef _WIN32
+    // 6. PRRT_kwDOVeLPD87ErAGC: symlink rename rekeys handles for the symlink entry, not its target.
+    {
+        FileSys::RealVfsFilesystem real;
+        const auto sym_root = canonical_root / "vfs_symlink_rename";
+        WriteHostFile(sym_root / "target.bin", "target-data");
+        std::filesystem::create_symlink(sym_root / "target.bin", sym_root / "link.bin");
+
+        auto h_target = real.OpenFile(FS::PathToUTF8String(sym_root / "target.bin"),
+                                      FileSys::OpenMode::ReadWrite);
+        auto h_link = real.OpenFile(FS::PathToUTF8String(sym_root / "link.bin"),
+                                    FileSys::OpenMode::ReadWrite);
+        REQUIRE(h_target != nullptr);
+        REQUIRE(h_link != nullptr);
+        REQUIRE(h_link->Rename("moved.bin"));
+        CHECK(ReadVfsFile(h_target) == "target-data");
+        REQUIRE(h_target->Rename("target2.bin"));
+        CHECK(std::filesystem::exists(sym_root / "target2.bin"));
+        CHECK(std::filesystem::is_symlink(sym_root / "moved.bin"));
+
+        WriteHostFile(sym_root / "real_dir" / "f.bin", "dir-data");
+        std::filesystem::create_directory_symlink(sym_root / "real_dir", sym_root / "dir_link");
+        auto h_real = real.OpenFile(FS::PathToUTF8String(sym_root / "real_dir" / "f.bin"),
+                                    FileSys::OpenMode::ReadWrite);
+        auto h_via_link = real.OpenFile(FS::PathToUTF8String(sym_root / "dir_link" / "f.bin"),
+                                        FileSys::OpenMode::Read);
+        REQUIRE(h_real != nullptr);
+        REQUIRE(h_via_link != nullptr);
+        REQUIRE(real.RenameDirectory(FS::PathToUTF8String(sym_root / "dir_link"),
+                                     FS::PathToUTF8String(sym_root / "moved_dir_link")));
+        CHECK(std::filesystem::is_symlink(sym_root / "moved_dir_link"));
+        CHECK(ReadVfsFile(h_via_link) == "dir-data");
+        REQUIRE(h_real->Rename("g.bin"));
+        CHECK(std::filesystem::exists(sym_root / "real_dir" / "g.bin"));
+        CHECK(ReadVfsFile(h_real) == "dir-data");
+    }
+#endif
 }
