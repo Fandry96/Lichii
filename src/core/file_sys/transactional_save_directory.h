@@ -36,6 +36,8 @@ enum class SaveJournalFaultPoint {
     PublishReplace,
     RestoreReplace,
     RemoveCommitMarker,
+    SyncDirectory,
+    RemoveBackupDir,
 };
 
 using SaveJournalFaultHook =

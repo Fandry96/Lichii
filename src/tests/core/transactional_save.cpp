@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <filesystem>
@@ -1058,5 +1059,201 @@ TEST_CASE("TransactionalSaveDirectory shares pending direct commit owner, blocks
         CHECK(callback_count == 1);
         REQUIRE(tx_a->FinalizeCommit(tx_id) == ResultSuccess);
         CHECK(callback_count == 2);
+    }
+}
+
+TEST_CASE("TransactionalSaveDirectory retries live dir sync, orphan prev barriers, post-marker rollback guard, and aliased file rename",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-r4-polish"};
+
+    // 1. Thread PRRT_kwDOVeLPD87EITNg: retry live dir sync even if created file/dir is already gone.
+    {
+        const auto live_dir = temp / "retry_live_sync";
+        WriteHostFile(live_dir / "sub" / "keep.bin", "keep-sub");
+        WriteHostFile(live_dir / "sub2" / "keep2.bin", "keep-sub2");
+
+        bool publish_failed = false;
+        bool fail_sync_once = true;
+        FileSys::SetSaveJournalFaultHookForTest(
+            [&](FileSys::SaveJournalFaultPoint point, std::string_view rel) {
+                if (point == FileSys::SaveJournalFaultPoint::PublishReplace &&
+                    rel == "z_fail.bin") {
+                    publish_failed = true;
+                    return true;
+                }
+                if (publish_failed && fail_sync_once &&
+                    point == FileSys::SaveJournalFaultPoint::SyncDirectory) {
+                    if (rel.ends_with("/sub")) {
+                        fail_sync_once = false;
+                        return true;
+                    }
+                }
+                return false;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        WriteVfsFile(tx->CreateFileRelative("sub/new.bin"), "new-sub");
+        REQUIRE(tx->CreateDirectoryRelative("sub2/new_dir") != nullptr);
+        WriteVfsFile(tx->CreateFileRelative("z_fail.bin"), "fail");
+        CHECK(tx->CommitDirectory() != ResultSuccess);
+        CHECK(tx->HasRecoveryFailed());
+        CHECK_FALSE(std::filesystem::exists(live_dir / "sub" / "new.bin"));
+        CHECK_FALSE(std::filesystem::exists(live_dir / "sub2" / "new_dir"));
+        tx.reset();
+
+        std::vector<std::string> synced_dirs;
+        FileSys::SetSaveJournalFaultHookForTest(
+            [&](FileSys::SaveJournalFaultPoint point, std::string_view path) {
+                if (point == FileSys::SaveJournalFaultPoint::SyncDirectory) {
+                    synced_dirs.emplace_back(path);
+                }
+                return false;
+            });
+
+        REQUIRE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(live_dir));
+        const auto normalize_fwd = [](const std::filesystem::path& p) {
+            auto s = FS::PathToUTF8String(p);
+            std::replace(s.begin(), s.end(), '\\', '/');
+            return s;
+        };
+        const auto sub_utf8 = normalize_fwd(live_dir / "sub");
+        const auto sub2_utf8 = normalize_fwd(live_dir / "sub2");
+        CHECK(std::find(synced_dirs.begin(), synced_dirs.end(), sub_utf8) != synced_dirs.end());
+        CHECK(std::find(synced_dirs.begin(), synced_dirs.end(), sub2_utf8) != synced_dirs.end());
+        CHECK(ReadHostFile(live_dir / "sub" / "keep.bin") == "keep-sub");
+        CHECK(ReadHostFile(live_dir / "sub2" / "keep2.bin") == "keep-sub2");
+    }
+
+    // 2. Thread PRRT_kwDOVeLPD87EITNn: retry barriers after orphan .prev restore across reopen.
+    {
+        const auto parent_dir = temp / "orphan_prev_parent";
+        const auto live_dir = parent_dir / "save";
+        const auto journal_dir = parent_dir / ".lichii_save_journal";
+        const auto prev_dir = journal_dir / "save.prev";
+        WriteHostFile(prev_dir / "slot.bin", "restored-v1");
+
+        const auto normalize_fwd = [](const std::filesystem::path& p) {
+            auto s = FS::PathToUTF8String(p);
+            std::replace(s.begin(), s.end(), '\\', '/');
+            return s;
+        };
+        const auto parent_utf8 = normalize_fwd(parent_dir);
+        const auto journal_utf8 = normalize_fwd(journal_dir);
+
+        FileSys::SetSaveJournalFaultHookForTest(
+            [&](FileSys::SaveJournalFaultPoint point, std::string_view path) {
+                return point == FileSys::SaveJournalFaultPoint::SyncDirectory &&
+                       path == parent_utf8;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        CHECK_FALSE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(live_dir));
+        CHECK(std::filesystem::exists(live_dir / "slot.bin"));
+        CHECK_FALSE(std::filesystem::exists(prev_dir));
+
+        // Fresh recovery object must stay failed while parent barrier still fails.
+        {
+            auto tx_blocked = FileSys::TransactionalSaveDirectory::Create(live_dir);
+            CHECK(tx_blocked->HasRecoveryFailed());
+        }
+
+        std::vector<std::string> synced_dirs;
+        FileSys::SetSaveJournalFaultHookForTest(
+            [&](FileSys::SaveJournalFaultPoint point, std::string_view path) {
+                if (point == FileSys::SaveJournalFaultPoint::SyncDirectory) {
+                    synced_dirs.emplace_back(path);
+                }
+                return false;
+            });
+
+        REQUIRE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(live_dir));
+        CHECK(std::find(synced_dirs.begin(), synced_dirs.end(), journal_utf8) != synced_dirs.end());
+        CHECK(std::find(synced_dirs.begin(), synced_dirs.end(), parent_utf8) != synced_dirs.end());
+
+        auto tx_ok = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK_FALSE(tx_ok->HasRecoveryFailed());
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "restored-v1");
+    }
+
+    // 3. Thread PRRT_kwDOVeLPD87EITNq: reject rollback after commit marker removal is durable.
+    {
+        const auto live_dir = temp / "no_rollback_after_marker";
+        WriteHostFile(live_dir / "a.bin", "a1");
+        WriteHostFile(live_dir / "b.bin", "b1");
+
+        FileSys::SetSaveJournalFaultHookForTest(
+            [](FileSys::SaveJournalFaultPoint point, std::string_view) {
+                return point == FileSys::SaveJournalFaultPoint::RemoveBackupDir;
+            });
+        SCOPE_EXIT {
+            FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        };
+
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        WriteVfsFile(tx->GetFile("a.bin"), "a2");
+        WriteVfsFile(tx->GetFile("b.bin"), "b2");
+        CHECK(tx->CommitDirectory() != ResultSuccess);
+
+        // Commit marker was durably removed; rollback and new mutations must be rejected.
+        CHECK(tx->RollbackDirectory() == FileSys::ResultTargetLocked);
+        CHECK(tx->CreateFile("c.bin") == nullptr);
+        CHECK(ReadHostFile(live_dir / "a.bin") == "a2");
+        CHECK(ReadHostFile(live_dir / "b.bin") == "b2");
+
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+        REQUIRE(tx->CommitDirectory() == ResultSuccess);
+        CHECK_FALSE(tx->IsDirty());
+        CHECK(ReadHostFile(live_dir / "a.bin") == "a2");
+        CHECK(ReadHostFile(live_dir / "b.bin") == "b2");
+    }
+
+    // 4. Thread PRRT_kwDOVeLPD87EITNu: keep both retained handles valid on file rename after merge.
+    {
+        FileSys::RealVfsFilesystem real;
+        const auto root_path = temp / "vfs_file_rename";
+        WriteHostFile(root_path / "a" / "f.bin", "payload-r4");
+        WriteHostFile(root_path / "a" / "existing.bin", "occupied");
+
+#ifdef _WIN32
+        const auto alias_root = temp / "VFS_FILE_RENAME";
+#else
+        const auto alias_root = temp / "vfs_file_rename_link";
+        std::filesystem::create_directory_symlink(root_path, alias_root);
+#endif
+
+        auto exact_dir = real.OpenDirectory(FS::PathToUTF8String(root_path / "a"));
+        auto alias_dir = real.OpenDirectory(FS::PathToUTF8String(alias_root / "a"));
+        REQUIRE(exact_dir != nullptr);
+        REQUIRE(alias_dir != nullptr);
+        auto exact_file = exact_dir->GetFile("f.bin");
+        auto alias_file = alias_dir->GetFile("f.bin");
+        REQUIRE(exact_file != nullptr);
+        REQUIRE(alias_file != nullptr);
+        REQUIRE(exact_file != alias_file);
+
+        auto parent_dir =
+            real.OpenDirectory(FS::PathToUTF8String(root_path), FileSys::OpenMode::ReadWrite);
+        REQUIRE(parent_dir != nullptr);
+        REQUIRE(parent_dir->RenameSubdirectory("a", "b"));
+
+        // Failed rename leaves both retained paths unchanged.
+        CHECK_FALSE(exact_file->Rename("existing.bin"));
+        CHECK(ReadVfsFile(exact_file) == "payload-r4");
+        CHECK(ReadVfsFile(alias_file) == "payload-r4");
+
+        // Successful rename updates both the indexed and unindexed retained handles.
+        REQUIRE(exact_file->Rename("g.bin"));
+        CHECK(ReadVfsFile(exact_file) == "payload-r4");
+        CHECK(ReadVfsFile(alias_file) == "payload-r4");
+
+        // Renaming through the other handle while both are retained also keeps both valid.
+        REQUIRE(alias_file->Rename("h.bin"));
+        CHECK(ReadVfsFile(exact_file) == "payload-r4");
+        CHECK(ReadVfsFile(alias_file) == "payload-r4");
     }
 }
