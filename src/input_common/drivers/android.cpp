@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <algorithm>
 #include <set>
 #include <common/settings_input.h>
 #include <common/thread.h>
@@ -28,9 +29,12 @@ Android::~Android() = default;
 
 void Android::RegisterController(jobject j_input_device) {
     auto env = Common::Android::GetEnvForThread();
-    const std::string guid = Common::Android::GetJString(
-        env, static_cast<jstring>(
-                 env->CallObjectMethod(j_input_device, Common::Android::GetLichiiDeviceGetGUID())));
+    auto guid_object = static_cast<jstring>(
+        env->CallObjectMethod(j_input_device, Common::Android::GetLichiiDeviceGetGUID()));
+    const std::string guid = Common::Android::GetJString(env, guid_object);
+    if (guid_object != nullptr) {
+        env->DeleteLocalRef(guid_object);
+    }
     const s32 port = env->CallIntMethod(j_input_device, Common::Android::GetLichiiDeviceGetPort());
     const auto identifier = GetIdentifier(guid, static_cast<size_t>(port));
     PreSetController(identifier);
@@ -93,10 +97,16 @@ std::vector<Common::ParamPackage> Android::GetInputDevices() const {
     std::vector<Common::ParamPackage> devices;
     auto env = Common::Android::GetEnvForThread();
     for (const auto& [key, value] : input_devices) {
+        if (value == nullptr) {
+            continue;
+        }
         auto name_object = static_cast<jstring>(
             env->CallObjectMethod(value, Common::Android::GetLichiiDeviceGetName()));
         const std::string name =
             fmt::format("{} {}", Common::Android::GetJString(env, name_object), key.port);
+        if (name_object != nullptr) {
+            env->DeleteLocalRef(name_object);
+        }
         devices.emplace_back(Common::ParamPackage{
             {"engine", GetEngineName()},
             {"display", std::move(name)},
@@ -111,10 +121,18 @@ std::set<s32> Android::GetDeviceAxes(JNIEnv* env, jobject& j_device) const {
     auto j_axes = static_cast<jobjectArray>(
         env->CallObjectMethod(j_device, Common::Android::GetLichiiDeviceGetAxes()));
     std::set<s32> axes;
-    for (int i = 0; i < env->GetArrayLength(j_axes); ++i) {
-        jobject axis = env->GetObjectArrayElement(j_axes, i);
-        axes.insert(env->CallIntMethod(axis, Common::Android::GetIntegerValueMethod()));
+    if (j_axes == nullptr) {
+        return axes;
     }
+    const jsize num_axes = env->GetArrayLength(j_axes);
+    for (jsize i = 0; i < num_axes; ++i) {
+        jobject axis = env->GetObjectArrayElement(j_axes, i);
+        if (axis != nullptr) {
+            axes.insert(env->CallIntMethod(axis, Common::Android::GetIntegerValueMethod()));
+            env->DeleteLocalRef(axis);
+        }
+    }
+    env->DeleteLocalRef(j_axes);
     return axes;
 }
 
@@ -174,10 +192,11 @@ AnalogMapping Android::GetAnalogMappingForDevice(const Common::ParamPackage& par
 
     auto identifier =
         GetIdentifier(params.Get("guid", ""), static_cast<size_t>(params.Get("port", 0)));
-    auto& j_device = input_devices[identifier];
-    if (j_device == nullptr) {
+    const auto device_it = input_devices.find(identifier);
+    if (device_it == input_devices.end() || device_it->second == nullptr) {
         return {};
     }
+    jobject j_device = device_it->second;
 
     auto env = Common::Android::GetEnvForThread();
     std::set<s32> axes = GetDeviceAxes(env, j_device);
@@ -208,24 +227,39 @@ ButtonMapping Android::GetButtonMappingForDevice(const Common::ParamPackage& par
 
     auto identifier =
         GetIdentifier(params.Get("guid", ""), static_cast<size_t>(params.Get("port", 0)));
-    auto& j_device = input_devices[identifier];
-    if (j_device == nullptr) {
+    const auto device_it = input_devices.find(identifier);
+    if (device_it == input_devices.end() || device_it->second == nullptr) {
         return {};
     }
+    jobject j_device = device_it->second;
 
     auto env = Common::Android::GetEnvForThread();
-    jintArray j_keys = env->NewIntArray(static_cast<int>(keycode_ids.size()));
-    env->SetIntArrayRegion(j_keys, 0, static_cast<int>(keycode_ids.size()), keycode_ids.data());
+    jintArray j_keys = env->NewIntArray(static_cast<jsize>(keycode_ids.size()));
+    if (j_keys == nullptr) {
+        return {};
+    }
+    env->SetIntArrayRegion(j_keys, 0, static_cast<jsize>(keycode_ids.size()), keycode_ids.data());
     auto j_has_keys_object = static_cast<jbooleanArray>(
         env->CallObjectMethod(j_device, Common::Android::GetLichiiDeviceHasKeys(), j_keys));
-    jboolean isCopy = false;
-    jboolean* j_has_keys = env->GetBooleanArrayElements(j_has_keys_object, &isCopy);
+    env->DeleteLocalRef(j_keys);
 
     std::set<s32> available_keys;
-    for (size_t i = 0; i < keycode_ids.size(); ++i) {
-        if (j_has_keys[i]) {
-            available_keys.insert(keycode_ids[i]);
+    if (j_has_keys_object != nullptr) {
+        jboolean isCopy = JNI_FALSE;
+        jboolean* j_has_keys = env->GetBooleanArrayElements(j_has_keys_object, &isCopy);
+        if (j_has_keys != nullptr) {
+            const std::size_t key_count = std::min<std::size_t>(
+                keycode_ids.size(),
+                static_cast<std::size_t>(
+                    std::max<jsize>(0, env->GetArrayLength(j_has_keys_object))));
+            for (std::size_t i = 0; i < key_count; ++i) {
+                if (j_has_keys[i]) {
+                    available_keys.insert(keycode_ids[i]);
+                }
+            }
+            env->ReleaseBooleanArrayElements(j_has_keys_object, j_has_keys, JNI_ABORT);
         }
+        env->DeleteLocalRef(j_has_keys_object);
     }
 
     // Some devices use axes instead of buttons for certain controls so we need all the axes here

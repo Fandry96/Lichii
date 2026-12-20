@@ -212,11 +212,18 @@ Common::Input::ButtonNames JoyCon2Link::GetUIName(const Common::ParamPackage& pa
 }
 
 bool JoyCon2Link::IsVibrationEnabled(const PadIdentifier& identifier) {
-    // Rumble only goes out while Controls -> JoyCon2Link Direct is on.
+    // Rumble only goes out while Controls -> JoyCon2Link Direct is on and a connection owns the
+    // hand.
     if (!Settings::values.enable_joycon2link_direct.GetValue() || !available.load()) {
         return false;
     }
-    return identifier == Identifier(0) || identifier == Identifier(1);
+    std::scoped_lock lock{rumble_mutex};
+    for (std::size_t hand = 0; hand < rumble_hand_live.size(); ++hand) {
+        if (identifier == Identifier(static_cast<int>(hand))) {
+            return rumble_hand_live[hand];
+        }
+    }
+    return false;
 }
 
 Common::Input::DriverResult JoyCon2Link::SetVibration(
