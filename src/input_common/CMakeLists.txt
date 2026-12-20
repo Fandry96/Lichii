@@ -22,6 +22,8 @@ add_library(input_common STATIC
     drivers/virtual_amiibo.h
     drivers/virtual_gamepad.cpp
     drivers/virtual_gamepad.h
+    helpers/any_device.cpp
+    helpers/any_device.h
     helpers/joycon2link_wire.h
     helpers/rumble_mapping.cpp
     helpers/rumble_mapping.h

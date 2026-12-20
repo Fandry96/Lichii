@@ -1004,6 +1004,7 @@ extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
     if (join_failure.stop_requested()) {
         return SDL_APP_FAILURE;
     }
+    state->input_subsystem.RefreshAnyDevices();
     RunKeyScript(state->input_subsystem);
     if (state->emu_window) {
         state->emu_window->ApplyPendingTitle();

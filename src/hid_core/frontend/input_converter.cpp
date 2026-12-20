@@ -60,8 +60,7 @@ Common::Input::ButtonStatus TransformToButton(const Common::Input::CallbackStatu
         status.inverted = callback.analog_status.properties.inverted_button;
         break;
     case Common::Input::InputType::Trigger:
-        status.value = TransformToTrigger(callback).pressed.value;
-        break;
+        return TransformToTrigger(callback).pressed;
     case Common::Input::InputType::Button:
         status = callback.button_status;
         break;
@@ -226,6 +225,8 @@ Common::Input::TriggerStatus TransformToTrigger(const Common::Input::CallbackSta
     case Common::Input::InputType::Button:
         status.analog.properties.range = 1.0f;
         status.analog.properties.inverted = callback.button_status.inverted;
+        status.pressed = callback.button_status;
+        calculate_button_value = false;
         raw_value = callback.button_status.value ? 1.0f : 0.0f;
         break;
     case Common::Input::InputType::Trigger:
@@ -248,6 +249,8 @@ Common::Input::TriggerStatus TransformToTrigger(const Common::Input::CallbackSta
     // Set button status
     if (calculate_button_value) {
         status.pressed.value = value > properties.threshold;
+    } else if (status.pressed.inverted) {
+        status.pressed.value = !status.pressed.value;
     }
 
     // Adjust if value is inverted

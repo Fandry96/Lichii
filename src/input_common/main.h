@@ -175,6 +175,9 @@ public:
     /// Signals SDL driver for new input events
     void PumpEvents() const;
 
+    /// Refreshes the cached controller snapshot for "Any" bindings from the UI/main thread
+    void RefreshAnyDevices(bool force = false) const;
+
 private:
     struct Impl;
     std::unique_ptr<Impl> impl;
@@ -186,4 +189,13 @@ std::string GenerateKeyboardParam(int key_code);
 /// Generates a serialized param package for creating an analog device taking input from keyboard.
 std::string GenerateAnalogParamFromKeys(int key_up, int key_down, int key_left, int key_right,
                                         int key_modifier, float modifier_scale);
+
+/// Generates a serialized param package for an "Any" button device with an optional fallback.
+std::string GenerateAnyButtonParam(int button_id, const std::string& fallback_param = {});
+
+/// Generates a serialized param package for an "Any" stick device with an optional fallback.
+std::string GenerateAnyAnalogParam(int analog_id, const std::string& fallback_param = {});
+
+/// Generates a serialized param package for an "Any" motion device with an optional fallback.
+std::string GenerateAnyMotionParam(int motion_id, const std::string& fallback_param = {});
 } // namespace InputCommon

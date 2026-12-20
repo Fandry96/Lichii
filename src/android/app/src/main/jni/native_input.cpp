@@ -281,13 +281,16 @@ void Java_io_github_zortos293_lichii_features_input_NativeInput_onDeviceMotionEv
 
 void Java_io_github_zortos293_lichii_features_input_NativeInput_reloadInputDevices(JNIEnv* env,
                                                                            jobject j_obj) {
+    EmulationSession::GetInstance().GetInputSubsystem().RefreshAnyDevices(true);
     EmulationSession::GetInstance().System().HIDCore().ReloadInputDevices();
 }
 
 void Java_io_github_zortos293_lichii_features_input_NativeInput_registerController(JNIEnv* env,
                                                                            jobject j_obj,
                                                                            jobject j_device) {
-    EmulationSession::GetInstance().GetInputSubsystem().GetAndroid()->RegisterController(j_device);
+    auto& input_subsystem = EmulationSession::GetInstance().GetInputSubsystem();
+    input_subsystem.GetAndroid()->RegisterController(j_device);
+    input_subsystem.RefreshAnyDevices(true);
 }
 
 jobjectArray Java_io_github_zortos293_lichii_features_input_NativeInput_getInputDevices(JNIEnv* env,
@@ -493,11 +496,17 @@ void Java_io_github_zortos293_lichii_features_input_NativeInput_updateMappingsWi
             controller->SetStickParam(analog_id, {});
         });
     }
+    for (int motion_id = 0; motion_id < Settings::NativeMotion::NumMotions; ++motion_id) {
+        ApplyControllerConfig(j_player_index, [&](Core::HID::EmulatedController* controller) {
+            controller->SetMotionParam(motion_id, {});
+        });
+    }
 
     // Apply new mappings
     auto device = Common::ParamPackage(Common::Android::GetJString(env, j_device_params));
     auto button_mappings = input_subsystem.GetButtonMappingForDevice(device);
     auto analog_mappings = input_subsystem.GetAnalogMappingForDevice(device);
+    auto motion_mappings = input_subsystem.GetMotionMappingForDevice(device);
     auto display_name = Common::Android::GetJString(env, j_display_name);
     for (const auto& button_mapping : button_mappings) {
         const std::size_t index = button_mapping.first;
@@ -513,6 +522,14 @@ void Java_io_github_zortos293_lichii_features_input_NativeInput_updateMappingsWi
         named_mapping.Set("display", display_name);
         ApplyControllerConfig(j_player_index, [&](Core::HID::EmulatedController* controller) {
             controller->SetStickParam(index, named_mapping);
+        });
+    }
+    for (const auto& motion_mapping : motion_mappings) {
+        const std::size_t index = motion_mapping.first;
+        auto named_mapping = motion_mapping.second;
+        named_mapping.Set("display", display_name);
+        ApplyControllerConfig(j_player_index, [&](Core::HID::EmulatedController* controller) {
+            controller->SetMotionParam(index, named_mapping);
         });
     }
 }
@@ -640,6 +657,11 @@ void Java_io_github_zortos293_lichii_features_input_NativeInput_resetControllerM
     for (int analog_id = 0; analog_id < Settings::NativeAnalog::NumAnalogs; ++analog_id) {
         ApplyControllerConfig(j_player_index, [&](Core::HID::EmulatedController* controller) {
             controller->SetStickParam(analog_id, {});
+        });
+    }
+    for (int motion_id = 0; motion_id < Settings::NativeMotion::NumMotions; ++motion_id) {
+        ApplyControllerConfig(j_player_index, [&](Core::HID::EmulatedController* controller) {
+            controller->SetMotionParam(motion_id, {});
         });
     }
 }
