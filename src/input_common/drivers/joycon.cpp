@@ -329,13 +329,27 @@ Common::Input::NfcState Joycons::WriteNfcData(const PadIdentifier& identifier,
 Common::Input::NfcState Joycons::ReadMifareData(const PadIdentifier& identifier,
                                                 const Common::Input::MifareRequest& request,
                                                 Common::Input::MifareRequest& data) {
+    return ReadMifareData(identifier, std::span<const Common::Input::MifareData>{request.data},
+                          std::span<Common::Input::MifareData>{data.data});
+}
+
+Common::Input::NfcState Joycons::ReadMifareData(
+    const PadIdentifier& identifier, std::span<const Common::Input::MifareData> requests,
+    std::span<Common::Input::MifareData> out_data) {
     auto handle = GetHandle(identifier);
     if (handle == nullptr) {
         return Common::Input::NfcState::Unknown;
     }
+    if (out_data.size() < requests.size()) {
+        return Common::Input::NfcState::Unknown;
+    }
 
     std::vector<Joycon::MifareReadChunk> read_request{};
-    for (const auto& request_data : request.data) {
+    std::vector<std::size_t> slot_to_input{};
+    read_request.reserve(requests.size());
+    slot_to_input.reserve(requests.size());
+    for (std::size_t idx = 0; idx < requests.size(); ++idx) {
+        const auto& request_data = requests[idx];
         if (request_data.command == 0) {
             continue;
         }
@@ -347,13 +361,14 @@ Common::Input::NfcState Joycons::ReadMifareData(const PadIdentifier& identifier,
         memcpy(chunk.sector_key.data(), request_data.key.data(),
                sizeof(Joycon::MifareReadChunk::sector_key));
         read_request.emplace_back(chunk);
+        slot_to_input.push_back(idx);
     }
 
     std::vector<Joycon::MifareReadData> read_data(read_request.size());
     const auto result = handle->ReadMifareData(read_request, read_data);
     if (result == Common::Input::DriverResult::Success) {
         for (std::size_t i = 0; i < read_request.size(); i++) {
-            data.data[i] = {
+            out_data[slot_to_input[i]] = {
                 .command = static_cast<u8>(read_request[i].command),
                 .sector = read_data[i].sector,
                 .key = {},
@@ -840,6 +855,8 @@ Common::Input::NfcState Joycons::TranslateDriverResult(Common::Input::DriverResu
         return Common::Input::NfcState::WrongDeviceState;
     case Common::Input::DriverResult::NotSupported:
         return Common::Input::NfcState::NotSupported;
+    case Common::Input::DriverResult::NoDeviceDetected:
+        return Common::Input::NfcState::AmiiboRemoved;
     default:
         return Common::Input::NfcState::Unknown;
     }

@@ -3,6 +3,8 @@
 #pragma once
 
 #include <array>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -39,6 +41,7 @@ public:
     // Sets polling mode to a controller
     Common::Input::DriverResult SetPollingMode(
         const PadIdentifier& identifier_, const Common::Input::PollingMode polling_mode_) override;
+    Common::Input::PollingMode GetPollingMode(const PadIdentifier& identifier_) const;
 
     Common::Input::NfcState SupportsNfc(const PadIdentifier& identifier_) const override;
     Common::Input::NfcState StartNfcPolling(const PadIdentifier& identifier_) override;
@@ -50,6 +53,10 @@ public:
     Common::Input::NfcState ReadMifareData(const PadIdentifier& identifier_,
                                            const Common::Input::MifareRequest& data,
                                            Common::Input::MifareRequest& out_data) override;
+    Common::Input::NfcState ReadMifareData(
+        const PadIdentifier& identifier_,
+        std::span<const Common::Input::MifareData> requests,
+        std::span<Common::Input::MifareData> out_data) override;
     Common::Input::NfcState WriteMifareData(const PadIdentifier& identifier_,
                                             const Common::Input::MifareRequest& data) override;
     Common::Input::NfcState WriteMifareData(
@@ -57,6 +64,7 @@ public:
         std::span<const Common::Input::MifareData> commands) override;
 
     State GetCurrentState() const;
+    State GetAmiiboState() const;
 
     Info LoadAmiibo(const std::string& amiibo_file);
     Info LoadAmiibo(std::span<u8> data);
@@ -67,12 +75,14 @@ public:
 
 private:
     Info LoadAmiiboData(std::span<u8> data, const std::string& next_file_path);
+    void CloseAmiiboLocked(std::optional<Common::Input::NfcStatus>& pending_notify);
 
     static constexpr std::size_t AmiiboSize = 0x21C;
     static constexpr std::size_t AmiiboSizeWithoutPassword = AmiiboSize - 0x8;
     static constexpr std::size_t AmiiboSizeWithSignature = AmiiboSize + 0x20;
     static constexpr std::size_t MifareSize = 0x400;
 
+    mutable std::mutex mutex;
     std::string file_path{};
     State state{State::Disabled};
     std::vector<u8> nfc_data;

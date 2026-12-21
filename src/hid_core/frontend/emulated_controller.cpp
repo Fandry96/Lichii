@@ -1778,20 +1778,29 @@ bool EmulatedController::ReadAmiiboData(std::vector<u8>& data) {
 
 bool EmulatedController::ReadMifareData(const Common::Input::MifareRequest& request,
                                         Common::Input::MifareRequest& out_data) {
+    return ReadMifareData(std::span<const Common::Input::MifareData>{request.data},
+                          std::span<Common::Input::MifareData>{out_data.data}) ==
+           Common::Input::NfcState::Success;
+}
+
+Common::Input::NfcState EmulatedController::ReadMifareData(
+    std::span<const Common::Input::MifareData> requests,
+    std::span<Common::Input::MifareData> out_data) {
     const auto outputs = LoadOutputDevices();
     if (!is_initialized || !AllLoaded(outputs)) {
-        return false;
+        return Common::Input::NfcState::WrongDeviceState;
     }
 
     auto& nfc_output_device = outputs[static_cast<std::size_t>(DeviceIndex::Right)];
     auto& nfc_virtual_output_device = outputs[3];
 
-    if (nfc_output_device->ReadMifareData(request, out_data) == Common::Input::NfcState::Success) {
-        return true;
+    const auto physical_state = nfc_output_device->ReadMifareData(requests, out_data);
+    if (physical_state == Common::Input::NfcState::Success ||
+        physical_state == Common::Input::NfcState::AmiiboRemoved) {
+        return physical_state;
     }
 
-    return nfc_virtual_output_device->ReadMifareData(request, out_data) ==
-           Common::Input::NfcState::Success;
+    return nfc_virtual_output_device->ReadMifareData(requests, out_data);
 }
 
 bool EmulatedController::WriteMifareData(const Common::Input::MifareRequest& request) {

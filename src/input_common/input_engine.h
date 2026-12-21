@@ -197,6 +197,36 @@ public:
         return Common::Input::NfcState::NotSupported;
     }
 
+    virtual Common::Input::NfcState ReadMifareData(
+        const PadIdentifier& identifier_, std::span<const Common::Input::MifareData> requests,
+        std::span<Common::Input::MifareData> out_data) {
+        if (out_data.size() < requests.size()) {
+            return Common::Input::NfcState::Unknown;
+        }
+        if (requests.empty()) {
+            Common::Input::MifareRequest empty_out{};
+            return ReadMifareData(identifier_, Common::Input::MifareRequest{}, empty_out);
+        }
+        constexpr std::size_t BatchSize =
+            std::tuple_size_v<decltype(Common::Input::MifareRequest::data)>;
+        for (std::size_t offset = 0; offset < requests.size(); offset += BatchSize) {
+            Common::Input::MifareRequest batch_req{};
+            Common::Input::MifareRequest batch_out{};
+            const std::size_t count = std::min(BatchSize, requests.size() - offset);
+            for (std::size_t i = 0; i < count; ++i) {
+                batch_req.data[i] = requests[offset + i];
+            }
+            const auto state = ReadMifareData(identifier_, batch_req, batch_out);
+            if (state != Common::Input::NfcState::Success) {
+                return state;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                out_data[offset + i] = batch_out.data[i];
+            }
+        }
+        return Common::Input::NfcState::Success;
+    }
+
     // Write data to mifare tag
     virtual Common::Input::NfcState WriteMifareData(
         [[maybe_unused]] const PadIdentifier& identifier_,
