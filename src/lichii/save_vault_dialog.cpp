@@ -391,17 +391,20 @@ void SaveVaultDialog::ResolveScopes(const FileSys::VirtualFile& game_file) {
         return Common::FS::ConcatPathSafe(save_dir, rel);
     };
 
+    const auto device_live_dir = make_live_path(FileSys::SaveDataType::Device, u128{});
+    const u64 device_vault_title_id =
+        SaveVault::ResolveVaultTitleIdFromSaveDir(device_live_dir, title_id);
     const bool has_device_save{
         device_save_size > 0 ||
-        !Common::SaveVault::ListSnapshots(Common::SaveVault::DefaultVaultRoot(), title_id, "device")
-             .empty()};
+        !Common::SaveVault::ListSnapshots(vault_root, device_vault_title_id, "device").empty()};
     const bool has_account_save{user_save_size > 0 || device_save_size == 0};
 
     if (has_device_save) {
         scopes.push_back(ScopeInfo{
+            .vault_title_id = device_vault_title_id,
             .scope_id = "device",
             .display_name = tr("Device save"),
-            .live_save_dir = make_live_path(FileSys::SaveDataType::Device, u128{}),
+            .live_save_dir = device_live_dir,
         });
     }
 
@@ -429,20 +432,26 @@ void SaveVaultDialog::ResolveScopes(const FileSys::VirtualFile& game_file) {
         if (active_uuid.has_value() && *active_uuid == uuid) {
             current_scope_index = static_cast<int>(scopes.size());
         }
+        const auto account_live_dir = make_live_path(FileSys::SaveDataType::Account, uid);
         scopes.push_back(ScopeInfo{
+            .vault_title_id =
+                SaveVault::ResolveVaultTitleIdFromSaveDir(account_live_dir, title_id),
             .scope_id = scope_id,
             .display_name = name,
-            .live_save_dir = make_live_path(FileSys::SaveDataType::Account, uid),
+            .live_save_dir = account_live_dir,
         });
     }
 
     if (scopes.empty()) {
         const auto fallback_uuid = Common::UUID::MakeDefault();
         const u128 uid = fallback_uuid.AsU128();
+        const auto fallback_live_dir = make_live_path(FileSys::SaveDataType::Account, uid);
         scopes.push_back(ScopeInfo{
+            .vault_title_id =
+                SaveVault::ResolveVaultTitleIdFromSaveDir(fallback_live_dir, title_id),
             .scope_id = fmt::format("{:016X}{:016X}", uid[1], uid[0]),
             .display_name = tr("Default profile"),
-            .live_save_dir = make_live_path(FileSys::SaveDataType::Account, uid),
+            .live_save_dir = fallback_live_dir,
         });
     }
 }
@@ -471,7 +480,7 @@ void SaveVaultDialog::ShowNotice(const QString& text, bool is_error, bool is_war
     notice->show();
 }
 
-void SaveVaultDialog::RefreshSnapshots() {
+void SaveVaultDialog::RefreshSnapshots(bool reuse_cached_live) {
     while (QLayoutItem* item = rows_layout->takeAt(0)) {
         if (QWidget* w = item->widget()) {
             w->hide();
@@ -482,21 +491,44 @@ void SaveVaultDialog::RefreshSnapshots() {
 
     const ScopeInfo* scope = CurrentScope();
     if (scope == nullptr) {
+        cached_live_summary.reset();
+        cached_live_scope_index = -1;
         live_summary->setText({});
         rows_layout->addStretch();
         return;
     }
 
-    const auto live_stats = CountLiveSaveFiles(scope->live_save_dir);
-    if (live_stats.files == 0 && live_stats.dirs == 0) {
-        live_summary->setText(tr("Live save: empty"));
-    } else {
-        live_summary->setText(
-            tr("Live save: %n file(s)", nullptr, static_cast<int>(live_stats.files)) +
-            QStringLiteral(" · ") + FormatBytes(live_stats.bytes));
+    const bool powered_on = system.IsPoweredOn();
+    const bool can_reuse = reuse_cached_live && !powered_on &&
+                           cached_live_scope_index == current_scope_index &&
+                           cached_live_summary.has_value();
+    if (!can_reuse) {
+        cached_live_summary = SaveVault::CaptureLiveSaveSummary(scope->live_save_dir);
+        cached_live_scope_index = current_scope_index;
     }
 
-    const auto snapshots = SaveVault::ListSnapshots(vault_root, title_id, scope->scope_id);
+    if (cached_live_summary.has_value()) {
+        if (cached_live_summary->file_count == 0 && cached_live_summary->empty_dir_count == 0) {
+            live_summary->setText(tr("Live save: empty"));
+        } else {
+            live_summary->setText(
+                tr("Live save: %n file(s)", nullptr,
+                   static_cast<int>(cached_live_summary->file_count)) +
+                QStringLiteral(" · ") + FormatBytes(cached_live_summary->total_bytes));
+        }
+    } else {
+        const auto live_stats = CountLiveSaveFiles(scope->live_save_dir);
+        if (live_stats.files == 0 && live_stats.dirs == 0) {
+            live_summary->setText(tr("Live save: empty"));
+        } else {
+            live_summary->setText(
+                tr("Live save: %n file(s)", nullptr, static_cast<int>(live_stats.files)) +
+                QStringLiteral(" · ") + FormatBytes(live_stats.bytes));
+        }
+    }
+
+    const auto snapshots =
+        SaveVault::ListSnapshots(vault_root, scope->vault_title_id, scope->scope_id);
     if (snapshots.empty()) {
         auto* empty_wrap = new QWidget(rows_container);
         empty_wrap->setProperty("spotlightTransparent", true);
@@ -513,7 +545,6 @@ void SaveVaultDialog::RefreshSnapshots() {
         return;
     }
 
-    const bool powered_on = system.IsPoweredOn();
     for (std::size_t i = 0; i < snapshots.size(); ++i) {
         if (i > 0) {
             rows_layout->addWidget(RowDivider());
@@ -566,8 +597,10 @@ void SaveVaultDialog::RefreshSnapshots() {
         const QString size_line =
             tr("%n file(s)", nullptr, static_cast<int>(snap.file_count)) + QStringLiteral(" · ") +
             FormatBytes(snap.total_bytes);
-        const auto diff = SaveVault::DiffSnapshotAgainstLive(vault_root, title_id, scope->scope_id,
-                                                             snap.id, scope->live_save_dir);
+        std::optional<SaveVault::DiffSummary> diff;
+        if (cached_live_summary.has_value()) {
+            diff = SaveVault::DiffSnapshotAgainstLiveSummary(snap, *cached_live_summary);
+        }
         const QString diff_text = FormatDiffSummary(diff);
         const QString detail_text =
             diff_text.isEmpty() ? size_line : (size_line + QStringLiteral(" · ") + diff_text);
@@ -630,14 +663,15 @@ void SaveVaultDialog::CreateManualSnapshot() {
                    false, true);
         return;
     }
-    const auto created = SaveVault::CreateSnapshot(
-        vault_root, title_id, scope->scope_id, scope->live_save_dir, SaveVault::Trigger::Manual);
+    const auto created = SaveVault::CreateSnapshot(vault_root, scope->vault_title_id,
+                                                   scope->scope_id, scope->live_save_dir,
+                                                   SaveVault::Trigger::Manual);
     if (!created.has_value()) {
         ShowNotice(tr("Failed to create manual snapshot."), true);
         return;
     }
     ShowNotice(tr("Manual snapshot saved."), false);
-    RefreshSnapshots();
+    RefreshSnapshots(false);
 }
 
 void SaveVaultDialog::TogglePinSnapshot(const std::string& snapshot_id, bool currently_pinned,
@@ -646,12 +680,12 @@ void SaveVaultDialog::TogglePinSnapshot(const std::string& snapshot_id, bool cur
     if (scope == nullptr) {
         return;
     }
-    if (!SaveVault::SetSnapshotPinnedAndLabel(vault_root, title_id, scope->scope_id, snapshot_id,
-                                              !currently_pinned, current_label)) {
+    if (!SaveVault::SetSnapshotPinnedAndLabel(vault_root, scope->vault_title_id, scope->scope_id,
+                                              snapshot_id, !currently_pinned, current_label)) {
         ShowNotice(tr("Failed to update snapshot pin state."), true);
         return;
     }
-    RefreshSnapshots();
+    RefreshSnapshots(true);
 }
 
 void SaveVaultDialog::EditSnapshotLabel(const std::string& snapshot_id, bool currently_pinned,
@@ -688,13 +722,13 @@ void SaveVaultDialog::EditSnapshotLabel(const std::string& snapshot_id, bool cur
         return;
     }
     const std::string new_label = input->text().trimmed().toStdString();
-    if (!SaveVault::SetSnapshotPinnedAndLabel(vault_root, title_id, scope->scope_id, snapshot_id,
-                                              pin_check->isChecked(), new_label)) {
+    if (!SaveVault::SetSnapshotPinnedAndLabel(vault_root, scope->vault_title_id, scope->scope_id,
+                                              snapshot_id, pin_check->isChecked(), new_label)) {
         ShowNotice(tr("Failed to save snapshot label."), true);
         return;
     }
     ShowNotice(tr("Snapshot updated."), false);
-    RefreshSnapshots();
+    RefreshSnapshots(true);
 }
 
 void SaveVaultDialog::RestoreSnapshotById(const std::string& snapshot_id,
@@ -717,8 +751,9 @@ void SaveVaultDialog::RestoreSnapshotById(const std::string& snapshot_id,
         return;
     }
 
-    const auto result = SaveVault::RestoreSnapshot(vault_root, title_id, scope->scope_id,
-                                                   snapshot_id, scope->live_save_dir);
+    const auto result = SaveVault::RestoreSnapshot(vault_root, scope->vault_title_id,
+                                                   scope->scope_id, snapshot_id,
+                                                   scope->live_save_dir);
     if (!result.success) {
         ShowNotice(tr("Restore failed: %1").arg(QString::fromStdString(result.error)), true);
         return;
@@ -762,10 +797,11 @@ void SaveVaultDialog::DeleteSnapshotById(const std::string& snapshot_id,
         return;
     }
 
-    if (!SaveVault::DeleteSnapshot(vault_root, title_id, scope->scope_id, snapshot_id)) {
+    if (!SaveVault::DeleteSnapshot(vault_root, scope->vault_title_id, scope->scope_id,
+                                   snapshot_id)) {
         ShowNotice(tr("Failed to delete snapshot."), true);
         return;
     }
     ShowNotice(tr("Snapshot deleted."), false);
-    RefreshSnapshots();
+    RefreshSnapshots(true);
 }

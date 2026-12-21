@@ -14,6 +14,7 @@
 #include <string>
 #include <string_view>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -62,6 +63,16 @@ struct DiffSummary {
     bool bytes_delta_negative = false;
 };
 
+struct LiveSaveSummary {
+    bool exists = false;
+    u64 file_count = 0;
+    u64 empty_dir_count = 0;
+    u64 total_bytes = 0;
+    std::string tree_hash;
+    std::vector<FileEntry> files;
+    std::vector<std::string> empty_dirs;
+};
+
 struct RestoreResult {
     bool success = false;
     std::string error;
@@ -76,6 +87,7 @@ struct WriteEpoch {
     std::atomic<std::thread::id> writer_thread{};
     std::atomic<u64> generation{0};
     std::atomic<u32> active_writes{0};
+    std::atomic<u32> open_writable_files{0};
 };
 
 [[nodiscard]] std::shared_ptr<WriteEpoch> GetWriteEpoch(
@@ -121,6 +133,9 @@ private:
 
 [[nodiscard]] std::filesystem::path DefaultVaultRoot();
 
+[[nodiscard]] u64 ResolveVaultTitleIdFromSaveDir(const std::filesystem::path& live_save_dir,
+                                                   u64 fallback_title_id);
+
 [[nodiscard]] std::filesystem::path ScopeDir(const std::filesystem::path& vault_root, u64 title_id,
                                                std::string_view scope_id);
 
@@ -149,6 +164,16 @@ bool SetSnapshotPinnedAndLabel(const std::filesystem::path& vault_root, u64 titl
 bool DeleteSnapshot(const std::filesystem::path& vault_root, u64 title_id,
                     std::string_view scope_id, std::string_view snapshot_id);
 
+[[nodiscard]] std::optional<LiveSaveSummary> CaptureLiveSaveSummary(
+    const std::filesystem::path& live_save_dir);
+
+[[nodiscard]] DiffSummary DiffSnapshotAgainstLiveSummary(const SnapshotMetadata& snapshot,
+                                                         const LiveSaveSummary& live_summary);
+
+[[nodiscard]] std::unordered_map<std::string, DiffSummary> DiffSnapshotsAgainstLive(
+    const std::filesystem::path& vault_root, u64 title_id, std::string_view scope_id,
+    const std::filesystem::path& live_save_dir);
+
 [[nodiscard]] std::optional<DiffSummary> DiffSnapshotAgainstLive(
     const std::filesystem::path& vault_root, u64 title_id, std::string_view scope_id,
     std::string_view snapshot_id, const std::filesystem::path& live_save_dir);
@@ -163,6 +188,11 @@ void SetWorkerPausedForTest(bool paused);
 void SetLiveReadHookForTest(std::function<void()> hook);
 void SetPreVerifyHookForTest(std::function<void()> hook);
 void SetPostSwapHookForTest(std::function<void()> hook);
+void SetSyncDirectoryHookForTest(std::function<bool(const std::filesystem::path&)> hook);
+void SetMaxSnapshotFileBytesForTest(std::optional<u64> max_bytes);
+void SetMaxManifestFileBytesForTest(std::optional<u64> max_bytes);
+[[nodiscard]] u64 MaxCompressedBlobBytesForTest(u64 max_raw_bytes);
+[[nodiscard]] u64 ZstdCompressBoundForTest(u64 max_raw_bytes);
 } // namespace Detail
 
 } // namespace Common::SaveVault

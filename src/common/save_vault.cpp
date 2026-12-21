@@ -9,6 +9,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cctype>
+#include <cerrno>
 #include <cstddef>
 #include <ctime>
 #include <deque>
@@ -31,6 +32,7 @@
 #include <fmt/format.h>
 #include <nlohmann/json.hpp>
 #include <openssl/evp.h>
+#include <zstd.h>
 
 #include "common/fs/file.h"
 #include "common/fs/fs_types.h"
@@ -61,6 +63,9 @@
 #ifdef MoveFile
 #undef MoveFile
 #endif
+#else
+#include <fcntl.h>
+#include <unistd.h>
 #endif
 
 namespace Common::SaveVault {
@@ -80,6 +85,62 @@ constexpr std::size_t MaxSnapshotFiles = 65536;
 constexpr std::size_t MaxSnapshotEmptyDirs = 65536;
 constexpr u64 MaxManifestFileBytes = 64ULL * 1024ULL * 1024ULL;
 constexpr std::string_view SaveSizeMetadataFileName = ".yuzu_save_size";
+
+std::mutex g_test_hooks_mutex;
+std::function<void()> g_live_read_hook_for_test;
+std::function<void()> g_pre_verify_hook_for_test;
+std::function<void()> g_post_swap_hook_for_test;
+std::function<bool(const fs::path&)> g_sync_directory_hook_for_test;
+std::optional<u64> g_max_snapshot_file_bytes_for_test;
+std::optional<u64> g_max_manifest_file_bytes_for_test;
+
+u64 EffectiveMaxSnapshotFileBytes() {
+    std::scoped_lock lk{g_test_hooks_mutex};
+    return g_max_snapshot_file_bytes_for_test.value_or(MaxSnapshotFileBytes);
+}
+
+u64 EffectiveMaxManifestFileBytes() {
+    std::scoped_lock lk{g_test_hooks_mutex};
+    return g_max_manifest_file_bytes_for_test.value_or(MaxManifestFileBytes);
+}
+
+u64 MaxCompressedBlobBytesForRawCap(u64 raw_cap) {
+    const u64 fallback_overhead = (raw_cap >> 7) + 65536ULL;
+    const u64 fallback_bound =
+        raw_cap <= (std::numeric_limits<u64>::max)() - fallback_overhead
+            ? (raw_cap + fallback_overhead)
+            : (std::numeric_limits<u64>::max)();
+    if (raw_cap <= static_cast<u64>((std::numeric_limits<std::size_t>::max)() >> 1)) {
+        const u64 zstd_bound =
+            static_cast<u64>(ZSTD_compressBound(static_cast<std::size_t>(raw_cap)));
+        return std::max(fallback_bound, zstd_bound);
+    }
+    return fallback_bound;
+}
+
+std::optional<u64> TryParseHexTitleId16(std::string_view text) {
+    if (text.size() != 16) {
+        return std::nullopt;
+    }
+    u64 value = 0;
+    for (const unsigned char ch : text) {
+        u64 nibble = 0;
+        if (ch >= '0' && ch <= '9') {
+            nibble = static_cast<u64>(ch - '0');
+        } else if (ch >= 'a' && ch <= 'f') {
+            nibble = static_cast<u64>(10 + (ch - 'a'));
+        } else if (ch >= 'A' && ch <= 'F') {
+            nibble = static_cast<u64>(10 + (ch - 'A'));
+        } else {
+            return std::nullopt;
+        }
+        value = (value << 4) | nibble;
+    }
+    if (value == 0) {
+        return std::nullopt;
+    }
+    return value;
+}
 
 std::atomic<u64> g_temp_nonce{1};
 
@@ -412,13 +473,156 @@ bool ReadFileBytes(const fs::path& path, std::vector<u8>& out,
 #endif
 }
 
-bool WriteBytesAtomic(const fs::path& dest_path, std::span<const u8> bytes) {
-    std::error_code ec;
-    fs::create_directories(dest_path.parent_path(), ec);
-    if (ec) {
+bool SyncDirectoryPath(const fs::path& dir_path) {
+    if (dir_path.empty()) {
+        return true;
+    }
+    std::function<bool(const fs::path&)> test_hook;
+    {
+        std::scoped_lock lk{g_test_hooks_mutex};
+        test_hook = g_sync_directory_hook_for_test;
+    }
+    if (test_hook) {
+        return test_hook(dir_path);
+    }
+    std::error_code dir_ec;
+    if (!fs::is_directory(dir_path, dir_ec) || dir_ec) {
         return false;
     }
-    const fs::path tmp_path = dest_path.parent_path() /
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(
+        dir_path.c_str(), GENERIC_WRITE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING,
+        FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const DWORD open_err = GetLastError();
+        return open_err == ERROR_ACCESS_DENIED || open_err == ERROR_INVALID_FUNCTION ||
+               open_err == ERROR_NOT_SUPPORTED;
+    }
+    SCOPE_EXIT {
+        CloseHandle(handle);
+    };
+    if (FlushFileBuffers(handle) != 0) {
+        return true;
+    }
+    const DWORD flush_err = GetLastError();
+    return flush_err == ERROR_ACCESS_DENIED || flush_err == ERROR_INVALID_FUNCTION ||
+           flush_err == ERROR_NOT_SUPPORTED;
+#else
+    auto is_ignorable_dir_sync_errno = [](int err_code) noexcept {
+        if (err_code == EINVAL || err_code == ENOTSUP || err_code == EROFS || err_code == EBADF) {
+            return true;
+        }
+#if defined(EOPNOTSUPP) && (!defined(ENOTSUP) || EOPNOTSUPP != ENOTSUP)
+        if (err_code == EOPNOTSUPP) {
+            return true;
+        }
+#endif
+        return false;
+    };
+    int fd = -1;
+    do {
+        fd = ::open(dir_path.c_str(), O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return is_ignorable_dir_sync_errno(errno);
+    }
+    SCOPE_EXIT {
+        ::close(fd);
+    };
+    int rc = 0;
+    do {
+        rc = ::fsync(fd);
+    } while (rc < 0 && errno == EINTR);
+    if (rc == 0) {
+        return true;
+    }
+    return is_ignorable_dir_sync_errno(errno);
+#endif
+}
+
+bool EnsureDirectoriesSynced(const fs::path& dir_path) {
+    if (dir_path.empty()) {
+        return true;
+    }
+    const fs::path norm_dir = Common::FS::RemoveTrailingSeparators(dir_path);
+    if (norm_dir.empty()) {
+        return true;
+    }
+    std::vector<fs::path> missing_dirs;
+    fs::path existing_ancestor;
+    fs::path cursor = norm_dir;
+    while (!cursor.empty()) {
+        std::error_code probe_ec;
+        const bool cursor_exists = fs::exists(cursor, probe_ec);
+        if (probe_ec) {
+            return false;
+        }
+        if (cursor_exists) {
+            std::error_code is_dir_ec;
+            if (!fs::is_directory(cursor, is_dir_ec) || is_dir_ec) {
+                return false;
+            }
+            existing_ancestor = cursor;
+            break;
+        }
+        missing_dirs.push_back(cursor);
+        const fs::path parent = cursor.parent_path();
+        if (parent == cursor) {
+            break;
+        }
+        cursor = parent;
+    }
+    if (missing_dirs.empty()) {
+        return true;
+    }
+    std::error_code mkdir_ec;
+    fs::create_directories(norm_dir, mkdir_ec);
+    if (mkdir_ec) {
+        return false;
+    }
+    if (!existing_ancestor.empty() && !SyncDirectoryPath(existing_ancestor)) {
+        return false;
+    }
+    for (auto it = missing_dirs.rbegin(); it != missing_dirs.rend(); ++it) {
+        if (!SyncDirectoryPath(*it)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+bool SyncDirectoryTree(const fs::path& root_dir) {
+    std::error_code exists_ec;
+    if (root_dir.empty() || !fs::exists(root_dir, exists_ec) || exists_ec) {
+        return true;
+    }
+    if (!SyncDirectoryPath(root_dir)) {
+        return false;
+    }
+    std::error_code iter_ec;
+    for (fs::recursive_directory_iterator it(root_dir, iter_ec), end; it != end && !iter_ec;
+         it.increment(iter_ec)) {
+        std::error_code st_ec;
+        const fs::file_status st = it->symlink_status(st_ec);
+        if (st_ec) {
+            return false;
+        }
+        if (!fs::is_symlink(st) && fs::is_directory(st)) {
+            if (!SyncDirectoryPath(it->path())) {
+                return false;
+            }
+        }
+    }
+    return !iter_ec;
+}
+
+bool WriteBytesAtomic(const fs::path& dest_path, std::span<const u8> bytes) {
+    const fs::path parent_dir = dest_path.parent_path();
+    if (!EnsureDirectoriesSynced(parent_dir)) {
+        return false;
+    }
+    const fs::path tmp_path = parent_dir /
                               Common::FS::ToU8String(fmt::format(
                                   "{}.tmp.{:016x}",
                                   Common::FS::PathToUTF8String(dest_path.filename()), NextNonce()));
@@ -442,24 +646,20 @@ bool WriteBytesAtomic(const fs::path& dest_path, std::span<const u8> bytes) {
             return false;
         }
     }
+    std::error_code ec;
     fs::rename(tmp_path, dest_path, ec);
     if (ec) {
         std::error_code rm_ec;
         fs::remove(tmp_path, rm_ec);
         return false;
     }
-    return true;
+    return SyncDirectoryPath(parent_dir);
 }
 
 bool WriteStringAtomic(const fs::path& dest_path, std::string_view text) {
     const std::span<const u8> bytes(reinterpret_cast<const u8*>(text.data()), text.size());
     return WriteBytesAtomic(dest_path, bytes);
 }
-
-std::mutex g_test_hooks_mutex;
-std::function<void()> g_live_read_hook_for_test;
-std::function<void()> g_pre_verify_hook_for_test;
-std::function<void()> g_post_swap_hook_for_test;
 
 void RunLiveReadHookForTest() {
     std::function<void()> hook;
@@ -581,8 +781,9 @@ bool CaptureLiveSaveDirLocked(const fs::path& live_save_dir, RawLiveCapture& out
         if (out.files.size() >= MaxSnapshotFiles) {
             return false;
         }
+        const u64 max_file_bytes = EffectiveMaxSnapshotFileBytes();
         std::vector<u8> bytes;
-        if (!ReadFileBytes(it->path(), bytes, MaxSnapshotFileBytes)) {
+        if (!ReadFileBytes(it->path(), bytes, max_file_bytes)) {
             return false;
         }
         const u64 file_size = static_cast<u64>(bytes.size());
@@ -698,7 +899,7 @@ nlohmann::json SerializeManifest(const SnapshotMetadata& meta) {
 
 std::optional<SnapshotMetadata> ParseManifestFile(const fs::path& path) {
     std::vector<u8> raw;
-    if (!ReadFileBytes(path, raw, MaxManifestFileBytes)) {
+    if (!ReadFileBytes(path, raw, EffectiveMaxManifestFileBytes())) {
         return std::nullopt;
     }
     const auto json = nlohmann::json::parse(raw.begin(), raw.end(), nullptr, false);
@@ -743,6 +944,7 @@ std::optional<SnapshotMetadata> ParseManifestFile(const fs::path& path) {
         return std::nullopt;
     }
 
+    const u64 max_file_bytes = EffectiveMaxSnapshotFileBytes();
     meta.files.reserve(files_arr.size());
     std::unordered_set<std::string> seen_paths;
     seen_paths.reserve(files_arr.size());
@@ -759,7 +961,7 @@ std::optional<SnapshotMetadata> ParseManifestFile(const fs::path& path) {
             .hash = item["hash"].get<std::string>(),
         };
         if (!IsSafeRelativePath(entry.rel_path) || !IsValidBlobHash(entry.hash) ||
-            entry.size > MaxSnapshotFileBytes || entry.size > MaxSnapshotTotalBytes - sum_bytes) {
+            entry.size > max_file_bytes || entry.size > MaxSnapshotTotalBytes - sum_bytes) {
             return std::nullopt;
         }
         if (!seen_paths.insert(entry.rel_path).second) {
@@ -911,13 +1113,15 @@ std::optional<std::vector<u8>> ReadAndVerifyBlob(const fs::path& blob_path, u64 
                                                  std::string_view expected_hash,
                                                  std::string& error_out,
                                                  std::string_view rel_path) {
-    if (expected_size > MaxSnapshotFileBytes ||
+    const u64 max_raw_bytes = EffectiveMaxSnapshotFileBytes();
+    if (expected_size > max_raw_bytes ||
         expected_size > static_cast<u64>((std::numeric_limits<std::size_t>::max)())) {
         error_out = fmt::format("Oversized blob entry for {}.", rel_path);
         return std::nullopt;
     }
+    const u64 max_compressed_bytes = MaxCompressedBlobBytesForRawCap(max_raw_bytes);
     std::vector<u8> compressed;
-    if (!ReadFileBytes(blob_path, compressed, MaxSnapshotFileBytes)) {
+    if (!ReadFileBytes(blob_path, compressed, max_compressed_bytes)) {
         error_out = fmt::format("Missing compressed blob for {}.", rel_path);
         return std::nullopt;
     }
@@ -1188,11 +1392,10 @@ bool PreserveExcludedEntries(const fs::path& src_root, const fs::path& recovery_
                 it.disable_recursion_pending();
             }
             const fs::path dest = recovery_dir / rel;
-            std::error_code op_ec;
-            fs::create_directories(dest.parent_path(), op_ec);
-            if (op_ec) {
+            if (!EnsureDirectoriesSynced(dest.parent_path())) {
                 return false;
             }
+            std::error_code op_ec;
             std::error_code rm_probe_ec;
             if (fs::symlink_status(dest, rm_probe_ec).type() != fs::file_type::not_found) {
                 fs::remove_all(dest, op_ec);
@@ -1208,7 +1411,13 @@ bool PreserveExcludedEntries(const fs::path& src_root, const fs::path& recovery_
             any_preserved = true;
         }
     }
-    return !iter_ec;
+    if (iter_ec) {
+        return false;
+    }
+    if (any_preserved && !SyncDirectoryTree(recovery_dir)) {
+        return false;
+    }
+    return true;
 }
 
 bool PreserveQuotaMetadataFile(const fs::path& target_live_dir, const fs::path& staging_dir,
@@ -1268,6 +1477,7 @@ void CleanSiblingSaveJournal(const fs::path& target_live_dir,
     };
     const std::string stage_tmp_prefix = fmt::format("{}.stage_tmp.", leaf);
 
+    bool removed_any = false;
     std::error_code iter_ec;
     for (fs::directory_iterator it(journal_dir, iter_ec), end; it != end && !iter_ec;
          it.increment(iter_ec)) {
@@ -1290,8 +1500,15 @@ void CleanSiblingSaveJournal(const fs::path& target_live_dir,
                     "Could not remove stale save journal entry {}: {}", name, rm_ec.message());
                 append_warning(warn);
                 LOG_WARNING(Common_Filesystem, "SaveVault::RestoreSnapshot: {}", warn);
+            } else {
+                removed_any = true;
             }
         }
+    }
+    if (removed_any && !SyncDirectoryPath(journal_dir)) {
+        const std::string warn = "Could not persist save journal directory cleanup.";
+        append_warning(warn);
+        LOG_WARNING(Common_Filesystem, "SaveVault::RestoreSnapshot: {}", warn);
     }
 }
 
@@ -1321,19 +1538,18 @@ std::optional<SnapshotMetadata> WriteSnapshotFromFinalizedLocked(
     std::stop_token stop_token = {}) {
     const fs::path blobs_dir = BlobsDir(scope_dir);
     const fs::path manifests_dir = ManifestsDir(scope_dir);
-    std::error_code dir_ec;
-    fs::create_directories(blobs_dir, dir_ec);
-    if (dir_ec) {
-        return std::nullopt;
-    }
-    fs::create_directories(manifests_dir, dir_ec);
-    if (dir_ec) {
+    if (!EnsureDirectoriesSynced(blobs_dir) || !EnsureDirectoriesSynced(manifests_dir)) {
         return std::nullopt;
     }
 
+    const u64 max_raw_bytes = EffectiveMaxSnapshotFileBytes();
+    const u64 max_compressed_bytes = MaxCompressedBlobBytesForRawCap(max_raw_bytes);
     std::unordered_set<std::string> written_this_pass;
     for (auto& file : finalized.files) {
         if (stop_token.stop_requested()) {
+            return std::nullopt;
+        }
+        if (file.entry.size > max_raw_bytes) {
             return std::nullopt;
         }
         if (written_this_pass.contains(file.entry.hash)) {
@@ -1356,7 +1572,7 @@ std::optional<SnapshotMetadata> WriteSnapshotFromFinalizedLocked(
         const std::vector<u8> compressed =
             Common::Compression::CompressDataZSTDDefault(src_ptr, file.bytes.size());
         std::vector<u8>().swap(file.bytes);
-        if (compressed.empty()) {
+        if (compressed.empty() || compressed.size() > max_compressed_bytes) {
             return std::nullopt;
         }
         if (!WriteBytesAtomic(dest_blob, compressed)) {
@@ -1384,6 +1600,14 @@ std::optional<SnapshotMetadata> WriteSnapshotFromFinalizedLocked(
 
     const std::string payload =
         SerializeManifest(meta).dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+    const u64 max_manifest_bytes = EffectiveMaxManifestFileBytes();
+    if (payload.size() > max_manifest_bytes) {
+        LOG_ERROR(Common_Filesystem,
+                  "SaveVault::WriteSnapshotFromFinalizedLocked serialized manifest ({} bytes) "
+                  "exceeds limit ({} bytes)",
+                  payload.size(), max_manifest_bytes);
+        return std::nullopt;
+    }
     if (!WriteStringAtomic(ManifestPath(scope_dir, meta.id), payload)) {
         return std::nullopt;
     }
@@ -1494,6 +1718,26 @@ std::shared_ptr<WriteEpoch> GetWriteEpoch(const fs::path& live_save_dir) {
 
 fs::path DefaultVaultRoot() {
     return Common::FS::GetEdenPath(Common::FS::EdenPath::EdenDir) / "save_vault";
+}
+
+u64 ResolveVaultTitleIdFromSaveDir(const fs::path& live_save_dir, u64 fallback_title_id) {
+    if (live_save_dir.empty()) {
+        return fallback_title_id;
+    }
+    const fs::path trimmed = Common::FS::RemoveTrailingSeparators(live_save_dir);
+    const std::string leaf = Common::FS::PathToUTF8String(trimmed.filename());
+    if (const auto parsed_leaf = TryParseHexTitleId16(leaf); parsed_leaf.has_value()) {
+        return *parsed_leaf;
+    }
+    if (leaf == "0" && trimmed.has_parent_path()) {
+        const std::string parent_leaf =
+            Common::FS::PathToUTF8String(trimmed.parent_path().filename());
+        if (const auto parsed_parent = TryParseHexTitleId16(parent_leaf);
+            parsed_parent.has_value()) {
+            return *parsed_parent;
+        }
+    }
+    return fallback_title_id;
 }
 
 fs::path ScopeDir(const fs::path& vault_root, u64 title_id, std::string_view scope_id) {
@@ -1692,6 +1936,29 @@ void SetPostSwapHookForTest(std::function<void()> hook) {
     g_post_swap_hook_for_test = std::move(hook);
 }
 
+void SetSyncDirectoryHookForTest(std::function<bool(const fs::path&)> hook) {
+    std::scoped_lock lk{g_test_hooks_mutex};
+    g_sync_directory_hook_for_test = std::move(hook);
+}
+
+void SetMaxSnapshotFileBytesForTest(std::optional<u64> max_bytes) {
+    std::scoped_lock lk{g_test_hooks_mutex};
+    g_max_snapshot_file_bytes_for_test = max_bytes;
+}
+
+void SetMaxManifestFileBytesForTest(std::optional<u64> max_bytes) {
+    std::scoped_lock lk{g_test_hooks_mutex};
+    g_max_manifest_file_bytes_for_test = max_bytes;
+}
+
+u64 MaxCompressedBlobBytesForTest(u64 max_raw_bytes) {
+    return MaxCompressedBlobBytesForRawCap(max_raw_bytes);
+}
+
+u64 ZstdCompressBoundForTest(u64 max_raw_bytes) {
+    return static_cast<u64>(ZSTD_compressBound(static_cast<std::size_t>(max_raw_bytes)));
+}
+
 } // namespace Detail
 
 std::vector<SnapshotMetadata> ListSnapshots(const fs::path& vault_root, u64 title_id,
@@ -1751,9 +2018,17 @@ bool SetSnapshotPinnedAndLabel(const fs::path& vault_root, u64 title_id, std::st
         }
         meta->pinned = pinned;
         meta->label = std::string(label);
-        return WriteStringAtomic(
-            manifest_path,
-            SerializeManifest(*meta).dump(2, ' ', false, nlohmann::json::error_handler_t::replace));
+        const std::string payload =
+            SerializeManifest(*meta).dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
+        const u64 max_manifest_bytes = EffectiveMaxManifestFileBytes();
+        if (payload.size() > max_manifest_bytes) {
+            LOG_ERROR(Common_Filesystem,
+                      "SaveVault::SetSnapshotPinnedAndLabel serialized manifest ({} bytes) "
+                      "exceeds limit ({} bytes)",
+                      payload.size(), max_manifest_bytes);
+            return false;
+        }
+        return WriteStringAtomic(manifest_path, payload);
     } catch (const std::exception& e) {
         LOG_ERROR(Common_Filesystem, "SaveVault::SetSnapshotPinnedAndLabel failed: {}", e.what());
         return false;
@@ -1798,6 +2073,144 @@ bool DeleteSnapshot(const fs::path& vault_root, u64 title_id, std::string_view s
     }
 }
 
+std::optional<LiveSaveSummary> CaptureLiveSaveSummary(const fs::path& live_save_dir) {
+    try {
+        if (live_save_dir.empty()) {
+            return std::nullopt;
+        }
+        const auto write_epoch = GetWriteEpoch(live_save_dir);
+        if (write_epoch != nullptr &&
+            write_epoch->writer_thread.load(std::memory_order_acquire) ==
+                std::this_thread::get_id()) {
+            return std::nullopt;
+        }
+
+        RawLiveCapture raw_live;
+        bool live_exists = false;
+        {
+            std::shared_lock<std::shared_mutex> live_lk;
+            if (write_epoch != nullptr) {
+                live_lk = std::shared_lock<std::shared_mutex>{write_epoch->live_mutex};
+            }
+            if (write_epoch != nullptr &&
+                write_epoch->active_writes.load(std::memory_order_acquire) != 0) {
+                return std::nullopt;
+            }
+            std::error_code ec;
+            live_exists = fs::exists(live_save_dir, ec);
+            if (ec) {
+                return std::nullopt;
+            }
+            if (live_exists) {
+                const bool live_is_dir = fs::is_directory(live_save_dir, ec);
+                if (ec || !live_is_dir || !CaptureLiveSaveDirLocked(live_save_dir, raw_live)) {
+                    return std::nullopt;
+                }
+            }
+        }
+
+        LiveSaveSummary summary;
+        if (!live_exists) {
+            summary.exists = false;
+            summary.tree_hash = ComputeTreeHash({});
+            return summary;
+        }
+
+        FinalizedLiveTree finalized;
+        if (!FinalizeLiveCapture(std::move(raw_live), finalized, false)) {
+            return std::nullopt;
+        }
+        summary.exists = true;
+        summary.file_count = static_cast<u64>(finalized.entries.size());
+        summary.empty_dir_count = static_cast<u64>(finalized.empty_dirs.size());
+        summary.total_bytes = finalized.total_bytes;
+        summary.tree_hash = std::move(finalized.tree_hash);
+        summary.files = std::move(finalized.entries);
+        summary.empty_dirs = std::move(finalized.empty_dirs);
+        return summary;
+    } catch (const std::exception& e) {
+        LOG_ERROR(Common_Filesystem, "SaveVault::CaptureLiveSaveSummary failed: {}", e.what());
+        return std::nullopt;
+    } catch (...) {
+        LOG_ERROR(Common_Filesystem,
+                  "SaveVault::CaptureLiveSaveSummary failed with unknown exception");
+        return std::nullopt;
+    }
+}
+
+DiffSummary DiffSnapshotAgainstLiveSummary(const SnapshotMetadata& snapshot,
+                                           const LiveSaveSummary& live_summary) {
+    std::unordered_map<std::string_view, const FileEntry*> snap_map;
+    snap_map.reserve(snapshot.files.size());
+    for (const auto& entry : snapshot.files) {
+        snap_map.emplace(entry.rel_path, &entry);
+    }
+
+    DiffSummary diff;
+    std::unordered_set<std::string_view> seen_in_live;
+    seen_in_live.reserve(live_summary.files.size());
+    for (const auto& live_entry : live_summary.files) {
+        seen_in_live.insert(live_entry.rel_path);
+        const auto it = snap_map.find(live_entry.rel_path);
+        if (it == snap_map.end()) {
+            ++diff.added;
+        } else if (it->second->size != live_entry.size || it->second->hash != live_entry.hash) {
+            ++diff.modified;
+        }
+    }
+    for (const auto& snap_entry : snapshot.files) {
+        if (!seen_in_live.contains(snap_entry.rel_path)) {
+            ++diff.removed;
+        }
+    }
+    constexpr u64 max_s64 = static_cast<u64>((std::numeric_limits<s64>::max)());
+    if (live_summary.total_bytes >= snapshot.total_bytes) {
+        const u64 delta = live_summary.total_bytes - snapshot.total_bytes;
+        diff.bytes_delta_abs = delta;
+        diff.bytes_delta_negative = false;
+        diff.bytes_delta =
+            delta <= max_s64 ? static_cast<s64>(delta) : (std::numeric_limits<s64>::max)();
+    } else {
+        const u64 delta = snapshot.total_bytes - live_summary.total_bytes;
+        diff.bytes_delta_abs = delta;
+        diff.bytes_delta_negative = true;
+        diff.bytes_delta =
+            delta <= max_s64 ? -static_cast<s64>(delta) : (std::numeric_limits<s64>::min)();
+    }
+    return diff;
+}
+
+std::unordered_map<std::string, DiffSummary> DiffSnapshotsAgainstLive(
+    const fs::path& vault_root, u64 title_id, std::string_view scope_id,
+    const fs::path& live_save_dir) {
+    try {
+        if (live_save_dir.empty()) {
+            return {};
+        }
+        const auto snapshots = ListSnapshots(vault_root, title_id, scope_id);
+        if (snapshots.empty()) {
+            return {};
+        }
+        const auto live_summary = CaptureLiveSaveSummary(live_save_dir);
+        if (!live_summary.has_value()) {
+            return {};
+        }
+        std::unordered_map<std::string, DiffSummary> out;
+        out.reserve(snapshots.size());
+        for (const auto& snap : snapshots) {
+            out.emplace(snap.id, DiffSnapshotAgainstLiveSummary(snap, *live_summary));
+        }
+        return out;
+    } catch (const std::exception& e) {
+        LOG_ERROR(Common_Filesystem, "SaveVault::DiffSnapshotsAgainstLive failed: {}", e.what());
+        return {};
+    } catch (...) {
+        LOG_ERROR(Common_Filesystem,
+                  "SaveVault::DiffSnapshotsAgainstLive failed with unknown exception");
+        return {};
+    }
+}
+
 std::optional<DiffSummary> DiffSnapshotAgainstLive(const fs::path& vault_root, u64 title_id,
                                                    std::string_view scope_id,
                                                    std::string_view snapshot_id,
@@ -1810,89 +2223,21 @@ std::optional<DiffSummary> DiffSnapshotAgainstLive(const fs::path& vault_root, u
         if (scope_dir.empty()) {
             return std::nullopt;
         }
-        const auto scope_mutex = GetScopeMutex(scope_dir);
-        std::scoped_lock scope_lk{*scope_mutex};
-        const auto meta = ParseManifestFile(ManifestPath(scope_dir, snapshot_id));
+        std::optional<SnapshotMetadata> meta;
+        {
+            const auto scope_mutex = GetScopeMutex(scope_dir);
+            std::scoped_lock scope_lk{*scope_mutex};
+            meta = ParseManifestFile(ManifestPath(scope_dir, snapshot_id));
+        }
         if (!meta.has_value() || meta->id != snapshot_id) {
             return std::nullopt;
         }
 
-        const auto write_epoch = GetWriteEpoch(live_save_dir);
-        if (write_epoch != nullptr &&
-            write_epoch->writer_thread.load(std::memory_order_acquire) ==
-                std::this_thread::get_id()) {
+        const auto live_summary = CaptureLiveSaveSummary(live_save_dir);
+        if (!live_summary.has_value()) {
             return std::nullopt;
         }
-
-        FinalizedLiveTree live;
-        bool has_live_dir = false;
-        {
-            std::shared_lock<std::shared_mutex> live_lk;
-            if (write_epoch != nullptr) {
-                live_lk = std::shared_lock<std::shared_mutex>{write_epoch->live_mutex};
-            }
-            if (write_epoch != nullptr &&
-                write_epoch->active_writes.load(std::memory_order_acquire) != 0) {
-                return std::nullopt;
-            }
-            std::error_code ec;
-            const bool live_exists = fs::exists(live_save_dir, ec);
-            if (ec) {
-                return std::nullopt;
-            }
-            if (live_exists) {
-                const bool live_is_dir = fs::is_directory(live_save_dir, ec);
-                RawLiveCapture raw_live;
-                if (ec || !live_is_dir || !CaptureLiveSaveDirLocked(live_save_dir, raw_live)) {
-                    return std::nullopt;
-                }
-                has_live_dir = true;
-                live_lk.unlock();
-                if (!FinalizeLiveCapture(std::move(raw_live), live, false)) {
-                    return std::nullopt;
-                }
-            }
-        }
-        (void)has_live_dir;
-
-        std::unordered_map<std::string_view, const FileEntry*> snap_map;
-        snap_map.reserve(meta->files.size());
-        for (const auto& entry : meta->files) {
-            snap_map.emplace(entry.rel_path, &entry);
-        }
-
-        DiffSummary diff;
-        std::unordered_set<std::string_view> seen_in_live;
-        seen_in_live.reserve(live.entries.size());
-        for (const auto& live_entry : live.entries) {
-            seen_in_live.insert(live_entry.rel_path);
-            const auto it = snap_map.find(live_entry.rel_path);
-            if (it == snap_map.end()) {
-                ++diff.added;
-            } else if (it->second->size != live_entry.size || it->second->hash != live_entry.hash) {
-                ++diff.modified;
-            }
-        }
-        for (const auto& snap_entry : meta->files) {
-            if (!seen_in_live.contains(snap_entry.rel_path)) {
-                ++diff.removed;
-            }
-        }
-        constexpr u64 max_s64 = static_cast<u64>((std::numeric_limits<s64>::max)());
-        if (live.total_bytes >= meta->total_bytes) {
-            const u64 delta = live.total_bytes - meta->total_bytes;
-            diff.bytes_delta_abs = delta;
-            diff.bytes_delta_negative = false;
-            diff.bytes_delta =
-                delta <= max_s64 ? static_cast<s64>(delta) : (std::numeric_limits<s64>::max)();
-        } else {
-            const u64 delta = meta->total_bytes - live.total_bytes;
-            diff.bytes_delta_abs = delta;
-            diff.bytes_delta_negative = true;
-            diff.bytes_delta =
-                delta <= max_s64 ? -static_cast<s64>(delta) : (std::numeric_limits<s64>::min)();
-        }
-        return diff;
+        return DiffSnapshotAgainstLiveSummary(*meta, *live_summary);
     } catch (const std::exception& e) {
         LOG_ERROR(Common_Filesystem, "SaveVault::DiffSnapshotAgainstLive failed: {}", e.what());
         return std::nullopt;
@@ -1959,8 +2304,7 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
         }
 
         const fs::path parent_dir = target_live_dir.parent_path();
-        fs::create_directories(parent_dir, pre_ec);
-        if (pre_ec) {
+        if (!EnsureDirectoriesSynced(parent_dir)) {
             result.error = "Failed to prepare save parent directory.";
             return result;
         }
@@ -1970,8 +2314,7 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
                                          fmt::format(".vault_restore_staging_{:016x}", nonce));
         fs::remove_all(staging_dir, pre_ec);
         pre_ec.clear();
-        fs::create_directories(staging_dir, pre_ec);
-        if (pre_ec) {
+        if (!EnsureDirectoriesSynced(staging_dir)) {
             result.error = "Failed to create restore staging directory.";
             return result;
         }
@@ -2010,9 +2353,7 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
                 return result;
             }
             const fs::path out_dir = staging_dir / fs::path(Common::FS::ToU8String(dir_rel));
-            std::error_code mkdir_ec;
-            fs::create_directories(out_dir, mkdir_ec);
-            if (mkdir_ec || !fs::is_directory(out_dir, mkdir_ec) || mkdir_ec) {
+            if (!EnsureDirectoriesSynced(out_dir)) {
                 result.error = fmt::format("Failed to create staged directory {}.", dir_rel);
                 return result;
             }
@@ -2076,14 +2417,23 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
             }
 
             if (result.pre_restore_snapshot.has_value()) {
-                std::error_code undo_ec;
-                const bool undo_exists =
-                    fs::exists(ManifestPath(scope_dir, result.pre_restore_snapshot->id), undo_ec);
-                if (undo_ec || !undo_exists) {
+                const fs::path pre_manifest_path =
+                    ManifestPath(scope_dir, result.pre_restore_snapshot->id);
+                const auto verified_pre = ParseManifestFile(pre_manifest_path);
+                if (!verified_pre.has_value() ||
+                    verified_pre->id != result.pre_restore_snapshot->id ||
+                    verified_pre->tree_hash != result.pre_restore_snapshot->tree_hash ||
+                    !SnapshotBlobsUsable(scope_dir, *verified_pre) ||
+                    !SyncDirectoryPath(ManifestsDir(scope_dir))) {
                     result.pre_restore_snapshot.reset();
-                    result.error = "PreRestore safety snapshot is unavailable before swap.";
+                    result.error = "PreRestore safety snapshot could not be verified before swap.";
                     return result;
                 }
+            }
+
+            if (!SyncDirectoryPath(staging_dir)) {
+                result.error = "Failed to persist staged restore directory before swap.";
+                return result;
             }
 
             std::error_code swap_ec;
@@ -2109,16 +2459,46 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
                     std::error_code rollback_ec;
                     fs::rename(prev_dir, target_live_dir, rollback_ec);
                     if (rollback_ec) {
+                        result.retained_previous_dir = prev_dir;
                         result.error = fmt::format(
                             "Failed to swap restored save directory into place ({}); rollback "
                             "also failed ({}). Previous save remains at: {}",
                             swap_ec.message(), rollback_ec.message(),
                             Common::FS::PathToUTF8String(prev_dir));
                     } else {
+                        (void)SyncDirectoryPath(parent_dir);
                         result.error = fmt::format(
                             "Failed to swap restored save directory into place: {}",
                             swap_ec.message());
                     }
+                    return result;
+                }
+                if (!SyncDirectoryPath(parent_dir)) {
+                    std::error_code unstage_ec;
+                    fs::rename(target_live_dir, staging_dir, unstage_ec);
+                    if (unstage_ec) {
+                        staging_committed = true;
+                        result.retained_previous_dir = prev_dir;
+                        result.error = fmt::format(
+                            "Failed to persist save parent directory after restore; previous save "
+                            "remains at: {}",
+                            Common::FS::PathToUTF8String(prev_dir));
+                        return result;
+                    }
+                    std::error_code rollback_ec;
+                    fs::rename(prev_dir, target_live_dir, rollback_ec);
+                    if (rollback_ec) {
+                        result.retained_previous_dir = prev_dir;
+                        result.error = fmt::format(
+                            "Failed to persist save parent directory after restore and rollback "
+                            "failed ({}). Previous save remains at: {}",
+                            rollback_ec.message(), Common::FS::PathToUTF8String(prev_dir));
+                        return result;
+                    }
+                    (void)SyncDirectoryPath(parent_dir);
+                    result.error =
+                        "Failed to persist save parent directory after restore; rolled back to "
+                        "previous save.";
                     return result;
                 }
                 staging_committed = true;
@@ -2169,6 +2549,15 @@ RestoreResult RestoreSnapshot(const fs::path& vault_root, u64 title_id, std::str
                 if (swap_ec) {
                     result.error = fmt::format("Failed to place restored save directory: {}",
                                                swap_ec.message());
+                    return result;
+                }
+                if (!SyncDirectoryPath(parent_dir)) {
+                    std::error_code unstage_ec;
+                    fs::rename(target_live_dir, staging_dir, unstage_ec);
+                    if (unstage_ec) {
+                        staging_committed = true;
+                    }
+                    result.error = "Failed to persist save parent directory after restore.";
                     return result;
                 }
                 staging_committed = true;

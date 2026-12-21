@@ -126,18 +126,19 @@ Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
     R_UNLESS(FileSys::Sf::Path::IsTerminated(*path), FileSys::ResultTooLongPath);
     LOG_DEBUG(Service_FS, "called. file={}, mode={}", path->str, mode);
 
+    const bool requested_write = (mode & (static_cast<u32>(FileSys::OpenMode::Write) |
+                                          static_cast<u32>(FileSys::OpenMode::AllowAppend))) != 0;
     FileSys::VirtualFile vfs_file{};
     {
         const auto open_mode = static_cast<FileSys::OpenMode>(mode);
         std::optional<Common::SaveVault::ScopedWriteEpoch> epoch_guard;
-        if ((mode & (static_cast<u32>(FileSys::OpenMode::Write) |
-                     static_cast<u32>(FileSys::OpenMode::AllowAppend))) != 0) {
+        if (requested_write) {
             epoch_guard.emplace(write_epoch);
         }
         R_TRY(backend->OpenFile(&vfs_file, FileSys::Path(path->str), open_mode));
     }
 
-    *out_interface = std::make_shared<IFile>(system, vfs_file, write_epoch);
+    *out_interface = std::make_shared<IFile>(system, vfs_file, write_epoch, requested_write);
     R_SUCCEED();
 }
 

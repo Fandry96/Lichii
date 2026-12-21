@@ -4,12 +4,14 @@
 #pragma once
 
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <vector>
 
 #include <QString>
 
 #include "common/common_types.h"
+#include "common/save_vault.h"
 #include "core/file_sys/vfs/vfs_types.h"
 #include "lichii/spotlight/dialog.h"
 
@@ -37,13 +39,14 @@ public:
 
 private:
     struct ScopeInfo {
+        u64 vault_title_id = 0;
         std::string scope_id;
         QString display_name;
         std::filesystem::path live_save_dir;
     };
 
     void ResolveScopes(const FileSys::VirtualFile& game_file);
-    void RefreshSnapshots();
+    void RefreshSnapshots(bool reuse_cached_live = false);
     void ShowNotice(const QString& text, bool is_error, bool is_warning = false);
     void CreateManualSnapshot();
     void TogglePinSnapshot(const std::string& snapshot_id, bool currently_pinned,
@@ -59,6 +62,8 @@ private:
     std::filesystem::path vault_root;
     std::vector<ScopeInfo> scopes;
     int current_scope_index = 0;
+    std::optional<Common::SaveVault::LiveSaveSummary> cached_live_summary;
+    int cached_live_scope_index = -1;
 
     QComboBox* scope_combo = nullptr;
     QLabel* scope_label = nullptr;

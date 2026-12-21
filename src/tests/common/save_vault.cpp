@@ -9,6 +9,8 @@
 #include <filesystem>
 #include <mutex>
 #include <set>
+#include <shared_mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -34,7 +36,25 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#ifdef DeleteFile
+#undef DeleteFile
 #endif
+#ifdef CreateDirectory
+#undef CreateDirectory
+#endif
+#ifdef CopyFile
+#undef CopyFile
+#endif
+#ifdef MoveFile
+#undef MoveFile
+#endif
+#endif
+
+#include "core/core.h"
+#include "core/file_sys/fssrv/fssrv_sf_path.h"
+#include "core/file_sys/vfs/vfs_real.h"
+#include "core/hle/service/filesystem/fsp/fs_i_file.h"
+#include "core/hle/service/filesystem/fsp/fs_i_filesystem.h"
 
 namespace {
 
@@ -1140,4 +1160,480 @@ TEST_CASE("SaveVault cleans stale sibling .lichii_save_journal entries on restor
     CHECK_FALSE(fs::exists(journal / "01007EF00011E000.prev_sync_pending"));
     CHECK(fs::exists(journal / "01007EF00011E000.no_journal"));
     CHECK(fs::exists(journal / "0100000000010000.committing"));
+}
+
+TEST_CASE("SaveVault allows incompressible ZSTD frame overhead up to ZSTD_compressBound at raw size cap",
+          "[common][save_vault]") {
+    constexpr u64 prod_raw_cap = 512ULL * 1024ULL * 1024ULL;
+    const u64 prod_compressed_cap = SaveVault::Detail::MaxCompressedBlobBytesForTest(prod_raw_cap);
+    CHECK(prod_compressed_cap > prod_raw_cap);
+    CHECK(prod_compressed_cap >= SaveVault::Detail::ZstdCompressBoundForTest(prod_raw_cap));
+
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    constexpr u64 test_raw_cap = 65536ULL;
+    SaveVault::Detail::SetMaxSnapshotFileBytesForTest(test_raw_cap);
+    SCOPE_EXIT {
+        SaveVault::Detail::SetMaxSnapshotFileBytesForTest(std::nullopt);
+    };
+
+    std::string high_entropy(static_cast<std::size_t>(test_raw_cap), '\0');
+    u64 prng = 0xD1B54A32D192ED03ULL;
+    for (std::size_t i = 0; i < high_entropy.size(); ++i) {
+        prng ^= prng >> 12;
+        prng ^= prng << 25;
+        prng ^= prng >> 27;
+        const u64 mixed = prng * 0x2545F4914F6CDD1DULL;
+        high_entropy[i] = static_cast<char>((mixed >> 56) & 0xFFU);
+    }
+
+    WriteBinaryFile(live / "entropy.sav", high_entropy);
+    const auto snap = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "entropy-exact-cap",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(snap.has_value());
+    REQUIRE(snap->files.size() == 1);
+    CHECK(snap->total_bytes == test_raw_cap);
+
+    const fs::path blob_path =
+        SaveVault::ScopeDir(vault, TestTitleId, TestScope) / "blobs" /
+        Common::FS::ToU8String(fmt::format("{}.zst", snap->files.front().hash));
+    std::error_code sz_ec;
+    const u64 on_disk_zst_bytes = static_cast<u64>(fs::file_size(blob_path, sz_ec));
+    REQUIRE(!sz_ec);
+    // Incompressible payload at exact raw cap produces a .zst frame strictly larger than raw cap.
+    CHECK(on_disk_zst_bytes > test_raw_cap);
+    CHECK(on_disk_zst_bytes <= SaveVault::Detail::MaxCompressedBlobBytesForTest(test_raw_cap));
+
+    // Auto-commit dedup re-verifies existing blobs via SnapshotBlobsUsable -> VerifyBlob.
+    const auto dedup = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
+                                   .now_ms_override = BaseEpochMs + 1'000});
+    CHECK_FALSE(dedup.has_value());
+
+    // Mutate live file and verify RestoreSnapshot decompresses the >raw_cap .zst blob cleanly.
+    WriteBinaryFile(live / "entropy.sav", "overwritten");
+    const auto restored = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, snap->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 2'000});
+    REQUIRE(restored.success);
+    CHECK(ReadBinaryFile(live / "entropy.sav") == high_entropy);
+
+    // Raw file strictly exceeding raw_cap (test_raw_cap + 1) is still rejected.
+    std::string over_cap = high_entropy;
+    over_cap.push_back('X');
+    WriteBinaryFile(live / "entropy.sav", over_cap);
+    const auto rejected = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "over-cap",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 3'000});
+    CHECK_FALSE(rejected.has_value());
+}
+
+TEST_CASE("SaveVault rejects oversized serialized manifests before write and rolls back on post-swap directory sync failure",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path parent = tmp.root / "save_parent";
+    const fs::path live = parent / "01007EF00011E000";
+
+    WriteBinaryFile(live / "slot.sav", "v1-clean");
+    {
+        SaveVault::Detail::SetMaxManifestFileBytesForTest(1024ULL);
+        SCOPE_EXIT {
+            SaveVault::Detail::SetMaxManifestFileBytesForTest(std::nullopt);
+        };
+
+        const auto v1 = SaveVault::CreateSnapshot(
+            vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "short",
+            SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+        REQUIRE(v1.has_value());
+
+        const std::string huge_label(2048, 'L');
+        WriteBinaryFile(live / "slot.sav", "v2-unwritten");
+        const auto too_big_create = SaveVault::CreateSnapshot(
+            vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, huge_label,
+            SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+        CHECK_FALSE(too_big_create.has_value());
+        REQUIRE(SaveVault::ListSnapshots(vault, TestTitleId, TestScope).size() == 1);
+
+        // SetSnapshotPinnedAndLabel must reject oversized output BEFORE overwriting valid v1.
+        CHECK_FALSE(SaveVault::SetSnapshotPinnedAndLabel(vault, TestTitleId, TestScope, v1->id,
+                                                         true, huge_label));
+        const auto after_failed_rename = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+        REQUIRE(after_failed_rename.size() == 1);
+        CHECK(after_failed_rename.front().id == v1->id);
+        CHECK_FALSE(after_failed_rename.front().pinned);
+        CHECK(after_failed_rename.front().label == "short");
+    }
+
+    const auto listed = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+    REQUIRE(listed.size() == 1);
+    const std::string v1_id = listed.front().id;
+
+    // 1. PreRestore manifest sync failure aborts before touching live save directory.
+    WriteBinaryFile(live / "slot.sav", "v2-important-live");
+    {
+        std::atomic<int> manifests_syncs{0};
+        SaveVault::Detail::SetSyncDirectoryHookForTest(
+            [&manifests_syncs](const fs::path& dir_path) {
+                if (dir_path.filename() == "manifests") {
+                    // First sync happens inside WriteStringAtomic for PreRestore; second sync
+                    // happens during explicit PreRestore verification before swap.
+                    if (manifests_syncs.fetch_add(1, std::memory_order_acq_rel) >= 1) {
+                        return false;
+                    }
+                }
+                return true;
+            });
+        SCOPE_EXIT {
+            SaveVault::Detail::SetSyncDirectoryHookForTest({});
+        };
+
+        const auto aborted = SaveVault::RestoreSnapshot(
+            vault, TestTitleId, TestScope, v1_id, live,
+            SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 2'000});
+        CHECK_FALSE(aborted.success);
+        CHECK_FALSE(aborted.pre_restore_snapshot.has_value());
+        CHECK(ReadBinaryFile(live / "slot.sav") == "v2-important-live");
+    }
+
+    // 2. Post-swap parent_dir sync failure rolls back live save without discarding prev_dir data.
+    {
+        std::atomic<bool> failed_once{false};
+        SaveVault::Detail::SetSyncDirectoryHookForTest(
+            [&parent, &failed_once](const fs::path& dir_path) {
+                std::error_code eq_ec;
+                if (fs::equivalent(dir_path, parent, eq_ec) && !eq_ec) {
+                    // Fail specifically when .vault_restore_prev_* exists in parent (right after
+                    // swap renames, before deleting prev_dir).
+                    std::error_code iter_ec;
+                    for (fs::directory_iterator it(parent, iter_ec), end;
+                         it != end && !iter_ec; it.increment(iter_ec)) {
+                        const std::string fname =
+                            Common::FS::PathToUTF8String(it->path().filename());
+                        if (fname.starts_with(".vault_restore_prev_") &&
+                            !failed_once.exchange(true, std::memory_order_acq_rel)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            });
+        SCOPE_EXIT {
+            SaveVault::Detail::SetSyncDirectoryHookForTest({});
+        };
+
+        const auto rolled_back = SaveVault::RestoreSnapshot(
+            vault, TestTitleId, TestScope, v1_id, live,
+            SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 3'000});
+        CHECK(failed_once.load(std::memory_order_acquire));
+        CHECK_FALSE(rolled_back.success);
+        CHECK(ReadBinaryFile(live / "slot.sav") == "v2-important-live");
+    }
+}
+
+TEST_CASE("SaveVault ResolveVaultTitleIdFromSaveDir aligns secondary program T+1 with base title T",
+          "[common][save_vault]") {
+    constexpr u64 base_title = 0x01007EF00011E000ULL;
+    constexpr u64 secondary_program = base_title + 1ULL;
+    constexpr u64 fallback_id = 0x0100AAA000BBB000ULL;
+
+    const fs::path legacy_account =
+        fs::path{"nand/user/save/0000000000000000/00112233445566778899AABBCCDDEEFF/01007EF00011E000"};
+    const fs::path legacy_trailing =
+        fs::path{"nand/user/save/0000000000000000/00112233445566778899AABBCCDDEEFF/01007ef00011e000/"};
+    const fs::path future_account = fs::path{
+        "nand/user/save/account/00112233445566778899AABBCCDDEEFF/01007EF00011E000/0"};
+    const fs::path future_device = fs::path{"nand/user/save/device/01007EF00011E000/0"};
+    const fs::path system_save =
+        fs::path{"nand/system/save/8000000000000010/00112233445566778899AABBCCDDEEFF"};
+    const fs::path zero_leaf = fs::path{"nand/user/save/0000000000000000"};
+    const fs::path non_hex = fs::path{"nand/user/save/custom_live"};
+
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir(legacy_account, secondary_program) ==
+          base_title);
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir(legacy_account, base_title) == base_title);
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir(legacy_trailing, secondary_program) ==
+          base_title);
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir(future_account, secondary_program) ==
+          base_title);
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir(future_device, secondary_program) ==
+          base_title);
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir(system_save, fallback_id) == fallback_id);
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir(zero_leaf, fallback_id) == fallback_id);
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir(non_hex, fallback_id) == fallback_id);
+    CHECK(SaveVault::ResolveVaultTitleIdFromSaveDir({}, fallback_id) == fallback_id);
+
+    // End-to-end: auto-snapshot enqueued by T+1 is listed and restorable under T's dialog query.
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path shared_account_dir =
+        tmp.root / "user/save/0000000000000000/00112233445566778899AABBCCDDEEFF/01007EF00011E000";
+    WriteBinaryFile(shared_account_dir / "main.sav", "written-by-subprogram");
+
+    const u64 hook_title_id =
+        SaveVault::ResolveVaultTitleIdFromSaveDir(shared_account_dir, secondary_program);
+    const u64 dialog_title_id =
+        SaveVault::ResolveVaultTitleIdFromSaveDir(shared_account_dir, base_title);
+    REQUIRE(hook_title_id == base_title);
+    REQUIRE(dialog_title_id == base_title);
+
+    SaveVault::EnqueueAutoSnapshot(
+        vault, hook_title_id, TestScope, shared_account_dir,
+        SaveVault::SnapshotOptions{.min_auto_interval_ms = 0, .now_ms_override = BaseEpochMs});
+    REQUIRE(SaveVault::WaitForPendingSnapshots(std::chrono::milliseconds{5'000}));
+
+    const auto visible_in_base_dialog =
+        SaveVault::ListSnapshots(vault, dialog_title_id, TestScope);
+    REQUIRE(visible_in_base_dialog.size() == 1);
+    CHECK(visible_in_base_dialog.front().total_bytes == 21);
+}
+
+TEST_CASE("SaveVault DiffSnapshotsAgainstLive and CaptureLiveSaveSummary scan live directory once",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "a.sav", "alpha");
+    WriteBinaryFile(live / "b.sav", "bravo");
+    const auto s1 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "s1",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(s1.has_value());
+
+    WriteBinaryFile(live / "b.sav", "bravo-v2");
+    WriteBinaryFile(live / "c.sav", "charlie");
+    const auto s2 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "s2",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(s2.has_value());
+
+    std::error_code rm_ec;
+    fs::remove(live / "a.sav", rm_ec);
+    REQUIRE(!rm_ec);
+    WriteBinaryFile(live / "d.sav", "delta-extended");
+    const auto s3 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "s3",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 2'000});
+    REQUIRE(s3.has_value());
+
+    // Mutate live state once more so all 3 snapshots have distinct diffs.
+    WriteBinaryFile(live / "e.sav", "echo");
+
+    std::atomic<int> live_capture_count{0};
+    SaveVault::Detail::SetLiveReadHookForTest(
+        [&live_capture_count] { live_capture_count.fetch_add(1, std::memory_order_acq_rel); });
+    SCOPE_EXIT {
+        SaveVault::Detail::SetLiveReadHookForTest({});
+    };
+
+    const auto batch_diffs =
+        SaveVault::DiffSnapshotsAgainstLive(vault, TestTitleId, TestScope, live);
+    CHECK(live_capture_count.load(std::memory_order_acquire) == 1);
+    REQUIRE(batch_diffs.size() == 3);
+
+    // Reusable LiveSaveSummary performs one capture and zero extra captures on pin/rename diffs.
+    const auto cached_live = SaveVault::CaptureLiveSaveSummary(live);
+    REQUIRE(cached_live.has_value());
+    CHECK(cached_live->exists);
+    CHECK(cached_live->file_count == 4);
+    CHECK(live_capture_count.load(std::memory_order_acquire) == 2);
+
+    REQUIRE(SaveVault::SetSnapshotPinnedAndLabel(vault, TestTitleId, TestScope, s1->id, true,
+                                                 "pinned-s1"));
+    const auto refreshed_list = SaveVault::ListSnapshots(vault, TestTitleId, TestScope);
+    REQUIRE(refreshed_list.size() == 3);
+    for (const auto& snap : refreshed_list) {
+        const auto from_cached = SaveVault::DiffSnapshotAgainstLiveSummary(snap, *cached_live);
+        const auto from_batch = batch_diffs.at(snap.id);
+        CHECK(from_cached.added == from_batch.added);
+        CHECK(from_cached.modified == from_batch.modified);
+        CHECK(from_cached.removed == from_batch.removed);
+        CHECK(from_cached.bytes_delta == from_batch.bytes_delta);
+        CHECK(from_cached.bytes_delta_abs == from_batch.bytes_delta_abs);
+        CHECK(from_cached.bytes_delta_negative == from_batch.bytes_delta_negative);
+    }
+    // Zero extra live captures occurred during metadata update + cached diffing.
+    CHECK(live_capture_count.load(std::memory_order_acquire) == 2);
+
+    // Cross-check batch results against single-snapshot DiffSnapshotAgainstLive.
+    SaveVault::Detail::SetLiveReadHookForTest({});
+    for (const auto& snap : refreshed_list) {
+        const auto single =
+            SaveVault::DiffSnapshotAgainstLive(vault, TestTitleId, TestScope, snap.id, live);
+        REQUIRE(single.has_value());
+        const auto& batched = batch_diffs.at(snap.id);
+        CHECK(batched.added == single->added);
+        CHECK(batched.modified == single->modified);
+        CHECK(batched.removed == single->removed);
+        CHECK(batched.bytes_delta == single->bytes_delta);
+    }
+}
+
+TEST_CASE("Service::FileSystem::IFile serializes Read, GetSize, and destructor flushes with WriteEpoch",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path live = tmp.root / "live_fsp";
+    std::error_code mkdir_ec;
+    fs::create_directories(live, mkdir_ec);
+    REQUIRE(!mkdir_ec);
+
+    Core::System system{};
+    FileSys::RealVfsFilesystem real_vfs;
+    const auto vfs_dir =
+        real_vfs.OpenDirectory(Common::FS::PathToUTF8String(live), FileSys::OpenMode::ReadWrite);
+    REQUIRE(vfs_dir != nullptr);
+
+    const auto epoch = SaveVault::GetWriteEpoch(live);
+    REQUIRE(epoch != nullptr);
+
+    Service::FileSystem::IFileSystem fsp_fs{system, vfs_dir, {}, true, {}, epoch};
+    const auto guest_path = FileSys::Sf::Path::Encode("/state.sav");
+    REQUIRE(fsp_fs.CreateFile(guest_path, 0, 4) == ResultSuccess);
+
+    // 1. Pure read-only handle when no writable handle is open does NOT serialize reads
+    //    and must not block while a snapshot holds a shared lock on epoch->live_mutex.
+    std::shared_ptr<Service::FileSystem::IFile> early_ro_file;
+    REQUIRE(fsp_fs.OpenFile(&early_ro_file, guest_path,
+                            static_cast<u32>(FileSys::OpenMode::Read)) == ResultSuccess);
+    REQUIRE(early_ro_file != nullptr);
+    CHECK_FALSE(early_ro_file->ShouldSerializeReadWithEpoch());
+
+    {
+        std::shared_ptr<Service::FileSystem::IFile> ro_file;
+        REQUIRE(fsp_fs.OpenFile(&ro_file, guest_path,
+                                static_cast<u32>(FileSys::OpenMode::Read)) == ResultSuccess);
+        REQUIRE(ro_file != nullptr);
+        CHECK_FALSE(ro_file->ShouldSerializeReadWithEpoch());
+
+        std::shared_lock<std::shared_mutex> snapshot_shared_lk{epoch->live_mutex};
+        s64 ro_size = -1;
+        std::array<u8, 4> ro_buf{};
+        s64 ro_read = -1;
+        std::thread ro_worker([&] {
+            CHECK(ro_file->GetSize(&ro_size) == ResultSuccess);
+            CHECK(ro_file->Read(FileSys::ReadOption::None, &ro_read, 0, std::span<u8>{ro_buf},
+                                static_cast<s64>(ro_buf.size())) == ResultSuccess);
+            ro_file.reset();
+        });
+        ro_worker.join();
+        CHECK(ro_size == 4);
+        CHECK(ro_read == 4);
+    }
+
+    // 2. Opening a writable handle causes BOTH early_ro_file (opened before rw_file!) and
+    //    shared_ro (opened after rw_file!) plus rw_file itself to serialize Read, GetSize,
+    //    and ~IFile() behind snapshot shared_lock until rw_file flushes & closes.
+    std::shared_ptr<Service::FileSystem::IFile> rw_file;
+    REQUIRE(fsp_fs.OpenFile(&rw_file, guest_path,
+                            static_cast<u32>(FileSys::OpenMode::ReadWrite |
+                                             FileSys::OpenMode::AllowAppend)) == ResultSuccess);
+    REQUIRE(rw_file != nullptr);
+    CHECK(rw_file->ShouldSerializeReadWithEpoch());
+    CHECK(early_ro_file->ShouldSerializeReadWithEpoch());
+
+    {
+        std::shared_ptr<Service::FileSystem::IFile> shared_ro;
+        REQUIRE(fsp_fs.OpenFile(&shared_ro, guest_path,
+                                static_cast<u32>(FileSys::OpenMode::Read)) == ResultSuccess);
+        REQUIRE(shared_ro != nullptr);
+        CHECK(shared_ro->ShouldSerializeReadWithEpoch());
+    }
+
+    const std::array<u8, 4> payload_a{'A', 'B', 'C', 'D'};
+    REQUIRE(rw_file->Write(std::span<const u8>{payload_a}, FileSys::WriteOption::None, 0,
+                           static_cast<s64>(payload_a.size())) == ResultSuccess);
+
+    // 2a. IFile::GetSize (which implicitly flushes dirty FILE* buffers) waits for snapshot lock.
+    {
+        std::shared_lock<std::shared_mutex> snapshot_shared_lk{epoch->live_mutex};
+        const u64 gen_before = epoch->generation.load(std::memory_order_acquire);
+        std::atomic<bool> started{false};
+        std::atomic<bool> finished{false};
+        s64 queried_size = 0;
+        std::thread worker([&] {
+            started.store(true, std::memory_order_release);
+            CHECK(rw_file->GetSize(&queried_size) == ResultSuccess);
+            finished.store(true, std::memory_order_release);
+        });
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{15});
+        CHECK_FALSE(finished.load(std::memory_order_acquire));
+        snapshot_shared_lk.unlock();
+        worker.join();
+        CHECK(finished.load(std::memory_order_acquire));
+        CHECK(queried_size == 4);
+        CHECK(epoch->generation.load(std::memory_order_acquire) >= gen_before + 2);
+    }
+
+    // 2b. IFile::Read on writable handle (fseeko + fread) waits for snapshot lock.
+    const std::array<u8, 4> payload_b{'E', 'F', 'G', 'H'};
+    REQUIRE(rw_file->Write(std::span<const u8>{payload_b}, FileSys::WriteOption::None, 0,
+                           static_cast<s64>(payload_b.size())) == ResultSuccess);
+    {
+        std::shared_lock<std::shared_mutex> snapshot_shared_lk{epoch->live_mutex};
+        const u64 gen_before = epoch->generation.load(std::memory_order_acquire);
+        std::atomic<bool> started{false};
+        std::atomic<bool> finished{false};
+        std::array<u8, 4> read_buf{};
+        s64 read_bytes = 0;
+        std::thread worker([&] {
+            started.store(true, std::memory_order_release);
+            CHECK(rw_file->Read(FileSys::ReadOption::None, &read_bytes, 0,
+                                std::span<u8>{read_buf},
+                                static_cast<s64>(read_buf.size())) == ResultSuccess);
+            finished.store(true, std::memory_order_release);
+        });
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{15});
+        CHECK_FALSE(finished.load(std::memory_order_acquire));
+        snapshot_shared_lk.unlock();
+        worker.join();
+        CHECK(finished.load(std::memory_order_acquire));
+        CHECK(read_bytes == 4);
+        CHECK(read_buf == payload_b);
+        CHECK(epoch->generation.load(std::memory_order_acquire) >= gen_before + 2);
+    }
+
+    // 2c. ~IFile() (explicit Flush + backend reset / fclose) waits for snapshot lock.
+    const std::array<u8, 4> payload_c{'W', 'X', 'Y', 'Z'};
+    REQUIRE(rw_file->Write(std::span<const u8>{payload_c}, FileSys::WriteOption::None, 0,
+                           static_cast<s64>(payload_c.size())) == ResultSuccess);
+    {
+        std::shared_lock<std::shared_mutex> snapshot_shared_lk{epoch->live_mutex};
+        const u64 gen_before = epoch->generation.load(std::memory_order_acquire);
+        std::atomic<bool> started{false};
+        std::atomic<bool> finished{false};
+        std::thread worker([moved_file = std::move(rw_file), &started, &finished]() mutable {
+            started.store(true, std::memory_order_release);
+            moved_file.reset();
+            finished.store(true, std::memory_order_release);
+        });
+        while (!started.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{15});
+        CHECK_FALSE(finished.load(std::memory_order_acquire));
+        snapshot_shared_lk.unlock();
+        worker.join();
+        CHECK(finished.load(std::memory_order_acquire));
+        CHECK(epoch->generation.load(std::memory_order_acquire) >= gen_before + 2);
+    }
+    CHECK_FALSE(early_ro_file->ShouldSerializeReadWithEpoch());
+    // Even while early_ro_file still keeps RealVfsFile open, SaveVault captures the "WXYZ" bytes
+    // flushed by rw_file's ~IFile() under ScopedWriteEpoch.
+    const auto captured_while_ro_open = SaveVault::CreateSnapshot(
+        tmp.root / "vault_fsp", TestTitleId, TestScope, live, SaveVault::Trigger::Manual);
+    REQUIRE(captured_while_ro_open.has_value());
+    CHECK(captured_while_ro_open->total_bytes == 4);
+    early_ro_file.reset();
+    CHECK(ReadBinaryFile(live / "state.sav") == "WXYZ");
 }
