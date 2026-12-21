@@ -204,12 +204,12 @@ TEST_CASE("Windows auto-HDR switches SDR-capable monitors on, releases mid-sessi
     CHECK(Common::ReadHdrRestoreMarker(marker).has_value());
 
     // Failed release on teardown keeps marker and target retryable; succeeding later cleans up.
-    CHECK_FALSE(controller.TryRelease());
+    CHECK_FALSE(controller.Release());
     CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{monitor_a});
     CHECK(Common::ReadHdrRestoreMarker(marker).has_value());
 
     fail_next_set = false;
-    REQUIRE(controller.TryRelease());
+    REQUIRE(controller.Release());
     CHECK_FALSE(hdr_a);
     CHECK_FALSE(controller.ActiveTarget().has_value());
     CHECK_FALSE(Common::ReadHdrRestoreMarker(marker).has_value());
@@ -379,7 +379,7 @@ TEST_CASE("Pending HDR restore marker blocks overwrite on second acquire and IoE
     std::filesystem::create_directories(marker);
 
     const int calls_before_release = set_calls;
-    CHECK_FALSE(controller.TryRelease());
+    CHECK_FALSE(controller.Release());
     CHECK_FALSE(hdr_b);
     CHECK(set_calls == calls_before_release + 1);
     CHECK(controller.ActiveTarget() == std::optional<DisplayHdrTarget>{monitor_b});
@@ -896,4 +896,278 @@ TEST_CASE("Acquire re-resolves target window when window moves during crash reco
     CHECK_FALSE(controller.ActiveTarget().has_value());
     CHECK(Common::ReadHdrRestoreMarkerState(marker).status ==
           HdrRestoreMarkerStatus::MissingOrCompleted);
+}
+
+TEST_CASE("DisplayHdrMonitor updates Current() immediately on mid-session auto_switch disable and "
+          "ReleaseAutoHdr",
+          "[common][display_hdr]") {
+    const Tests::TempDir temp_dir{"hdr_monitor_midsession"};
+    const auto marker = temp_dir / "hdr_restore_state.txt";
+    const DisplayHdrTarget monitor_a{0x2468U, 1, 42U, R"(\\?\DISPLAY#MID_A)"};
+    void* const win_a = reinterpret_cast<void*>(1);
+    bool hdr_a = false;
+
+    DisplayHdrSwitchBackend backend{
+        .resolve_target = [&](void*) -> std::optional<DisplayHdrTarget> { return monitor_a; },
+        .enumerate_targets = [&]() -> std::vector<DisplayHdrTarget> { return {monitor_a}; },
+        .query_state = [&](const DisplayHdrTarget&) -> std::optional<DisplayHdrCapability> {
+            return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_a};
+        },
+        .set_state = [&](const DisplayHdrTarget& t, bool enable) {
+            if (t != monitor_a) {
+                return false;
+            }
+            hdr_a = enable;
+            return true;
+        },
+        .current_process_identity = []() -> std::pair<u64, u64> { return {7001U, 9001U}; },
+        .is_process_alive = [](u64, u64) { return false; },
+    };
+
+    const auto sampler = [&](void*)
+        -> std::pair<std::optional<DisplayHdrInfo>, std::optional<DisplayHdrTarget>> {
+        return {
+            DisplayHdrInfo{
+                .hdr_enabled = hdr_a,
+                .max_luminance = hdr_a ? 1000.0f : 270.0f,
+                .sdr_white_level = hdr_a ? 200.0f : 80.0f,
+            },
+            monitor_a,
+        };
+    };
+
+    Common::DisplayHdrMonitor monitor{backend, sampler};
+    monitor.Update(sampler(win_a).first, monitor_a);
+    REQUIRE(monitor.Current().has_value());
+    CHECK_FALSE(monitor.Current()->hdr_enabled);
+
+    // Enabling auto-HDR switches monitor_a on and samples HDR into Current().
+    REQUIRE(monitor.AcquireAutoHdr(win_a, HdrMode::Auto, true, marker));
+    CHECK(hdr_a);
+    CHECK(monitor.HasPendingAutoHdr());
+    REQUIRE(monitor.Current().has_value());
+    CHECK(monitor.Current()->hdr_enabled);
+    CHECK(ResolveHdrOutput(monitor.Current(), HdrMode::Auto, 0, 0).enabled);
+
+    // Unchecking hdr_auto_switch_windows mid-session restores SDR AND immediately refreshes
+    // Current() to SDR so Vulkan swapchain selection falls back to SDR instead of staying HDR10.
+    const u64 gen_before_disable = monitor.Generation();
+    CHECK_FALSE(monitor.AcquireAutoHdr(win_a, HdrMode::Auto, false, marker));
+    CHECK_FALSE(hdr_a);
+    CHECK_FALSE(monitor.HasPendingAutoHdr());
+    REQUIRE(monitor.Current().has_value());
+    CHECK_FALSE(monitor.Current()->hdr_enabled);
+    CHECK(monitor.Generation() > gen_before_disable);
+    CHECK_FALSE(ResolveHdrOutput(monitor.Current(), HdrMode::Auto, 0, 0).enabled);
+
+    // Re-acquiring and calling ReleaseAutoHdr (as ChooseOutputFormat does when Vulkan surface has
+    // no HDR format) also restores SDR and updates Current() immediately.
+    REQUIRE(monitor.AcquireAutoHdr(win_a, HdrMode::Auto, true, marker));
+    REQUIRE(monitor.Current().has_value());
+    CHECK(monitor.Current()->hdr_enabled);
+    monitor.ReleaseAutoHdr();
+    CHECK_FALSE(hdr_a);
+    CHECK_FALSE(monitor.HasPendingAutoHdr());
+    REQUIRE(monitor.Current().has_value());
+    CHECK_FALSE(monitor.Current()->hdr_enabled);
+}
+
+TEST_CASE("Crash-filter TryRelease restores SDR lock-free without touching marker filesystem",
+          "[common][display_hdr]") {
+    const Tests::TempDir temp_dir{"hdr_crash_try_release"};
+    const auto marker = temp_dir / "hdr_restore_state.txt";
+    const DisplayHdrTarget monitor_a{0xABCD1234U, -7, 99U, R"(\\?\DISPLAY#CRASH_A)"};
+    void* const win_a = reinterpret_cast<void*>(1);
+    bool hdr_a = false;
+
+    struct CrashCtx {
+        bool fail_crash_restore{false};
+        int calls{0};
+        u32 last_luid_low{0};
+        s32 last_luid_high{0};
+        u32 last_target_id{0};
+        bool* hdr_flag{nullptr};
+    } crash_ctx{.hdr_flag = &hdr_a};
+
+    const auto crash_callback = [](u32 low, s32 high, u32 id, void* raw) noexcept -> bool {
+        auto* ctx = static_cast<CrashCtx*>(raw);
+        ++ctx->calls;
+        ctx->last_luid_low = low;
+        ctx->last_luid_high = high;
+        ctx->last_target_id = id;
+        if (ctx->fail_crash_restore) {
+            return false;
+        }
+        *ctx->hdr_flag = false;
+        return true;
+    };
+
+    WindowsHdrSwitchController* controller_ptr = nullptr;
+
+    DisplayHdrSwitchBackend backend{
+        .resolve_target = [&](void*) -> std::optional<DisplayHdrTarget> { return monitor_a; },
+        .enumerate_targets = [&]() -> std::vector<DisplayHdrTarget> { return {monitor_a}; },
+        .query_state = [&](const DisplayHdrTarget&) -> std::optional<DisplayHdrCapability> {
+            return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_a};
+        },
+        .set_state = [&](const DisplayHdrTarget&, bool enable) {
+            hdr_a = enable;
+            return true;
+        },
+        .current_process_identity = []() -> std::pair<u64, u64> { return {5555U, 6666U}; },
+        .is_process_alive = [](u64, u64) { return false; },
+        .crash_set_sdr = crash_callback,
+        .crash_user_data = &crash_ctx,
+    };
+
+    // Disarmed TryRelease is a no-op.
+    WindowsHdrSwitchController controller{backend};
+    controller_ptr = &controller;
+    CHECK_FALSE(controller.TryRelease());
+    CHECK(crash_ctx.calls == 0);
+
+    REQUIRE(controller.Acquire(win_a, HdrMode::Auto, true, marker));
+    REQUIRE(hdr_a);
+
+    // Failed crash_set_sdr re-arms so a follow-up console/exception handler can still retry.
+    crash_ctx.fail_crash_restore = true;
+    CHECK_FALSE(controller.TryRelease());
+    CHECK(crash_ctx.calls == 1);
+    CHECK(hdr_a);
+
+    // Succeeding TryRelease restores SDR via the POD snapshot ONLY and leaves the marker intact on
+    // disk (zero filesystem / iostream / heap operations inside SetUnhandledExceptionFilter).
+    crash_ctx.fail_crash_restore = false;
+    REQUIRE(controller.TryRelease());
+    CHECK(crash_ctx.calls == 2);
+    CHECK(crash_ctx.last_luid_low == monitor_a.adapter_luid_low);
+    CHECK(crash_ctx.last_luid_high == monitor_a.adapter_luid_high);
+    CHECK(crash_ctx.last_target_id == monitor_a.target_id);
+    CHECK_FALSE(hdr_a);
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status == HdrRestoreMarkerStatus::Valid);
+
+    // Second TryRelease is disarmed (idempotent).
+    CHECK_FALSE(controller.TryRelease());
+    CHECK(crash_ctx.calls == 2);
+
+    // Simulate next launch after crash: RecoverPendingRestore sees monitor already in SDR and
+    // cleans up the leftover marker (and lock file) without extra set_state calls.
+    CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status ==
+          HdrRestoreMarkerStatus::MissingOrCompleted);
+    std::filesystem::path lock_path = marker;
+    lock_path += ".lock";
+    CHECK_FALSE(std::filesystem::exists(lock_path));
+
+    // Also verify TryRelease works without deadlocking even when controller.mutex is already held
+    // on the crashing thread (e.g. an unhandled exception firing mid-Release).
+    DisplayHdrSwitchBackend reentrant_backend = backend;
+    bool simulated_crash_fired = false;
+    reentrant_backend.set_state = [&](const DisplayHdrTarget&, bool enable) {
+        if (enable) {
+            hdr_a = true;
+            return true;
+        }
+        // Simulate crash filter firing while Release() holds controller.mutex!
+        simulated_crash_fired = true;
+        REQUIRE(controller_ptr != nullptr);
+        REQUIRE(controller_ptr->TryRelease());
+        return true;
+    };
+    WindowsHdrSwitchController crash_under_lock{reentrant_backend};
+    controller_ptr = &crash_under_lock;
+    REQUIRE(crash_under_lock.Acquire(win_a, HdrMode::Auto, true, marker));
+    REQUIRE(hdr_a);
+    REQUIRE(crash_under_lock.Release());
+    CHECK(simulated_crash_fired);
+    CHECK_FALSE(hdr_a);
+}
+
+TEST_CASE("RecoverPendingRestore does not pre-create ConfigDir or .lock on a clean first run",
+          "[common][display_hdr]") {
+    const Tests::TempDir temp_dir{"hdr_clean_first_run"};
+    const auto fresh_config_dir = temp_dir / "lichii" / "config";
+    const auto marker = fresh_config_dir / "hdr_restore_state.txt";
+    auto lock_file = marker;
+    lock_file += ".lock";
+
+    REQUIRE_FALSE(std::filesystem::exists(temp_dir / "lichii"));
+
+    const DisplayHdrSwitchBackend backend = Common::NativeDisplayHdrSwitchBackend();
+    CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK_FALSE(std::filesystem::exists(fresh_config_dir));
+    CHECK_FALSE(std::filesystem::exists(temp_dir / "lichii"));
+    CHECK_FALSE(std::filesystem::exists(lock_file));
+
+    // Even when ConfigDir already exists without a pending marker, no .lock file is created.
+    std::filesystem::create_directories(fresh_config_dir);
+    CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK_FALSE(std::filesystem::exists(lock_file));
+}
+
+TEST_CASE("Pre-boot ERROR_ACCESS_DENIED PID reuse is treated as dead while current-boot access "
+          "denied stays protected",
+          "[common][display_hdr]") {
+    // 2026-12-21 wall-clock FILETIME (~134,424,000,000,000,000) with 10 minutes uptime.
+    constexpr u64 now_ft = 134424000000000000ULL;
+    constexpr u64 uptime_ms = 10ULL * 60ULL * 1000ULL;
+    const u64 boot_ft = Common::EstimateSystemBootFileTime(now_ft, uptime_ms);
+    REQUIRE(boot_ft == now_ft - uptime_ms * 10000ULL);
+
+    // Pre-boot owner_start_time: PID was reused by a protected process after reboot -> dead!
+    CHECK_FALSE(Common::IsOwnerAliveOnAccessDenied(boot_ft - 1ULL, boot_ft));
+    // Post-boot owner_start_time: could be a live elevated Lichii session -> alive!
+    CHECK(Common::IsOwnerAliveOnAccessDenied(boot_ft, boot_ft));
+    CHECK(Common::IsOwnerAliveOnAccessDenied(boot_ft + 50000ULL, boot_ft));
+    // Legacy/unknown start_time (0): conservatively treated as alive.
+    CHECK(Common::IsOwnerAliveOnAccessDenied(0ULL, boot_ft));
+
+    // Verify end-to-end through RecoverPendingRestore with an access-denied liveness check.
+    const Tests::TempDir temp_dir{"hdr_access_denied_reboot"};
+    const auto marker = temp_dir / "hdr_restore_state.txt";
+    const DisplayHdrTarget monitor_a{0x1234U, 0, 10U, R"(\\?\DISPLAY#MON_A)"};
+    bool hdr_a = true;
+
+    DisplayHdrSwitchBackend backend{
+        .resolve_target = {},
+        .enumerate_targets = [&]() -> std::vector<DisplayHdrTarget> { return {monitor_a}; },
+        .query_state = [&](const DisplayHdrTarget&) -> std::optional<DisplayHdrCapability> {
+            return DisplayHdrCapability{.hdr_supported = true, .hdr_enabled = hdr_a};
+        },
+        .set_state = [&](const DisplayHdrTarget&, bool enable) {
+            hdr_a = enable;
+            return true;
+        },
+        .current_process_identity = {},
+        .is_process_alive = [&](u64, u64 start_time) {
+            // Simulate OpenProcess failing with ERROR_ACCESS_DENIED on reused PID 704.
+            return Common::IsOwnerAliveOnAccessDenied(start_time, boot_ft);
+        },
+    };
+
+    // Current-boot elevated owner is respected.
+    REQUIRE(Common::WriteHdrRestoreMarker(
+        marker,
+        HdrRestoreRecord{.target = monitor_a, .owner_pid = 704U, .owner_start_time = boot_ft + 10U}));
+    CHECK_FALSE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK(hdr_a);
+
+    // Pre-boot owner whose PID 704 was reused by an elevated service after reboot is recovered!
+    REQUIRE(Common::WriteHdrRestoreMarker(
+        marker,
+        HdrRestoreRecord{.target = monitor_a, .owner_pid = 704U, .owner_start_time = boot_ft - 10U}));
+    REQUIRE(WindowsHdrSwitchController::RecoverPendingRestore(marker, backend));
+    CHECK_FALSE(hdr_a);
+    CHECK(Common::ReadHdrRestoreMarkerState(marker).status ==
+          HdrRestoreMarkerStatus::MissingOrCompleted);
+
+#ifdef _WIN32
+    const auto native = Common::NativeDisplayHdrSwitchBackend();
+    const auto [self_pid, self_start] = native.current_process_identity();
+    CHECK(native.is_process_alive(self_pid, self_start));
+    CHECK_FALSE(native.is_process_alive(self_pid, 1ULL));
+    // System PID 4 with pre-boot timestamp (1 = 1601-01-01) must report dead regardless of whether
+    // OpenProcess returns ERROR_ACCESS_DENIED or succeeds.
+    CHECK_FALSE(native.is_process_alive(4ULL, 1ULL));
+#endif
 }
