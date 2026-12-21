@@ -1,25 +1,40 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstddef>
 #include <filesystem>
+#include <mutex>
 #include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
+#include <nlohmann/json.hpp>
 
 #include "common/fs/file.h"
 #include "common/fs/fs_types.h"
 #include "common/fs/fs_util.h"
 #include "common/save_vault.h"
 #include "common/scope_exit.h"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -142,9 +157,10 @@ TEST_CASE("SaveVault suppresses duplicate tree_hash, throttles AutoCommit, and g
                                        SaveVault::Trigger::AutoCommit)
                  .has_value());
 
-    // Empty dir (or containing only ignored journal/tmp files) is skipped on AutoCommit.
+    // Empty dir (or containing only ignored journal/tmp/.yuzu_save_size files) is skipped on AutoCommit.
     fs::create_directories(live);
     WriteBinaryFile(live / ".lichii_save_journal", "journal-state");
+    WriteBinaryFile(live / ".yuzu_save_size", std::string(16, '\0'));
     WriteBinaryFile(live / "pending.tmp", "partial-write");
     REQUIRE(!SaveVault::CreateSnapshot(vault, TestTitleId, TestScope, live,
                                        SaveVault::Trigger::AutoCommit)
@@ -627,7 +643,7 @@ TEST_CASE("SaveVault AutoCommit repairs unreadable matching snapshot instead of 
     CHECK(ReadBinaryFile(verify_dir / "save.bin") == "same-content");
 }
 
-TEST_CASE("SaveVault rejects captures overlapping live mutations or tree drift",
+TEST_CASE("SaveVault coordinates concurrent live writers without sharing violations or torn snapshots",
           "[common][save_vault]") {
     TempDirGuard tmp;
     const fs::path vault = tmp.root / "vault";
@@ -635,39 +651,138 @@ TEST_CASE("SaveVault rejects captures overlapping live mutations or tree drift",
 
     WriteBinaryFile(live / "a.bin", "A0");
     WriteBinaryFile(live / "b.bin", "B0");
-    const auto base = SaveVault::CreateSnapshot(
-        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "base",
-        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
-    REQUIRE(base.has_value());
 
-    // Simulate a concurrent mutation between Pass 1 (cached A0) and Pass 2 verification.
-    {
-        bool hook_ran = false;
-        SaveVault::Detail::SetPreVerifyHookForTest([&] {
-            hook_ran = true;
-            WriteBinaryFile(live / "a.bin", "A1");
-            WriteBinaryFile(live / "b.bin", "B1");
-        });
-        SCOPE_EXIT {
-            SaveVault::Detail::SetPreVerifyHookForTest({});
-        };
-        const auto torn = SaveVault::CreateSnapshot(
-            vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "torn",
-            SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
-        CHECK(hook_ran);
-        CHECK_FALSE(torn.has_value());
-    }
-    REQUIRE(SaveVault::ListSnapshots(vault, TestTitleId, TestScope).size() == 1);
-
-    // Active WriteEpoch overlap also rejects capture even if files end up identical (ABA).
+    // Same-thread active ScopedWriteEpoch rejects capture immediately without self-deadlock.
     {
         const SaveVault::ScopedWriteEpoch active_write{SaveVault::GetWriteEpoch(live)};
         const auto overlapped = SaveVault::CreateSnapshot(
             vault, TestTitleId, TestScope, live, SaveVault::Trigger::AutoCommit, {},
             SaveVault::SnapshotOptions{.min_auto_interval_ms = 0,
-                                       .now_ms_override = BaseEpochMs + 2'000});
+                                       .now_ms_override = BaseEpochMs});
         CHECK_FALSE(overlapped.has_value());
     }
+
+    // Concurrent writer thread waits for the fast live-read phase, then deletes & renames live
+    // files on Windows WHILE the snapshot thread is still in post-read ZSTD/manifest phase!
+    std::mutex sync_mu;
+    std::condition_variable sync_cv;
+    bool in_live_read = false;
+    bool release_live_read = false;
+    bool writer_entered_critical = false;
+    bool writer_finished = false;
+    bool writer_saw_live_read_still_holding = false;
+
+    SaveVault::Detail::SetLiveReadHookForTest([&] {
+        {
+            std::scoped_lock lk{sync_mu};
+            in_live_read = true;
+        }
+        sync_cv.notify_all();
+        // Hold the live-dir shared lock briefly so the writer thread contends on ScopedWriteEpoch.
+        std::this_thread::sleep_for(std::chrono::milliseconds{40});
+        {
+            std::scoped_lock lk{sync_mu};
+            writer_saw_live_read_still_holding = !writer_entered_critical;
+            release_live_read = true;
+        }
+        sync_cv.notify_all();
+    });
+
+    SaveVault::Detail::SetPreVerifyHookForTest([&] {
+        // At this point live_mutex MUST already be released, so the writer thread can complete its
+        // Windows DeleteFile + RenameFile while we are still inside CreateSnapshot!
+        std::unique_lock lk{sync_mu};
+        const bool ok = sync_cv.wait_for(lk, std::chrono::seconds{5}, [&] { return writer_finished; });
+        CHECK(ok);
+    });
+
+    SCOPE_EXIT {
+        SaveVault::Detail::SetLiveReadHookForTest({});
+        SaveVault::Detail::SetPreVerifyHookForTest({});
+    };
+
+    std::error_code writer_del_a_ec;
+    std::error_code writer_ren_a_ec;
+    std::error_code writer_del_b_ec;
+    std::error_code writer_ren_b_ec;
+
+    std::jthread writer([&] {
+        {
+            std::unique_lock lk{sync_mu};
+            sync_cv.wait(lk, [&] { return in_live_read; });
+        }
+        {
+            const SaveVault::ScopedWriteEpoch guard{SaveVault::GetWriteEpoch(live)};
+            {
+                std::scoped_lock lk{sync_mu};
+                writer_entered_critical = release_live_read;
+            }
+            WriteBinaryFile(live / "a.bin.next", "A1-updated");
+            WriteBinaryFile(live / "b.bin.next", "B1-updated");
+            fs::remove(live / "a.bin", writer_del_a_ec);
+            fs::rename(live / "a.bin.next", live / "a.bin", writer_ren_a_ec);
+            fs::remove(live / "b.bin", writer_del_b_ec);
+            fs::rename(live / "b.bin.next", live / "b.bin", writer_ren_b_ec);
+        }
+        {
+            std::scoped_lock lk{sync_mu};
+            writer_finished = true;
+        }
+        sync_cv.notify_all();
+    });
+
+    const auto captured = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "consistent-v0",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    writer.join();
+
+    CHECK(writer_saw_live_read_still_holding);
+    CHECK(writer_entered_critical);
+    CHECK(!writer_del_a_ec);
+    CHECK(!writer_ren_a_ec);
+    CHECK(!writer_del_b_ec);
+    CHECK(!writer_ren_b_ec);
+    REQUIRE(captured.has_value());
+    CHECK(ReadBinaryFile(live / "a.bin") == "A1-updated");
+    CHECK(ReadBinaryFile(live / "b.bin") == "B1-updated");
+
+    // Verify captured snapshot has exact consistent pre-write (A0, B0) state with zero tearing.
+    const fs::path verify_dir = tmp.root / "verify_v0";
+    const auto restored =
+        SaveVault::RestoreSnapshot(vault, TestTitleId, TestScope, captured->id, verify_dir);
+    REQUIRE(restored.success);
+    CHECK(ReadBinaryFile(verify_dir / "a.bin") == "A0");
+    CHECK(ReadBinaryFile(verify_dir / "b.bin") == "B0");
+
+#ifdef _WIN32
+    // Canonical registry keys: mixed drive/path casing, forward slashes, trailing slashes, and 8.3
+    // short paths must resolve to the exact same WriteEpoch instance.
+    std::wstring upper_w = live.native();
+    std::wstring lower_w = live.native();
+    for (wchar_t& ch : upper_w) {
+        if (ch >= L'a' && ch <= L'z') {
+            ch = static_cast<wchar_t>(ch - L'a' + L'A');
+        }
+    }
+    for (wchar_t& ch : lower_w) {
+        if (ch >= L'A' && ch <= L'Z') {
+            ch = static_cast<wchar_t>(ch - L'A' + L'a');
+        } else if (ch == L'\\') {
+            ch = L'/';
+        }
+    }
+    lower_w.push_back(L'/');
+    CHECK(SaveVault::GetWriteEpoch(fs::path{upper_w}) ==
+          SaveVault::GetWriteEpoch(fs::path{lower_w}));
+
+    std::array<wchar_t, MAX_PATH> short_buf{};
+    const DWORD short_len =
+        GetShortPathNameW(live.c_str(), short_buf.data(), static_cast<DWORD>(short_buf.size()));
+    if (short_len > 0 && short_len < short_buf.size()) {
+        CHECK(SaveVault::GetWriteEpoch(fs::path{std::wstring_view{short_buf.data(), short_len}}) ==
+              SaveVault::GetWriteEpoch(live));
+    }
+#endif
 }
 
 TEST_CASE("SaveVault retains newly created snapshot on clock rollback and returns nullopt for zero cap",
@@ -800,4 +915,229 @@ TEST_CASE("SaveVault WaitForPendingSnapshots honors bounded timeout", "[common][
     }
     CHECK(SaveVault::WaitForPendingSnapshots(std::chrono::milliseconds{5'000}));
     CHECK(SaveVault::ListSnapshots(vault, TestTitleId, TestScope).size() == 1);
+}
+
+TEST_CASE("SaveVault rejects tampered manifest tree_hash, oversized file entries, and path traversal",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "slot.sav", "v1-data");
+    const auto v1 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "v1",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(v1.has_value());
+
+    WriteBinaryFile(live / "slot.sav", "v2-live-important");
+    const auto v2 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "v2",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(v2.has_value());
+
+    const fs::path scope_dir = SaveVault::ScopeDir(vault, TestTitleId, TestScope);
+    const fs::path v1_manifest_path =
+        scope_dir / "manifests" / Common::FS::ToU8String(v1->id + ".json");
+    const std::string original_json_str = ReadBinaryFile(v1_manifest_path);
+
+    // 1. Forged tree_hash (attempting to match v2's tree_hash so RestoreSnapshot skips PreRestore).
+    {
+        auto forged = nlohmann::json::parse(original_json_str);
+        forged["tree_hash"] = v2->tree_hash;
+        WriteBinaryFile(v1_manifest_path, forged.dump(2));
+
+        const auto res = SaveVault::RestoreSnapshot(vault, TestTitleId, TestScope, v1->id, live);
+        CHECK_FALSE(res.success);
+        CHECK(ReadBinaryFile(live / "slot.sav") == "v2-live-important");
+        CHECK_FALSE(
+            SaveVault::DiffSnapshotAgainstLive(vault, TestTitleId, TestScope, v1->id, live)
+                .has_value());
+    }
+
+    // 2. Oversized file size (> 512 MiB) attempting ZSTD OOM allocation.
+    {
+        auto oversized = nlohmann::json::parse(original_json_str);
+        constexpr u64 huge_size = 1024ULL * 1024ULL * 1024ULL; // 1 GiB (> 512 MiB per-file cap)
+        oversized["files"][0]["size"] = huge_size;
+        oversized["total_bytes"] = huge_size;
+        WriteBinaryFile(v1_manifest_path, oversized.dump(2));
+
+        const auto res = SaveVault::RestoreSnapshot(vault, TestTitleId, TestScope, v1->id, live);
+        CHECK_FALSE(res.success);
+        CHECK(ReadBinaryFile(live / "slot.sav") == "v2-live-important");
+    }
+
+    // 3. Mismatched total_bytes / file_count or unsafe empty_dirs traversal.
+    {
+        auto traversal = nlohmann::json::parse(original_json_str);
+        traversal["empty_dirs"] = nlohmann::json::array({"../escape"});
+        WriteBinaryFile(v1_manifest_path, traversal.dump(2));
+
+        const auto res = SaveVault::RestoreSnapshot(vault, TestTitleId, TestScope, v1->id, live);
+        CHECK_FALSE(res.success);
+    }
+
+    // Restore original manifest and confirm valid manifest still restores cleanly.
+    WriteBinaryFile(v1_manifest_path, original_json_str);
+    WriteBinaryFile(live / "slot.sav", "v3-unbacked-up");
+    const auto valid_res = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, v1->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 2'000});
+    REQUIRE(valid_res.success);
+    REQUIRE(valid_res.pre_restore_snapshot.has_value());
+    CHECK(ReadBinaryFile(live / "slot.sav") == "v1-data");
+}
+
+TEST_CASE("SaveVault snapshots and restores empty guest subdirectories while keeping legacy compat",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    WriteBinaryFile(live / "slot1/progress.sav", "chapter-3");
+    std::error_code ec;
+    fs::create_directories(live / "empty_top", ec);
+    REQUIRE(!ec);
+    fs::create_directories(live / "profiles/slot2/empty_leaf", ec);
+    REQUIRE(!ec);
+
+    const auto snap1 = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "with-empty-dirs",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(snap1.has_value());
+    CHECK(snap1->file_count == 1);
+    REQUIRE(snap1->empty_dirs.size() == 2);
+    CHECK(snap1->empty_dirs[0] == "empty_top");
+    CHECK(snap1->empty_dirs[1] == "profiles/slot2/empty_leaf");
+
+    // Mutate directory layout: remove empty_top & profiles, add a different empty dir & new file.
+    fs::remove_all(live / "empty_top", ec);
+    fs::remove_all(live / "profiles", ec);
+    fs::create_directories(live / "later_empty", ec);
+    REQUIRE(!ec);
+
+    const auto res = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, snap1->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(res.success);
+    REQUIRE(res.pre_restore_snapshot.has_value());
+    CHECK(fs::is_directory(live / "empty_top"));
+    CHECK(fs::is_directory(live / "profiles/slot2/empty_leaf"));
+    CHECK_FALSE(fs::exists(live / "later_empty"));
+    CHECK(ReadBinaryFile(live / "slot1/progress.sav") == "chapter-3");
+
+    // Undo restores later_empty and removes empty_top!
+    const auto undo = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, res.pre_restore_snapshot->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 2'000});
+    REQUIRE(undo.success);
+    CHECK(fs::is_directory(live / "later_empty"));
+    CHECK_FALSE(fs::exists(live / "empty_top"));
+}
+
+TEST_CASE("SaveVault excludes .yuzu_save_size from snapshots and preserves quota across restore",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path live = tmp.root / "live";
+
+    auto write_quota = [](const fs::path& dir, u64 normal_bytes, u64 journal_bytes) {
+        std::array<char, 16> raw{};
+        for (int i = 0; i < 8; ++i) {
+            raw[static_cast<std::size_t>(i)] =
+                static_cast<char>((normal_bytes >> (i * 8)) & 0xFFU);
+            raw[static_cast<std::size_t>(8 + i)] =
+                static_cast<char>((journal_bytes >> (i * 8)) & 0xFFU);
+        }
+        WriteBinaryFile(dir / ".yuzu_save_size", std::string_view{raw.data(), raw.size()});
+    };
+    auto read_quota = [](const fs::path& dir) -> std::pair<u64, u64> {
+        const std::string raw = ReadBinaryFile(dir / ".yuzu_save_size");
+        REQUIRE(raw.size() == 16);
+        u64 normal_bytes = 0;
+        u64 journal_bytes = 0;
+        for (int i = 0; i < 8; ++i) {
+            normal_bytes |=
+                static_cast<u64>(static_cast<unsigned char>(raw[static_cast<std::size_t>(i)]))
+                << (i * 8);
+            journal_bytes |=
+                static_cast<u64>(static_cast<unsigned char>(raw[static_cast<std::size_t>(8 + i)]))
+                << (i * 8);
+        }
+        return {normal_bytes, journal_bytes};
+    };
+
+    write_quota(live, 0x100000ULL, 0x40000ULL);
+    WriteBinaryFile(live / "game.sav", "0123456789ABCDEF"); // 16 bytes
+
+    const auto snap = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "quota-test",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(snap.has_value());
+    CHECK(snap->file_count == 1);
+    CHECK(snap->total_bytes == 16);
+    CHECK(snap->files.front().rel_path == "game.sav");
+
+    // Shrink live quota below 16 bytes (e.g. 4 bytes) and mutate save; restore must bump normal
+    // quota to >= 16 while preserving journal quota and NOT flagging .yuzu_save_size as recovery.
+    write_quota(live, 4ULL, 0x40000ULL);
+    WriteBinaryFile(live / "game.sav", "tiny");
+    const auto res_bump = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, snap->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(res_bump.success);
+    CHECK_FALSE(res_bump.recovery_dir.has_value());
+    REQUIRE(fs::exists(live / ".yuzu_save_size"));
+    const auto [bumped_normal, bumped_journal] = read_quota(live);
+    CHECK(bumped_normal == 16ULL);
+    CHECK(bumped_journal == 0x40000ULL);
+
+    // Larger existing quota (0x200000) is preserved untouched across restore.
+    write_quota(live, 0x200000ULL, 0x80000ULL);
+    WriteBinaryFile(live / "game.sav", "changed-again");
+    const auto res_keep = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, snap->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 2'000});
+    REQUIRE(res_keep.success);
+    const auto [kept_normal, kept_journal] = read_quota(live);
+    CHECK(kept_normal == 0x200000ULL);
+    CHECK(kept_journal == 0x80000ULL);
+}
+
+TEST_CASE("SaveVault cleans stale sibling .lichii_save_journal entries on restore while preserving .no_journal",
+          "[common][save_vault]") {
+    TempDirGuard tmp;
+    const fs::path vault = tmp.root / "vault";
+    const fs::path parent = tmp.root / "nand_user_save";
+    const fs::path live = parent / "01007EF00011E000";
+    const fs::path journal = parent / ".lichii_save_journal";
+
+    WriteBinaryFile(live / "slot.sav", "clean-state");
+    const auto snap = SaveVault::CreateSnapshot(
+        vault, TestTitleId, TestScope, live, SaveVault::Trigger::Manual, "clean",
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs});
+    REQUIRE(snap.has_value());
+
+    WriteBinaryFile(live / "slot.sav", "dirty-live-state");
+    WriteBinaryFile(journal / "01007EF00011E000.committing", "1");
+    WriteBinaryFile(journal / "01007EF00011E000.prev" / "slot.sav", "stale-prev");
+    WriteBinaryFile(journal / "01007EF00011E000.work" / "slot.sav", "stale-work");
+    WriteBinaryFile(journal / "01007EF00011E000.stage_tmp" / "slot.sav", "stale-stage");
+    WriteBinaryFile(journal / "01007EF00011E000.prev_sync_pending", "1");
+    WriteBinaryFile(journal / "01007EF00011E000.no_journal", "keep");
+    WriteBinaryFile(journal / "0100000000010000.committing", "other-title-keep");
+
+    const auto res = SaveVault::RestoreSnapshot(
+        vault, TestTitleId, TestScope, snap->id, live,
+        SaveVault::SnapshotOptions{.now_ms_override = BaseEpochMs + 1'000});
+    REQUIRE(res.success);
+    CHECK(ReadBinaryFile(live / "slot.sav") == "clean-state");
+
+    CHECK_FALSE(fs::exists(journal / "01007EF00011E000.committing"));
+    CHECK_FALSE(fs::exists(journal / "01007EF00011E000.prev"));
+    CHECK_FALSE(fs::exists(journal / "01007EF00011E000.work"));
+    CHECK_FALSE(fs::exists(journal / "01007EF00011E000.stage_tmp"));
+    CHECK_FALSE(fs::exists(journal / "01007EF00011E000.prev_sync_pending"));
+    CHECK(fs::exists(journal / "01007EF00011E000.no_journal"));
+    CHECK(fs::exists(journal / "0100000000010000.committing"));
 }

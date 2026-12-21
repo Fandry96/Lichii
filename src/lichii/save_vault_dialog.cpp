@@ -4,8 +4,12 @@
 #include "lichii/save_vault_dialog.h"
 
 #include <algorithm>
+#include <cctype>
 #include <filesystem>
+#include <mutex>
+#include <shared_mutex>
 #include <system_error>
+#include <thread>
 
 #include <fmt/format.h>
 
@@ -38,6 +42,7 @@
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
+#include "qt_common/config/uisettings.h"
 
 namespace {
 
@@ -131,26 +136,66 @@ QString FormatDiffSummary(const std::optional<SaveVault::DiffSummary>& diff) {
         parts << SaveVaultDialog::tr("-%1 removed").arg(diff->removed);
     }
     QString delta_text;
-    if (diff->bytes_delta > 0) {
-        delta_text = QStringLiteral(" (+%1)").arg(FormatBytes(static_cast<u64>(diff->bytes_delta)));
-    } else if (diff->bytes_delta < 0) {
-        const u64 abs_delta = static_cast<u64>(-diff->bytes_delta);
-        delta_text = QStringLiteral(" (-%1)").arg(FormatBytes(abs_delta));
+    if (diff->bytes_delta_abs > 0) {
+        const QString sign =
+            diff->bytes_delta_negative ? QStringLiteral("-") : QStringLiteral("+");
+        delta_text = QStringLiteral(" (%1%2)").arg(sign, FormatBytes(diff->bytes_delta_abs));
+    } else if (diff->bytes_delta != 0) {
+        const bool negative = diff->bytes_delta < 0;
+        const u64 abs_delta = negative ? (0ULL - static_cast<u64>(diff->bytes_delta))
+                                       : static_cast<u64>(diff->bytes_delta);
+        const QString sign = negative ? QStringLiteral("-") : QStringLiteral("+");
+        delta_text = QStringLiteral(" (%1%2)").arg(sign, FormatBytes(abs_delta));
     }
     return SaveVaultDialog::tr("Live vs snapshot: %1%2")
         .arg(parts.join(QStringLiteral(", ")), delta_text);
 }
 
-std::pair<u64, u64> CountLiveSaveFiles(const std::filesystem::path& live_dir) {
-    std::error_code ec;
-    if (live_dir.empty() || !std::filesystem::exists(live_dir, ec) ||
-        !std::filesystem::is_directory(live_dir, ec)) {
-        return {0, 0};
-    }
-    u64 count = 0;
+struct LiveSaveStats {
+    u64 files = 0;
     u64 bytes = 0;
-    for (std::filesystem::recursive_directory_iterator it(live_dir, ec), end; it != end && !ec;
-         it.increment(ec)) {
+    u64 dirs = 0;
+};
+
+bool EndsWithTmpCaseInsensitive(std::string_view fname) {
+    if (fname.size() < 4) {
+        return false;
+    }
+    const std::string_view tail = fname.substr(fname.size() - 4);
+    return tail[0] == '.' &&
+           std::tolower(static_cast<unsigned char>(tail[1])) == 't' &&
+           std::tolower(static_cast<unsigned char>(tail[2])) == 'm' &&
+           std::tolower(static_cast<unsigned char>(tail[3])) == 'p';
+}
+
+LiveSaveStats CountLiveSaveFiles(const std::filesystem::path& live_dir) {
+    if (live_dir.empty()) {
+        return {};
+    }
+    const auto write_epoch = SaveVault::GetWriteEpoch(live_dir);
+    if (write_epoch != nullptr &&
+        write_epoch->writer_thread.load(std::memory_order_acquire) ==
+            std::this_thread::get_id()) {
+        return {};
+    }
+    std::shared_lock<std::shared_mutex> live_lk;
+    if (write_epoch != nullptr) {
+        live_lk = std::shared_lock<std::shared_mutex>{write_epoch->live_mutex};
+    }
+
+    std::error_code exists_ec;
+    if (!std::filesystem::exists(live_dir, exists_ec) || exists_ec) {
+        return {};
+    }
+    std::error_code dir_check_ec;
+    if (!std::filesystem::is_directory(live_dir, dir_check_ec) || dir_check_ec) {
+        return {};
+    }
+
+    LiveSaveStats stats;
+    std::error_code iter_ec;
+    for (std::filesystem::recursive_directory_iterator it(live_dir, iter_ec), end;
+         it != end && !iter_ec; it.increment(iter_ec)) {
         const auto rel = it->path().lexically_relative(live_dir);
         bool skip = false;
         for (const auto& part : rel) {
@@ -161,25 +206,36 @@ std::pair<u64, u64> CountLiveSaveFiles(const std::filesystem::path& live_dir) {
             }
         }
         if (skip) {
-            if (it->is_directory(ec)) {
+            std::error_code skip_dir_ec;
+            if (it->is_directory(skip_dir_ec)) {
                 it.disable_recursion_pending();
             }
             continue;
         }
         const std::string fname = Common::FS::PathToUTF8String(rel.filename());
-        if (fname.ends_with(".tmp") || fname.ends_with(".TMP")) {
+        if (fname == ".yuzu_save_size" || EndsWithTmpCaseInsensitive(fname)) {
             continue;
         }
-        if (it->is_symlink(ec) || !it->is_regular_file(ec)) {
+        std::error_code status_ec;
+        const auto st = it->symlink_status(status_ec);
+        if (status_ec || std::filesystem::is_symlink(st)) {
             continue;
         }
-        const auto sz = it->file_size(ec);
-        if (!ec) {
-            ++count;
-            bytes += static_cast<u64>(sz);
+        if (std::filesystem::is_directory(st)) {
+            ++stats.dirs;
+            continue;
+        }
+        if (!std::filesystem::is_regular_file(st)) {
+            continue;
+        }
+        std::error_code sz_ec;
+        const auto sz = it->file_size(sz_ec);
+        if (!sz_ec) {
+            ++stats.files;
+            stats.bytes += static_cast<u64>(sz);
         }
     }
-    return {count, bytes};
+    return stats;
 }
 
 } // namespace
@@ -235,6 +291,17 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
             &SaveVaultDialog::CreateManualSnapshot);
     top_row->addWidget(snapshot_button);
     layout->addLayout(top_row);
+
+    auto_snapshot_check = new QCheckBox(tr("Automatic snapshots on save"), this);
+    auto_snapshot_check->setChecked(Settings::values.enable_save_vault.GetValue());
+    auto_snapshot_check->setToolTip(
+        tr("Automatically record compressed save snapshots in the background when games commit "
+           "saves (throttled to 30 seconds)."));
+    connect(auto_snapshot_check, &QCheckBox::toggled, this, [](bool checked) {
+        Settings::values.enable_save_vault.SetValue(checked);
+        UISettings::values.configuration_applied = true;
+    });
+    layout->addWidget(auto_snapshot_check);
 
     auto* info_label = MakeText(
         tr("Auto-snapshots record newly committed saves in the background (when enabled, throttled "
@@ -420,12 +487,13 @@ void SaveVaultDialog::RefreshSnapshots() {
         return;
     }
 
-    const auto [live_files, live_bytes] = CountLiveSaveFiles(scope->live_save_dir);
-    if (live_files == 0) {
+    const auto live_stats = CountLiveSaveFiles(scope->live_save_dir);
+    if (live_stats.files == 0 && live_stats.dirs == 0) {
         live_summary->setText(tr("Live save: empty"));
     } else {
-        live_summary->setText(tr("Live save: %n file(s)", nullptr, static_cast<int>(live_files)) +
-                              QStringLiteral(" · ") + FormatBytes(live_bytes));
+        live_summary->setText(
+            tr("Live save: %n file(s)", nullptr, static_cast<int>(live_stats.files)) +
+            QStringLiteral(" · ") + FormatBytes(live_stats.bytes));
     }
 
     const auto snapshots = SaveVault::ListSnapshots(vault_root, title_id, scope->scope_id);
@@ -556,9 +624,8 @@ void SaveVaultDialog::CreateManualSnapshot() {
     if (scope == nullptr) {
         return;
     }
-    const auto [live_files, live_bytes] = CountLiveSaveFiles(scope->live_save_dir);
-    (void)live_bytes;
-    if (live_files == 0) {
+    const auto live_stats = CountLiveSaveFiles(scope->live_save_dir);
+    if (live_stats.files == 0 && live_stats.dirs == 0) {
         ShowNotice(tr("Cannot create snapshot: live save folder is empty or does not exist yet."),
                    false, true);
         return;
