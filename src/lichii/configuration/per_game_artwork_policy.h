@@ -10,14 +10,15 @@
 #include <QByteArray>
 #include <QImage>
 #include <QString>
-#include <QStringView>
 
 #include "common/common_types.h"
+#include "core/loader/loader.h"
 
 namespace PerGameArtworkPolicy {
 
-[[nodiscard]] inline bool IsArchiveIconSuffix(QStringView lower_suffix, bool nx_tools_enabled) {
-    return lower_suffix == u".nup" || (nx_tools_enabled && lower_suffix == u".nx");
+[[nodiscard]] inline constexpr bool ShouldUseControlMetadataFallbackIcon(
+    Loader::FileType file_type) noexcept {
+    return file_type != Loader::FileType::NUP && file_type != Loader::FileType::NX;
 }
 
 [[nodiscard]] inline constexpr bool IsArchiveIconFormat(bool is_nup, bool is_nx,

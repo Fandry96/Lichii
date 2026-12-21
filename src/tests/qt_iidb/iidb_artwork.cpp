@@ -767,19 +767,19 @@ void ArtworkTest::LocalSwitch2CustomIconRoundTrip() {
     const ScopedTestEdenDir test_dir;
     QVERIFY(test_dir.IsValid());
 
-    // 1. Archive format & suffix gates respect #ifdef LICHII_NX_TOOLS and ignore non-archive formats.
+    // 1. Archive format & control-metadata fallback icon gates respect #ifdef LICHII_NX_TOOLS and
+    //    preserve archive icons on NUP/NX over installed control metadata.
     QVERIFY(IsArchiveIconFormat(true, false, false));
     QVERIFY(IsArchiveIconFormat(true, false, true));
     QVERIFY(!IsArchiveIconFormat(false, true, false));
     QVERIFY(IsArchiveIconFormat(false, true, true));
     QVERIFY(!IsArchiveIconFormat(false, false, false));
     QVERIFY(!IsArchiveIconFormat(false, false, true));
-    QVERIFY(IsArchiveIconSuffix(u".nup", false));
-    QVERIFY(IsArchiveIconSuffix(u".nup", true));
-    QVERIFY(!IsArchiveIconSuffix(u".nx", false));
-    QVERIFY(IsArchiveIconSuffix(u".nx", true));
-    QVERIFY(!IsArchiveIconSuffix(u".nsp", true));
-    QVERIFY(!IsArchiveIconSuffix(u".xci", true));
+    QVERIFY(!ShouldUseControlMetadataFallbackIcon(Loader::FileType::NUP));
+    QVERIFY(!ShouldUseControlMetadataFallbackIcon(Loader::FileType::NX));
+    QVERIFY(ShouldUseControlMetadataFallbackIcon(Loader::FileType::NSP));
+    QVERIFY(ShouldUseControlMetadataFallbackIcon(Loader::FileType::XCI));
+    QVERIFY(ShouldUseControlMetadataFallbackIcon(Loader::FileType::NCA));
 
     // 2. Checkbox default and archive-vs-local routing.
     QVERIFY(!DefaultSaveIconLocally(true, false));

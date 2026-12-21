@@ -2078,7 +2078,9 @@ void ConfigurePerGame::LoadConfiguration() {
     remove_custom_icon = false;
 
     file_icon = QPixmap{};
-    if (!is_nup_file && control.second != nullptr) {
+    const auto file_type = loader != nullptr ? loader->GetFileType() : Loader::FileType::Unknown;
+    if (PerGameArtworkPolicy::ShouldUseControlMetadataFallbackIcon(file_type) &&
+        control.second != nullptr) {
         // A package's icon entry can claim far more than its NCA holds.
         const auto bytes = FileSys::ReadDeliveredBytes(*control.second, control.second->GetSize());
         file_icon.loadFromData(bytes.data(), static_cast<u32>(bytes.size()));

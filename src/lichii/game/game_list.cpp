@@ -45,6 +45,7 @@
 #include "core/file_sys/registered_cache.h"
 #include "core/loader/loader.h"
 #include "frontend_common/content_manager.h"
+#include "lichii/configuration/per_game_artwork_policy.h"
 #include "lichii/game/artwork_image.h"
 #include "lichii/game/carousel.h"
 #include "lichii/game/console_badge.h"
@@ -102,12 +103,12 @@ std::vector<u8> ReadFallbackIcon(const FileSys::VirtualFilesystem& vfs, Core::Sy
     if (loader->ReadIcon(icon) != Loader::ResultStatus::Success) {
         icon.clear();
     }
-    const auto file_type = loader->GetFileType();
-    if (icon.empty() && file_type != Loader::FileType::NUP && file_type != Loader::FileType::NX) {
+    if (icon.empty() &&
+        PerGameArtworkPolicy::ShouldUseControlMetadataFallbackIcon(loader->GetFileType())) {
         const FileSys::PatchManager patch{program_id, system.GetFileSystemController(),
                                           system.GetContentProvider()};
         if (const auto [nacp, icon_file] = patch.GetControlMetadata(); icon_file != nullptr) {
-            icon = icon_file->ReadAllBytes();
+            icon = FileSys::ReadDeliveredBytes(*icon_file, icon_file->GetSize());
         }
     }
     return icon;
