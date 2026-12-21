@@ -80,7 +80,7 @@ TEST_CASE("shaderFloat16 policy resolves Auto, On, Off, and env overrides",
     CHECK_FALSE(no_hw.workaround_bypassed);
     CHECK_FALSE(no_hw.disabled_by_override);
 
-    // Clean GPU keeps float16 in Auto and On, and disables it in Off.
+    // Clean GPU keeps guest and host float16 in Auto and On, and disables only guest float16 in Off.
     const auto clean_auto = ResolveShaderFloat16({.hw_float16 = true, .mode = ShaderFloat16Mode::Auto});
     CHECK(clean_auto.guest_float16);
     CHECK(clean_auto.host_float16);
@@ -89,11 +89,12 @@ TEST_CASE("shaderFloat16 policy resolves Auto, On, Off, and env overrides",
 
     const auto clean_off = ResolveShaderFloat16({.hw_float16 = true, .mode = ShaderFloat16Mode::Off});
     CHECK_FALSE(clean_off.guest_float16);
-    CHECK_FALSE(clean_off.host_float16);
+    CHECK(clean_off.host_float16);
     CHECK_FALSE(clean_off.workaround_bypassed);
     CHECK(clean_off.disabled_by_override);
 
-    // AMD / Intel Windows workarounds turn off both guest and host float16 in Auto, and enable in On.
+    // AMD / Intel Windows workarounds turn off both guest and host float16 in Auto and Off, and
+    // enable both in On.
     const auto amd_auto = ResolveShaderFloat16({
         .hw_float16 = true,
         .amd_driver_workaround = true,
@@ -102,6 +103,24 @@ TEST_CASE("shaderFloat16 policy resolves Auto, On, Off, and env overrides",
     CHECK_FALSE(amd_auto.guest_float16);
     CHECK_FALSE(amd_auto.host_float16);
     CHECK_FALSE(amd_auto.workaround_bypassed);
+
+    const auto amd_off = ResolveShaderFloat16({
+        .hw_float16 = true,
+        .amd_driver_workaround = true,
+        .mode = ShaderFloat16Mode::Off,
+    });
+    CHECK_FALSE(amd_off.guest_float16);
+    CHECK_FALSE(amd_off.host_float16);
+    CHECK(amd_off.disabled_by_override);
+
+    const auto intel_off = ResolveShaderFloat16({
+        .hw_float16 = true,
+        .intel_windows_workaround = true,
+        .mode = ShaderFloat16Mode::Off,
+    });
+    CHECK_FALSE(intel_off.guest_float16);
+    CHECK_FALSE(intel_off.host_float16);
+    CHECK(intel_off.disabled_by_override);
 
     const auto amd_on = ResolveShaderFloat16({
         .hw_float16 = true,
@@ -122,8 +141,8 @@ TEST_CASE("shaderFloat16 policy resolves Auto, On, Off, and env overrides",
     CHECK(intel_on.host_float16);
     CHECK(intel_on.workaround_bypassed);
 
-    // NVIDIA Ampere+: Auto disables guest float16 while keeping host float16 active; On keeps both;
-    // Off disables both.
+    // NVIDIA Ampere+: Auto and Off disable guest float16 while keeping host float16 active; On keeps
+    // both.
     const auto ampere_auto = ResolveShaderFloat16({
         .hw_float16 = true,
         .nvidia_ampere_workaround = true,
@@ -148,10 +167,11 @@ TEST_CASE("shaderFloat16 policy resolves Auto, On, Off, and env overrides",
         .mode = ShaderFloat16Mode::Off,
     });
     CHECK_FALSE(ampere_off.guest_float16);
-    CHECK_FALSE(ampere_off.host_float16);
+    CHECK(ampere_off.host_float16);
     CHECK(ampere_off.disabled_by_override);
 
-    // Environment variable overrides setting in either direction.
+    // Environment variable overrides setting in either direction for guest shaders while preserving
+    // host workaround guards.
     const auto env_wins_on = ResolveShaderFloat16({
         .hw_float16 = true,
         .amd_driver_workaround = true,
@@ -170,9 +190,20 @@ TEST_CASE("shaderFloat16 policy resolves Auto, On, Off, and env overrides",
         .env_allow = false,
     });
     CHECK_FALSE(env_wins_off.guest_float16);
-    CHECK_FALSE(env_wins_off.host_float16);
+    CHECK(env_wins_off.host_float16);
     CHECK_FALSE(env_wins_off.workaround_bypassed);
     CHECK(env_wins_off.disabled_by_override);
+
+    const auto amd_env_wins_off = ResolveShaderFloat16({
+        .hw_float16 = true,
+        .amd_driver_workaround = true,
+        .mode = ShaderFloat16Mode::On,
+        .env_allow = false,
+    });
+    CHECK_FALSE(amd_env_wins_off.guest_float16);
+    CHECK_FALSE(amd_env_wins_off.host_float16);
+    CHECK_FALSE(amd_env_wins_off.workaround_bypassed);
+    CHECK(amd_env_wins_off.disabled_by_override);
 }
 
 TEST_CASE("EDEN_NX2_NVIDIA_FP16 interacts deterministically with shaderFloat16 overrides",
@@ -253,6 +284,18 @@ TEST_CASE("EDEN_NX2_NVIDIA_FP16 interacts deterministically with shaderFloat16 o
         .env_nvidia_nx2_fp16 = true,
     });
     CHECK_FALSE(direct_allow_zero.guest_float16);
+
+    // Direct non-NVIDIA check with device_host_float16=true so nvidia_proprietary is tested
+    // without short-circuiting on device_host_float16.
+    const auto direct_non_nvidia = ResolvePipelineGuestFloat16({
+        .device_guest_float16 = false,
+        .device_host_float16 = true,
+        .nvidia_proprietary = false,
+        .is_switch2 = true,
+        .env_nvidia_nx2_fp16 = true,
+    });
+    CHECK_FALSE(direct_non_nvidia.guest_float16);
+    CHECK_FALSE(direct_non_nvidia.enabled_by_nvidia_nx2_fp16);
 }
 
 TEST_CASE("WarmVariant changes whenever effective float16 translation changes",
@@ -290,6 +333,13 @@ TEST_CASE("WarmVariant changes whenever effective float16 translation changes",
     CHECK(with_float16(auto_nx2_fp16.guest_float16) != with_float16(auto_off.guest_float16));
     CHECK(with_float16(auto_nx2_fp16.guest_float16, false) !=
           with_float16(auto_off.guest_float16, false));
+
+    // Verify float16_supported does not collide with push_descriptor or descriptor_buffer toggles.
+    auto no_push = base;
+    no_push.push_descriptor_supported = false;
+    no_push.float16_supported = false;
+    CHECK(ComputePrecacheWarmVariant(no_push) != with_float16(false));
+    CHECK(ComputePrecacheWarmVariant(no_push) != with_float16(true));
 }
 
 } // namespace

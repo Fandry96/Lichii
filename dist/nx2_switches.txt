@@ -37,8 +37,9 @@ EDEN_NX2_FENCE_BATCH=1
 # Drop reactive-flushing read traps on Switch 2 programs (opt-in; can reduce FPS from 29 to 24 in MKW).
 #EDEN_NX2_NO_REACTIVE=1
 
-# Override Vulkan guest shaderFloat16 workarounds (1 keeps native float16 on NVIDIA Ampere+/AMD/Intel
-# Windows for testing; 0 forces FP32 emulation; unset uses the per-game "Shader float16 math" setting).
+# Override Vulkan shaderFloat16 workarounds (1 bypasses driver workarounds to keep native float16
+# on NVIDIA Ampere+/AMD/Intel Windows for guest and host shaders; 0 forces FP32 emulation for guest
+# shaders while preserving host workaround guards; unset uses "Shader float16 math").
 #EDEN_NX2_ALLOW_FLOAT16=1
 
 #EDEN_NX2_MME_JIT=0

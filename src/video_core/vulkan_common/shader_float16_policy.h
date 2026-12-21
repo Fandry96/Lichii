@@ -122,12 +122,12 @@ struct ShaderFloat16Decision {
         disabled_by_override = true;
     }
 
-    // Keep host-only float16 enabled for NVIDIA Ampere+ when guest float16 is disabled by Auto
-    // workaround, matching existing host frame-generation behavior; explicit Off disables both.
+    // Keep host-only float16 enabled when guest float16 is disabled by the NVIDIA Ampere+ Auto
+    // workaround or by a guest-only Off override. AMD and Intel Windows driver workarounds disable
+    // VkDevice shaderFloat16 for host shaders as well unless explicitly bypassed via On or
+    // EDEN_NX2_ALLOW_FLOAT16=1 (matching vulkan_device.cpp's host_float16_supported |= float16_math).
     const bool host_float16 =
-        guest_float16 ||
-        (input.nvidia_ampere_workaround && !input.amd_driver_workaround &&
-         !input.intel_windows_workaround && !disabled_by_override);
+        guest_float16 || (!input.amd_driver_workaround && !input.intel_windows_workaround);
     return {
         .guest_float16 = guest_float16,
         .host_float16 = host_float16,
