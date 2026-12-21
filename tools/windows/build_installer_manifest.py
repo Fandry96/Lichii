@@ -17,6 +17,9 @@ from pathlib import Path
 import sys
 
 
+_INVALID_WIN32_CHARS = frozenset(':*?"<>|\\')
+
+
 def _validate_rel_path(rel: Path) -> str:
     if rel.is_absolute() or rel.anchor:
         raise ValueError(f"Absolute or rooted path not allowed in manifest: {rel}")
@@ -26,8 +29,8 @@ def _validate_rel_path(rel: Path) -> str:
     if parts[0].lower() == "user":
         raise ValueError(f"Protected user/ directory must not appear in manifest: {rel}")
     posix_path = "/".join(parts)
-    if ":" in posix_path or "\r" in posix_path or "\n" in posix_path or "\\" in posix_path:
-        raise ValueError(f"Unsupported character in manifest path: {posix_path!r}")
+    if any(ch in _INVALID_WIN32_CHARS or ord(ch) < 0x20 for ch in posix_path):
+        raise ValueError(f"Unsupported or wildcard character in manifest path: {posix_path!r}")
     return posix_path
 
 
@@ -36,10 +39,11 @@ def generate_manifest(source_dir: Path, output_file: Path) -> int:
     if not source_root.is_dir():
         raise FileNotFoundError(f"Source directory does not exist: {source_root}")
 
-    if not (source_root / "lichii.exe").is_file():
-        raise FileNotFoundError(
-            f"Expected lichii.exe inside staged binary directory: {source_root}"
-        )
+    for required_exe in ("lichii.exe", "lichii-updater.exe"):
+        if not (source_root / required_exe).is_file():
+            raise FileNotFoundError(
+                f"Expected {required_exe} inside staged binary directory: {source_root}"
+            )
 
     files: list[str] = []
 
