@@ -1613,10 +1613,10 @@ private:
         if (!context.game_identity) {
             return;
         }
-        for (const auto& game : context.library_games) {
-            if (!game.title_id.isEmpty() && !identities.contains(game.title_id) &&
-                !identity_prewarm_queue.contains(game.title_id)) {
-                identity_prewarm_queue.append(game.title_id);
+        for (const auto& target_id : IdentityPrewarmTargets(title, context.library_games)) {
+            if (!target_id.isEmpty() && !identities.contains(target_id) &&
+                !identity_prewarm_queue.contains(target_id)) {
+                identity_prewarm_queue.append(target_id);
             }
         }
         if (!identity_prewarm_queue.isEmpty()) {
@@ -1642,13 +1642,15 @@ private:
     }
 
     GameIdentity Identity(const QString& title_id) {
+        if (title_id.isEmpty()) {
+            return {};
+        }
         const auto found = identities.constFind(title_id);
         if (found != identities.cend()) {
             return found.value();
         }
-        const auto identity = !title_id.isEmpty() && context.game_identity
-                                  ? context.game_identity(title_id)
-                                  : GameIdentity{};
+        const auto identity =
+            context.game_identity ? context.game_identity(title_id) : GameIdentity{};
         identities.insert(title_id, identity);
         return identity;
     }
@@ -1761,6 +1763,8 @@ private:
         if (title == id) {
             return;
         }
+        ++identity_prewarm_epoch;
+        identity_prewarm_queue.clear();
         title = id;
         backdrop = {};
         update();

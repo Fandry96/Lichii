@@ -73,14 +73,41 @@ private slots:
         const GameIdentity game_ok{.installed = true, .display_version = u"1.2.0"_s, .build_id = BuildA};
         const GitHubBuild main_prefix{.id = BuildA.left(16).toUpper(), .main = true};
         const GitHubBuild other_prefix{.id = BuildB.left(16), .main = true};
+        const GitHubBuild empty_main{.id = QString{}, .main = true};
+        const GitHubBuild empty_sub{.id = QString{}, .main = false};
         const GitHubBuild exact_sub{.id = BuildA, .main = false};
         const GitHubBuild short_sub{.id = BuildA.left(16), .main = false};
 
         QCOMPARE(MatchGitHubBuild(game_ok, main_prefix), Compatibility::Match);
         QCOMPARE(MatchGitHubBuild(game_ok, other_prefix), Compatibility::Mismatch);
+        QCOMPARE(MatchGitHubBuild(game_ok, empty_main), Compatibility::Unknown);
+        QCOMPARE(MatchGitHubBuild(game_ok, empty_sub), Compatibility::Unknown);
         QCOMPARE(MatchGitHubBuild(game_ok, exact_sub), Compatibility::Match);
         QCOMPARE(MatchGitHubBuild(game_ok, short_sub), Compatibility::Unknown);
         QCOMPARE(MatchGitHubBuild({.installed = false}, main_prefix), Compatibility::Unknown);
+
+        Mod empty_gh_mod;
+        empty_gh_mod.id = u"gh-empty"_s;
+        empty_gh_mod.source = Source::GitHub;
+        empty_gh_mod.title_ids = {TitleA};
+        empty_gh_mod.github = GitHubListing{
+            .repository = u"owner/repo"_s,
+            .commit = u"0123456789abcdef"_s,
+            .builds = {GitHubBuild{.id = QString{}, .main = true, .download = GitHubDownload{}}},
+        };
+        QCOMPARE(ModCompatibilityForTarget(empty_gh_mod, TitleA, game_ok, RunningBuild),
+                 Compatibility::Unknown);
+    }
+
+    void identityPrewarmScoping() {
+        const QList<LibraryGame> library{
+            LibraryGame{.title_id = TitleA, .name = u"Game A"_s, .icon = {}},
+            LibraryGame{.title_id = TitleB, .name = u"Game B"_s, .icon = {}},
+        };
+        // Single-game mode prewarms only the selected title, never the entire library.
+        QCOMPARE(IdentityPrewarmTargets(TitleA, library), QStringList{TitleA});
+        // All-games mode avoids eager full-library prewarming on open (identities load lazily).
+        QVERIFY(IdentityPrewarmTargets(QString{}, library).isEmpty());
     }
 
     void modTileCompatibilitySummary() {
