@@ -513,6 +513,10 @@ std::string VfsDirectory::GetFullPath() const {
     return GetParentDirectory()->GetFullPath() + '/' + GetName();
 }
 
+std::filesystem::path VfsDirectory::GetLivePath() const {
+    return {};
+}
+
 bool ReadOnlyVfsDirectory::IsWritable() const {
     return false;
 }

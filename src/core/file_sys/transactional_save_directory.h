@@ -8,6 +8,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -42,8 +43,11 @@ enum class SaveJournalFaultPoint {
 
 using SaveJournalFaultHook =
     std::function<bool(SaveJournalFaultPoint point, std::string_view rel_path)>;
+using SaveJournalDirSyncErrorHook =
+    std::function<std::optional<int>(std::string_view dir_path)>;
 
 void SetSaveJournalFaultHookForTest(SaveJournalFaultHook hook);
+void SetSaveJournalDirSyncErrorHookForTest(SaveJournalDirSyncErrorHook hook);
 
 class TransactionalSaveDirectory final : public VfsDirectory {
 public:
@@ -51,7 +55,7 @@ public:
 
     static std::shared_ptr<TransactionalSaveDirectory> Create(
         const std::filesystem::path& live_dir, RealVfsFilesystem* backing_vfs = nullptr,
-        SaveTransactionMeta meta = {}, OpenMode perms = OpenMode::ReadWrite);
+        SaveTransactionMeta meta = {}, OpenMode open_perms = OpenMode::ReadWrite);
     static bool RecoverPendingJournal(const std::filesystem::path& live_dir,
                                       RealVfsFilesystem* backing_vfs = nullptr);
 
@@ -102,7 +106,7 @@ public:
                                 const std::vector<std::string>& marker_paths) override;
     void ClearCommitDecision(u64 owner_id) override;
 
-    const std::filesystem::path& GetLivePath() const;
+    std::filesystem::path GetLivePath() const override;
     bool IsDirty() const;
     bool HasRecoveryFailed() const;
 

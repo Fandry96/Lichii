@@ -12,6 +12,8 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <cerrno>
 #endif
 
 #include <catch2/catch_test_macros.hpp>
@@ -49,7 +51,8 @@ void WriteHostFile(const std::filesystem::path& path, std::string_view content) 
 }
 
 std::string ReadHostFile(const std::filesystem::path& path) {
-    FS::IOFile file{path, FS::FileAccessMode::Read};
+    FS::IOFile file{path, FS::FileAccessMode::Read, FS::FileType::BinaryFile,
+                    FS::FileShareFlag::ShareReadWrite};
     REQUIRE(file.IsOpen());
     std::string out(file.GetSize(), '\0');
     if (!out.empty()) {
@@ -1510,4 +1513,276 @@ TEST_CASE("TransactionalSaveDirectory round-5 finalization, rollback cleanup, or
         CHECK(ReadVfsFile(h_real) == "dir-data");
     }
 #endif
+}
+
+TEST_CASE("Unwrapped RealVfsDirectory CommitDirectory flushes open writable files and exposes live paths",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-real-commit-flush"};
+    const auto canonical_root =
+        FS::RemoveTrailingSeparators(std::filesystem::weakly_canonical(temp.Path()));
+    const auto normalize_fwd = [](const std::filesystem::path& p) {
+        auto s = FS::PathToUTF8String(p);
+        std::replace(s.begin(), s.end(), '\\', '/');
+        return s;
+    };
+
+    // 1. Direct RealVfsDirectory + Fsa::IFileSystem flushes open buffered writes scoped to its root.
+    {
+        FileSys::RealVfsFilesystem real;
+        const auto unwrapped_dir = canonical_root / "unwrapped_save";
+        const auto sibling_dir = canonical_root / "sibling_save";
+        auto save_dir =
+            real.OpenDirectory(FS::PathToUTF8String(unwrapped_dir), FileSys::OpenMode::ReadWrite);
+        auto other_dir =
+            real.OpenDirectory(FS::PathToUTF8String(sibling_dir), FileSys::OpenMode::ReadWrite);
+        REQUIRE(save_dir != nullptr);
+        REQUIRE(other_dir != nullptr);
+
+        CHECK_FALSE(save_dir->SupportsTwoPhaseCommit());
+        CHECK(save_dir->GetLivePath() == unwrapped_dir);
+        CHECK(save_dir->GetFullPath() == normalize_fwd(unwrapped_dir));
+        CHECK(FailingCommitDirectory{}.GetLivePath().empty());
+
+        FileSys::Fsa::IFileSystem save_fsa{save_dir, true};
+        auto open_save_file = save_dir->CreateFile("progress.sav");
+        auto open_sibling_file = other_dir->CreateFile("sibling.sav");
+        REQUIRE(open_save_file != nullptr);
+        REQUIRE(open_sibling_file != nullptr);
+
+        constexpr std::string_view payload = "buffered-payload";
+        REQUIRE(open_save_file->Write(reinterpret_cast<const u8*>(payload.data()), payload.size(),
+                                      0) == payload.size());
+        REQUIRE(open_sibling_file->Write(reinterpret_cast<const u8*>(payload.data()),
+                                         payload.size(), 0) == payload.size());
+        // Still buffered in C stdio before Commit().
+        CHECK(std::filesystem::file_size(unwrapped_dir / "progress.sav") == 0);
+        CHECK(std::filesystem::file_size(sibling_dir / "sibling.sav") == 0);
+
+        REQUIRE(save_fsa.Commit() == ResultSuccess);
+        CHECK(std::filesystem::file_size(unwrapped_dir / "progress.sav") == payload.size());
+        CHECK(ReadHostFile(unwrapped_dir / "progress.sav") == payload);
+        // Sibling directory handle on the same RealVfsFilesystem remains untouched until its own commit.
+        CHECK(std::filesystem::file_size(sibling_dir / "sibling.sav") == 0);
+        REQUIRE(other_dir->CommitDirectory() == ResultSuccess);
+        CHECK(ReadHostFile(sibling_dir / "sibling.sav") == payload);
+    }
+
+    // 2. SaveDataController with journaling disabled or NoJournal flushes open files on Commit().
+    {
+        ScopedSystemTestContext ctx;
+        Core::System system{Service::Account::ProfileStorage::Scratch};
+        FileSys::RealVfsFilesystem real;
+        const auto save_root = real.OpenDirectory(FS::PathToUTF8String(ctx.Directory() / "saves"),
+                                                  FileSys::OpenMode::ReadWrite);
+        auto factory =
+            std::make_shared<FileSys::SaveDataFactory>(system, 0x0100000000010000ULL, save_root);
+        Service::FileSystem::SaveDataController controller{system, factory};
+
+        const bool prev_enable = Settings::values.enable_save_journal.GetValue();
+        SCOPE_EXIT {
+            Settings::values.enable_save_journal.SetValue(prev_enable);
+        };
+
+        Settings::values.enable_save_journal.SetValue(false);
+        FileSys::SaveDataAttribute attr{};
+        attr.program_id = 0x0100000000010000ULL;
+        attr.type = FileSys::SaveDataType::Account;
+        FileSys::VirtualDir disabled_dir{};
+        REQUIRE(controller.CreateSaveData(&disabled_dir, FileSys::SaveDataSpaceId::User, attr) ==
+                ResultSuccess);
+        REQUIRE(disabled_dir != nullptr);
+        CHECK_FALSE(disabled_dir->SupportsTwoPhaseCommit());
+        const auto disabled_live = disabled_dir->GetLivePath();
+        REQUIRE_FALSE(disabled_live.empty());
+
+        FileSys::Fsa::IFileSystem disabled_fsa{disabled_dir, true};
+        auto open_disabled = disabled_dir->CreateFile("slot.bin");
+        REQUIRE(open_disabled != nullptr);
+        constexpr std::string_view v1 = "disabled-journal-flush";
+        REQUIRE(open_disabled->Write(reinterpret_cast<const u8*>(v1.data()), v1.size(), 0) ==
+                v1.size());
+        CHECK(std::filesystem::file_size(disabled_live / "slot.bin") == 0);
+        REQUIRE(disabled_fsa.Commit() == ResultSuccess);
+        CHECK(ReadHostFile(disabled_live / "slot.bin") == v1);
+
+        Settings::values.enable_save_journal.SetValue(true);
+        FileSys::SaveDataAttribute no_journal_attr{};
+        no_journal_attr.program_id = 0x0100000000077777ULL;
+        no_journal_attr.type = FileSys::SaveDataType::Account;
+        FileSys::VirtualDir no_journal_dir{};
+        REQUIRE(controller.CreateSaveData(
+                    &no_journal_dir, FileSys::SaveDataSpaceId::User, no_journal_attr,
+                    Service::FileSystem::SaveDataController::JournalMode::NoJournal) ==
+                ResultSuccess);
+        REQUIRE(no_journal_dir != nullptr);
+        CHECK_FALSE(no_journal_dir->SupportsTwoPhaseCommit());
+        const auto no_journal_live = no_journal_dir->GetLivePath();
+        REQUIRE_FALSE(no_journal_live.empty());
+
+        FileSys::Fsa::IFileSystem no_journal_fsa{no_journal_dir, true};
+        auto open_no_journal = no_journal_dir->CreateFile("slot.bin");
+        REQUIRE(open_no_journal != nullptr);
+        constexpr std::string_view v2 = "no-journal-commit-flush";
+        REQUIRE(open_no_journal->Write(reinterpret_cast<const u8*>(v2.data()), v2.size(), 0) ==
+                v2.size());
+        CHECK(std::filesystem::file_size(no_journal_live / "slot.bin") == 0);
+        REQUIRE(no_journal_fsa.Commit() == ResultSuccess);
+        CHECK(ReadHostFile(no_journal_live / "slot.bin") == v2);
+    }
+
+    // 3. TransactionalSaveDirectory GetLivePath/GetFullPath never leak internal .work staging paths.
+    {
+        const auto tx_live = canonical_root / "tx_paths";
+        WriteHostFile(tx_live / "existing" / "base.bin", "base");
+        auto tx = FileSys::TransactionalSaveDirectory::Create(tx_live);
+        CHECK(tx->GetLivePath() == tx_live);
+        CHECK(tx->GetFullPath() == normalize_fwd(tx_live));
+
+        auto created_sub = tx->CreateDirectoryRelative("staged_dir/nested");
+        REQUIRE(created_sub != nullptr);
+        WriteVfsFile(created_sub->CreateFile("new.bin"), "staged");
+        WriteVfsFile(tx->GetFileRelative("existing/base.bin"), "modified");
+
+        const auto existing_sub = tx->GetDirectoryRelative("existing");
+        REQUIRE(existing_sub != nullptr);
+        CHECK(existing_sub->GetLivePath() == tx_live / "existing");
+        CHECK(existing_sub->GetFullPath() == normalize_fwd(tx_live / "existing"));
+        CHECK(created_sub->GetLivePath() == tx_live / "staged_dir" / "nested");
+        CHECK(created_sub->GetFullPath() == normalize_fwd(tx_live / "staged_dir" / "nested"));
+        CHECK(created_sub->GetFullPath().find(".lichii_save_journal") == std::string::npos);
+    }
+}
+
+TEST_CASE("TransactionalSaveDirectory tolerates unsupported directory sync filesystems while failing on real I/O faults",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-dirsync-portability"};
+    const auto canonical_root =
+        FS::RemoveTrailingSeparators(std::filesystem::weakly_canonical(temp.Path()));
+
+#ifdef _WIN32
+    const std::array<int, 3> ignorable_errors{
+        ERROR_INVALID_FUNCTION,
+        ERROR_NOT_SUPPORTED,
+        ERROR_ACCESS_DENIED,
+    };
+    const std::array<int, 3> fatal_errors{
+        ERROR_DISK_FULL,
+        ERROR_IO_DEVICE,
+        ERROR_CRC,
+    };
+#else
+    const std::array<int, 5> ignorable_errors{
+        EINVAL,
+        ENOTSUP,
+        EOPNOTSUPP,
+        EROFS,
+        EBADF,
+    };
+    const std::array<int, 2> fatal_errors{
+        EIO,
+        ENOSPC,
+    };
+#endif
+
+    SCOPE_EXIT {
+        FileSys::SetSaveJournalDirSyncErrorHookForTest(nullptr);
+        FileSys::SetSaveJournalFaultHookForTest(nullptr);
+    };
+
+    // 1. Non-fatal unsupported directory sync errors (exFAT, FAT32, SMB, Wine, Android FUSE) succeed.
+    for (std::size_t i = 0; i < ignorable_errors.size(); ++i) {
+        const int err_code = ignorable_errors[i];
+        FileSys::SetSaveJournalDirSyncErrorHookForTest(
+            [err_code](std::string_view) -> std::optional<int> { return err_code; });
+
+        const auto live_dir = canonical_root / fmt::format("ignorable_{}", i);
+        WriteHostFile(live_dir / "slot.bin", "v1");
+
+        {
+            auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+            WriteVfsFile(tx->GetFile("slot.bin"), "v2");
+            WriteVfsFile(tx->CreateFileRelative("sub/added.bin"), "sub-v2");
+            REQUIRE(tx->CommitDirectory() == ResultSuccess);
+            CHECK_FALSE(tx->IsDirty());
+            CHECK(ReadHostFile(live_dir / "slot.bin") == "v2");
+            CHECK(ReadHostFile(live_dir / "sub" / "added.bin") == "sub-v2");
+
+            // Interrupted PrepareCommit also recovers cleanly on unsupported dir-sync mounts.
+            WriteVfsFile(tx->GetFile("slot.bin"), "v3-unfinalized");
+            REQUIRE(tx->PrepareCommit(1000 + i) == ResultSuccess);
+        }
+
+        REQUIRE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(live_dir));
+        auto reopened = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        CHECK_FALSE(reopened->HasRecoveryFailed());
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "v2");
+    }
+
+    // 2. Real directory I/O errors remain fatal and leave committed data intact.
+    for (std::size_t i = 0; i < fatal_errors.size(); ++i) {
+        const int err_code = fatal_errors[i];
+        const auto live_dir = canonical_root / fmt::format("fatal_{}", i);
+        WriteHostFile(live_dir / "slot.bin", "v1-safe");
+
+        FileSys::SetSaveJournalDirSyncErrorHookForTest(nullptr);
+        auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+        WriteVfsFile(tx->GetFile("slot.bin"), "v2-should-fail");
+
+        FileSys::SetSaveJournalDirSyncErrorHookForTest(
+            [err_code](std::string_view) -> std::optional<int> { return err_code; });
+        CHECK(tx->CommitDirectory() != ResultSuccess);
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "v1-safe");
+
+        FileSys::SetSaveJournalDirSyncErrorHookForTest(nullptr);
+        REQUIRE(tx->RollbackDirectory() == ResultSuccess);
+        CHECK(ReadHostFile(live_dir / "slot.bin") == "v1-safe");
+    }
+}
+
+TEST_CASE("TransactionalSaveDirectory non-throwing recursive directory deletion and cleaning",
+          "[core][vfs]") {
+    const Tests::TempDir temp{"lichii-tx-nonthrowing-del"};
+    const auto canonical_root =
+        FS::RemoveTrailingSeparators(std::filesystem::weakly_canonical(temp.Path()));
+    const auto live_dir = canonical_root / "save_tree";
+
+    WriteHostFile(live_dir / "outside.bin", "keep-outside");
+    WriteHostFile(live_dir / "tree" / "root_item.bin", "old-root");
+    WriteHostFile(live_dir / "tree" / "lvl1" / "mid.bin", "old-mid");
+    WriteHostFile(live_dir / "tree" / "lvl1" / "lvl2" / "deep.bin", "old-deep");
+    WriteHostFile(live_dir / "clean_me" / "a" / "b" / "leaf.bin", "clean-leaf");
+
+    auto tx = FileSys::TransactionalSaveDirectory::Create(live_dir);
+    WriteVfsFile(tx->CreateFileRelative("tree/lvl1/staged.bin"), "staged-temp");
+    WriteVfsFile(tx->GetFileRelative("tree/lvl1/lvl2/deep.bin"), "staged-deep");
+    WriteVfsFile(tx->CreateFileRelative("clean_me/staged_clean.bin"), "staged-clean");
+
+    bool deleted_tree = false;
+    REQUIRE_NOTHROW(deleted_tree = tx->DeleteSubdirectoryRecursive("tree"));
+    REQUIRE(deleted_tree);
+    CHECK(tx->GetSubdirectory("tree") == nullptr);
+    CHECK(tx->GetFileRelative("tree/root_item.bin") == nullptr);
+    CHECK(tx->GetFileRelative("tree/lvl1/mid.bin") == nullptr);
+    CHECK(tx->GetFileRelative("tree/lvl1/lvl2/deep.bin") == nullptr);
+    CHECK(tx->GetFileRelative("tree/lvl1/staged.bin") == nullptr);
+
+    // Recreating a fresh file under `tree` must not resurrect any deleted live descendants.
+    WriteVfsFile(tx->CreateFileRelative("tree/fresh.bin"), "fresh-only");
+    CHECK(tx->GetFileRelative("tree/lvl1/lvl2/deep.bin") == nullptr);
+
+    bool cleaned_tree = false;
+    REQUIRE_NOTHROW(cleaned_tree = tx->CleanSubdirectoryRecursive("clean_me"));
+    REQUIRE(cleaned_tree);
+    CHECK(tx->GetSubdirectory("clean_me") != nullptr);
+    CHECK(tx->GetFileRelative("clean_me/a/b/leaf.bin") == nullptr);
+    CHECK(tx->GetFileRelative("clean_me/staged_clean.bin") == nullptr);
+
+    REQUIRE(tx->CommitDirectory() == ResultSuccess);
+    CHECK(ReadHostFile(live_dir / "outside.bin") == "keep-outside");
+    CHECK(ReadHostFile(live_dir / "tree" / "fresh.bin") == "fresh-only");
+    CHECK_FALSE(std::filesystem::exists(live_dir / "tree" / "root_item.bin"));
+    CHECK_FALSE(std::filesystem::exists(live_dir / "tree" / "lvl1"));
+    CHECK(std::filesystem::is_directory(live_dir / "clean_me"));
+    CHECK_FALSE(std::filesystem::exists(live_dir / "clean_me" / "a"));
+    CHECK_FALSE(std::filesystem::exists(live_dir / "clean_me" / "staged_clean.bin"));
 }
