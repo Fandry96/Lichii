@@ -774,7 +774,6 @@ void ConfigurePerGame::BuildSettings() {
         addons, {
                     {tr("Mod sets"),
                      tr("Save and switch between named groups of enabled mods"),
-                     0,
                      {QStringLiteral("addon_mod_sets")},
                      mods_chip},
                     {tr("Your own files"),
@@ -1636,17 +1635,15 @@ void ConfigurePerGame::BuildAddons(int category) {
     settings_page->AddAdvancedRow(category, QStringLiteral("addon_version"), name,
                                   tr("Currently detected version"), version_pill);
 
-    auto* mod_set_bar = new QWidget;
-    mod_set_bar->setProperty("spotlightTransparent", true);
-    auto* mod_set_layout = new QHBoxLayout(mod_set_bar);
-    mod_set_layout->setContentsMargins(0, 0, 0, 0);
-    mod_set_layout->setSpacing(8);
-    auto* mod_set_combo = SettingsPage::BindCombo(addons_tab->ModSetComboBox());
-    mod_set_layout->addWidget(mod_set_combo);
-    mod_set_layout->addWidget(
-        SettingsPage::BindButton(addons_tab->SaveModSetButton(), tr("Save set...")));
-    mod_set_layout->addWidget(
-        SettingsPage::BindButton(addons_tab->DeleteModSetButton(), tr("Delete set")));
+    const int mod_set_spacing =
+        Spotlight::IsBigPictureActive() ? Spotlight::SettingsMetrics(this).Px(12, 8, 8) : 8;
+    auto* mod_set_bar = SettingsPage::ActionBar(
+        {
+            SettingsPage::BindCombo(addons_tab->ModSetComboBox()),
+            SettingsPage::BindButton(addons_tab->SaveModSetButton(), tr("Save set...")),
+            SettingsPage::BindButton(addons_tab->DeleteModSetButton(), tr("Delete set")),
+        },
+        mod_set_spacing);
     settings_page->AddAdvancedRow(category, QStringLiteral("addon_mod_sets"), tr("Active mod set"),
                                   tr("Applied when you save Game Settings"), mod_set_bar);
 
