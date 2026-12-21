@@ -43,9 +43,11 @@ constexpr int kCheatIndexRole = Qt::UserRole;
 } // namespace
 
 CheatBrowserDialog::CheatBrowserDialog(u64 title_id_, QString detected_build_id_,
-                                       std::vector<std::string> disabled_addons_, QWidget* parent)
-    : QDialog(parent), title_id{title_id_},
+                                       std::vector<std::string> disabled_addons_,
+                                       u64 parent_title_id_, QWidget* parent)
+    : QDialog(parent),
       title_id_hex{QString::fromStdString(fmt::format("{:016X}", title_id_))},
+      parent_title_id{parent_title_id_},
       detected_build_id{
           FrontendCommon::CheatDb::NormalizeBuildId(detected_build_id_.toStdString())},
       pending_disabled_addons{std::move(disabled_addons_)} {
@@ -248,7 +250,7 @@ void CheatBrowserDialog::FetchCatalog() {
         return;
     }
 
-    const QUrl url(QString::fromStdString(*url_str));
+    const QUrl url(QString::fromStdString(*url_str), QUrl::StrictMode);
     if (!url.isValid()) {
         SetStatus(tr("Malformed database URL."), true);
         return;
@@ -263,10 +265,13 @@ void CheatBrowserDialog::FetchCatalog() {
 
     QNetworkRequest request(url);
     request.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Lichii-CheatBrowser/1.0"));
+    request.setRawHeader("Accept-Encoding", "identity");
     request.setAttribute(QNetworkRequest::RedirectPolicyAttribute,
                          QNetworkRequest::UserVerifiedRedirectPolicy);
+    request.setMaximumRedirectsAllowed(5);
 
     QNetworkReply* reply = network->get(request);
+    reply->setReadBufferSize(64 * 1024);
     active_reply = reply;
     timeout_timer->start(kFetchTimeoutMs);
 
@@ -274,11 +279,27 @@ void CheatBrowserDialog::FetchCatalog() {
         if (reply != active_reply) {
             return;
         }
-        const QUrl resolved = reply->url().resolved(target_url);
-        if (FrontendCommon::CheatDb::IsAllowedCatalogUrl(resolved.toString().toStdString())) {
+        const QByteArray raw_location = reply->rawHeader("Location");
+        QUrl candidate = target_url;
+        if (!raw_location.isEmpty()) {
+            candidate = QUrl(QString::fromUtf8(raw_location), QUrl::StrictMode);
+        }
+        const QUrl resolved =
+            candidate.isValid()
+                ? QUrl(reply->url().resolved(candidate).toString(QUrl::FullyEncoded),
+                       QUrl::StrictMode)
+                : QUrl{};
+        if (resolved.isValid() &&
+            FrontendCommon::CheatDb::IsAllowedCatalogRedirectUrl(
+                reply->url().toString(QUrl::FullyEncoded).toStdString(),
+                resolved.toString(QUrl::FullyEncoded).toStdString())) {
             emit reply->redirectAllowed();
         } else {
-            blocked_redirect_target = resolved.toString();
+            blocked_redirect_target =
+                resolved.isValid() ? resolved.toString() : QString::fromUtf8(raw_location);
+            if (blocked_redirect_target.isEmpty()) {
+                blocked_redirect_target = target_url.toString();
+            }
             reply->abort();
         }
     });
@@ -287,20 +308,19 @@ void CheatBrowserDialog::FetchCatalog() {
         if (reply != active_reply) {
             return;
         }
-        const QByteArray chunk = reply->readAll();
-        if (static_cast<std::size_t>(response_buffer.size() + chunk.size()) >
-            FrontendCommon::CheatDb::kMaxCatalogBytes) {
-            response_too_large = true;
-            reply->abort();
-            return;
-        }
-        response_buffer.append(chunk);
+        DrainActiveReply(reply);
     });
 
     connect(reply, &QNetworkReply::finished, this, [this, reply] {
         if (reply != active_reply) {
             reply->deleteLater();
             return;
+        }
+        if (!response_too_large && !timed_out && blocked_redirect_target.isEmpty() &&
+            reply->error() == QNetworkReply::NoError && reply->bytesAvailable() > 0) {
+            if (!DrainActiveReply(reply) && active_reply == nullptr) {
+                return;
+            }
         }
         timeout_timer->stop();
         active_reply = nullptr;
@@ -345,6 +365,31 @@ void CheatBrowserDialog::FetchCatalog() {
             FrontendCommon::CheatDb::ParseTitleCatalogJson(payload, title_id_hex.toStdString()),
             tr("online database"));
     });
+}
+
+bool CheatBrowserDialog::DrainActiveReply(QNetworkReply* reply) {
+    while (reply == active_reply && reply->bytesAvailable() > 0) {
+        const auto current_size = static_cast<std::size_t>(response_buffer.size());
+        if (current_size > FrontendCommon::CheatDb::kMaxCatalogBytes) {
+            response_too_large = true;
+            reply->abort();
+            return false;
+        }
+        const qint64 max_read =
+            static_cast<qint64>(FrontendCommon::CheatDb::kMaxCatalogBytes - current_size) + 1;
+        const QByteArray chunk = reply->read(max_read);
+        if (chunk.isEmpty()) {
+            break;
+        }
+        response_buffer.append(chunk);
+        if (static_cast<std::size_t>(response_buffer.size()) >
+            FrontendCommon::CheatDb::kMaxCatalogBytes) {
+            response_too_large = true;
+            reply->abort();
+            return false;
+        }
+    }
+    return !response_too_large;
 }
 
 void CheatBrowserDialog::ImportLocalJson() {
@@ -643,7 +688,7 @@ void CheatBrowserDialog::InstallSelected() {
 
     const auto install = FrontendCommon::CheatDb::InstallSelectedCheats(
         load_dir, title_id_hex.toStdString(), target_build_id, pack_name, selected,
-        pending_disabled_addons);
+        pending_disabled_addons, parent_title_id);
 
     if (!install.ok) {
         QMessageBox::critical(this, tr("Cheat Install Failed"),

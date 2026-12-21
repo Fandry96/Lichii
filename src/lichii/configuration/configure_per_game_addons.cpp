@@ -28,6 +28,7 @@
 #include "configuration/addon/mod_select_dialog.h"
 #include "core/core.h"
 #include "core/file_sys/patch_manager.h"
+#include "core/file_sys/registered_cache.h"
 #include "core/loader/loader.h"
 #include "frontend_common/mod_manager.h"
 #include "qt_common/abstract/frontend.h"
@@ -275,6 +276,9 @@ void ConfigurePerGameAddons::OpenCheatBrowser() {
         }
     }
 
+    const u64 parent_title_id =
+        system.GetContentProvider().GetParentApplicationId(title_id).value_or(0);
+
     // Snapshot pending unchecked add-ons so the VM opcode budget reflects unsaved UI edits
     // without mutating Settings::values.disabled_addons.
     std::vector<std::string> pending_disabled;
@@ -284,7 +288,7 @@ void ConfigurePerGameAddons::OpenCheatBrowser() {
         }
     }
 
-    CheatBrowserDialog dialog(title_id, build_id, std::move(pending_disabled),
+    CheatBrowserDialog dialog(title_id, build_id, std::move(pending_disabled), parent_title_id,
                               isVisible() ? static_cast<QWidget*>(this) : window());
     dialog.exec();
     if (dialog.InstalledCheats()) {

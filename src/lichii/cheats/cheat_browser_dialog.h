@@ -31,7 +31,7 @@ class CheatBrowserDialog final : public QDialog {
 public:
     explicit CheatBrowserDialog(u64 title_id_, QString detected_build_id_,
                                 std::vector<std::string> disabled_addons_ = {},
-                                QWidget* parent = nullptr);
+                                u64 parent_title_id_ = 0, QWidget* parent = nullptr);
     ~CheatBrowserDialog() override;
 
     [[nodiscard]] bool InstalledCheats() const noexcept {
@@ -41,6 +41,7 @@ public:
 private:
     void BuildUi();
     void FetchCatalog();
+    bool DrainActiveReply(QNetworkReply* reply);
     void CancelActiveFetch();
     void ImportLocalJson();
     void ApplyParsedCatalog(FrontendCommon::CheatDb::ParseResult parsed,
@@ -55,8 +56,8 @@ private:
     void InstallSelected();
     void SetStatus(const QString& text, bool is_error = false);
 
-    const u64 title_id;
     const QString title_id_hex;
+    const u64 parent_title_id;
     const std::optional<std::string> detected_build_id;
     const std::vector<std::string> pending_disabled_addons;
 
