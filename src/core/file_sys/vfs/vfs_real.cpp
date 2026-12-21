@@ -339,6 +339,50 @@ bool RealVfsFilesystem::CloseFilesUnderPaths(const std::vector<std::string>& dir
     return CloseFilesUnderPathsLocked(lk, views);
 }
 
+bool RealVfsFilesystem::FlushFilesUnderPath(std::string_view dir_path) {
+    const auto root = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
+    if (root.empty()) {
+        return true;
+    }
+    const auto canonical_root = NormalizePathForComparison(root);
+    const auto matches_root = [&](const FileReference& ref) {
+        if (IsWithinRoot(root, ref.path)) {
+            return true;
+        }
+        if (canonical_root.empty()) {
+            return false;
+        }
+        const auto canonical_candidate = NormalizePathForComparison(ref.path);
+        return !canonical_candidate.empty() && IsWithinRoot(canonical_root, canonical_candidate);
+    };
+
+    std::scoped_lock lk{list_lock};
+    bool ok = true;
+    for (auto& ref : open_references) {
+        if (!matches_root(ref)) {
+            continue;
+        }
+        if (!ref.detached && ref.pending_close_error) {
+            ok = false;
+        }
+        if (ref.file && ref.file->GetAccessMode() != FS::FileAccessMode::Read &&
+            (ref.wrote || ref.file->HasError())) {
+            const bool had_error = ref.file->HasError();
+            if (!ref.file->Flush() || ref.file->HasError() || had_error) {
+                ok = false;
+                NotifyWritebackObserversLocked(ref);
+            }
+        }
+    }
+    for (const auto& closed_ref : closed_references) {
+        if (!closed_ref.detached && closed_ref.pending_close_error && matches_root(closed_ref)) {
+            ok = false;
+            break;
+        }
+    }
+    return ok;
+}
+
 void RealVfsFilesystem::RegisterWritebackObserver(std::string_view dir_path,
                                                   std::shared_ptr<std::atomic_bool> failed) {
     if (!failed) {
@@ -711,20 +755,24 @@ void RealVfsFilesystem::CloseFileLocked(FileReference& reference) {
         const bool had_error = reference.file->HasError();
         if (!reference.file->Close() || had_error) {
             reference.pending_close_error = true;
-            for (const auto& observer : writeback_observers) {
-                if (IsWithinRoot(observer.path, reference.path) ||
-                    IsWithinRoot(NormalizePathForComparison(observer.path),
-                                 NormalizePathForComparison(reference.path))) {
-                    if (const auto failed = observer.failed.lock()) {
-                        failed->store(true);
-                    }
-                }
-            }
+            NotifyWritebackObserversLocked(reference);
         }
     }
     reference.file.reset();
     reference.wrote = false;
     num_open_files--;
+}
+
+void RealVfsFilesystem::NotifyWritebackObserversLocked(const FileReference& reference) {
+    for (const auto& observer : writeback_observers) {
+        if (IsWithinRoot(observer.path, reference.path) ||
+            IsWithinRoot(NormalizePathForComparison(observer.path),
+                         NormalizePathForComparison(reference.path))) {
+            if (const auto failed = observer.failed.lock()) {
+                failed->store(true);
+            }
+        }
+    }
 }
 
 void RealVfsFilesystem::EvictSingleReferenceLocked() {
@@ -899,8 +947,10 @@ std::vector<VirtualFile> RealVfsDirectory::IterateEntries<RealVfsFile, VfsFile>(
     const FS::DirEntryCallable callback = [this,
                                            &out](const std::filesystem::directory_entry& entry) {
         const auto full_path_string = FS::PathToUTF8String(entry.path());
-
-        out.emplace_back(base.OpenFileFromEntry(full_path_string, entry.file_size(), perms));
+        std::error_code size_ec;
+        const u64 entry_size = entry.file_size(size_ec);
+        out.emplace_back(base.OpenFileFromEntry(
+            full_path_string, size_ec ? std::nullopt : std::optional<u64>{entry_size}, perms));
 
         return true;
     };
@@ -1088,10 +1138,18 @@ bool RealVfsDirectory::RenameSubdirectory(std::string_view src_path, std::string
     return base.RenameDirectory(full_src, full_dest);
 }
 
+Result RealVfsDirectory::CommitDirectory() {
+    return base.FlushFilesUnderPath(path) ? ResultSuccess : ResultUnknown;
+}
+
 std::string RealVfsDirectory::GetFullPath() const {
     auto out = path;
     std::replace(out.begin(), out.end(), '\\', '/');
     return out;
+}
+
+std::filesystem::path RealVfsDirectory::GetLivePath() const {
+    return std::filesystem::path{FS::ToU8String(path)};
 }
 
 std::map<std::string, VfsEntryType, std::less<>> RealVfsDirectory::GetEntries() const {
@@ -1102,9 +1160,13 @@ std::map<std::string, VfsEntryType, std::less<>> RealVfsDirectory::GetEntries() 
     std::map<std::string, VfsEntryType, std::less<>> out;
 
     const FS::DirEntryCallable callback = [&out](const std::filesystem::directory_entry& entry) {
+        std::error_code dir_ec;
+        const bool is_dir = entry.is_directory(dir_ec);
+        if (dir_ec) {
+            return true;
+        }
         const auto filename = FS::PathToUTF8String(entry.path().filename());
-        out.insert_or_assign(filename,
-                             entry.is_directory() ? VfsEntryType::Directory : VfsEntryType::File);
+        out.insert_or_assign(filename, is_dir ? VfsEntryType::Directory : VfsEntryType::File);
         return true;
     };
 

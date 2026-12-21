@@ -48,6 +48,7 @@ std::mutex g_post_commit_mutex;
 PostCommitCallback g_post_commit_callback;
 std::mutex g_fault_hook_mutex;
 SaveJournalFaultHook g_fault_hook;
+SaveJournalDirSyncErrorHook g_dir_sync_error_hook;
 std::atomic<u64> g_next_commit_owner_id{1};
 
 u64 AllocateCommitOwnerId() {
@@ -61,6 +62,28 @@ bool ShouldInjectFault(SaveJournalFaultPoint point, std::string_view rel_path) {
         hook = g_fault_hook;
     }
     return hook && hook(point, rel_path);
+}
+
+std::optional<int> GetInjectedDirSyncError(std::string_view dir_path) {
+    SaveJournalDirSyncErrorHook hook;
+    {
+        std::scoped_lock lk{g_fault_hook_mutex};
+        hook = g_dir_sync_error_hook;
+    }
+    return hook ? hook(dir_path) : std::nullopt;
+}
+
+bool IsIgnorableDirectorySyncError(int err) {
+#ifdef _WIN32
+    // FlushFileBuffers (or opening a directory with GENERIC_WRITE) fails with these codes on
+    // exFAT, FAT32, SMB/CIFS shares, read-only-attributed folders, virtual drives, and Wine.
+    return err == ERROR_INVALID_FUNCTION || err == ERROR_NOT_SUPPORTED ||
+           err == ERROR_ACCESS_DENIED;
+#else
+    // Directory fsync fails with these errno codes on Android FUSE/sdcardfs/exFAT, Linux vfat/CIFS,
+    // and read-only or virtual mounts that do not implement directory metadata sync.
+    return err == EINVAL || err == ENOTSUP || err == EOPNOTSUPP || err == EROFS || err == EBADF;
+#endif
 }
 
 enum class CommitDecisionStatus {
@@ -87,16 +110,39 @@ bool SyncFilePath(const std::filesystem::path& path) {
     CloseHandle(handle);
     return ok != FALSE;
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    int base_flags = 0;
+#ifdef O_CLOEXEC
+    base_flags |= O_CLOEXEC;
+#endif
+    bool opened_rdonly = false;
+    int fd = -1;
+    do {
+        fd = ::open(path.c_str(), O_RDWR | base_flags);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0 && (errno == EACCES || errno == EPERM || errno == EROFS || errno == ETXTBSY)) {
+        do {
+            fd = ::open(path.c_str(), O_RDONLY | base_flags);
+        } while (fd < 0 && errno == EINTR);
+        opened_rdonly = fd >= 0;
+    }
     if (fd < 0) {
         return false;
     }
     bool ok = true;
     while (::fsync(fd) != 0) {
-        if (errno != EINTR) {
-            ok = false;
-            break;
+        const int err = errno;
+        if (err == EINTR) {
+            continue;
         }
+        // Strict POSIX mounts can reject fsync on an O_RDONLY fallback descriptor with
+        // EBADF/EINVAL, and FUSE/virtual mounts without fsync return EINVAL/ENOTSUP/EOPNOTSUPP.
+        if ((opened_rdonly && (err == EBADF || err == EROFS)) || err == EINVAL ||
+            err == ENOTSUP || err == EOPNOTSUPP) {
+            ok = true;
+        } else {
+            ok = false;
+        }
+        break;
     }
     ::close(fd);
     return ok;
@@ -104,34 +150,52 @@ bool SyncFilePath(const std::filesystem::path& path) {
 }
 
 bool SyncDirectoryPath(const std::filesystem::path& dir) {
-    if (ShouldInjectFault(SaveJournalFaultPoint::SyncDirectory, PathToForwardUTF8(dir))) {
+    const auto dir_utf8 = PathToForwardUTF8(dir);
+    if (ShouldInjectFault(SaveJournalFaultPoint::SyncDirectory, dir_utf8)) {
         return false;
+    }
+    if (const auto injected_err = GetInjectedDirSyncError(dir_utf8); injected_err.has_value()) {
+        return IsIgnorableDirectorySyncError(*injected_err);
     }
 #ifdef _WIN32
     const HANDLE handle = CreateFileW(
         dir.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
-        return false;
+        return IsIgnorableDirectorySyncError(static_cast<int>(GetLastError()));
     }
-    const BOOL ok = FlushFileBuffers(handle);
+    if (FlushFileBuffers(handle) != FALSE) {
+        CloseHandle(handle);
+        return true;
+    }
+    const DWORD flush_err = GetLastError();
     CloseHandle(handle);
-    return ok != FALSE;
+    return IsIgnorableDirectorySyncError(static_cast<int>(flush_err));
 #else
     int flags = O_RDONLY;
 #ifdef O_DIRECTORY
     flags |= O_DIRECTORY;
 #endif
-    const int fd = ::open(dir.c_str(), flags);
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = -1;
+    do {
+        fd = ::open(dir.c_str(), flags);
+    } while (fd < 0 && errno == EINTR);
     if (fd < 0) {
-        return false;
+        const int open_err = errno;
+        return open_err == EINVAL || open_err == ENOTSUP || open_err == EOPNOTSUPP;
     }
     bool ok = true;
     while (::fsync(fd) != 0) {
-        if (errno == EINTR) {
+        const int err = errno;
+        if (err == EINTR) {
             continue;
         }
-        ok = false;
+        if (!IsIgnorableDirectorySyncError(err)) {
+            ok = false;
+        }
         break;
     }
     ::close(fd);
@@ -408,6 +472,11 @@ void SetSavePostCommitCallback(PostCommitCallback cb) {
 void SetSaveJournalFaultHookForTest(SaveJournalFaultHook hook) {
     std::scoped_lock lk{g_fault_hook_mutex};
     g_fault_hook = std::move(hook);
+}
+
+void SetSaveJournalDirSyncErrorHookForTest(SaveJournalDirSyncErrorHook hook) {
+    std::scoped_lock lk{g_fault_hook_mutex};
+    g_dir_sync_error_hook = std::move(hook);
 }
 
 struct TransactionalSaveDirectory::TransactionState {
@@ -970,25 +1039,25 @@ struct TransactionalSaveDirectory::TransactionState {
         return false;
     }
 
-    std::filesystem::path WorkTargetPath(std::string_view rel_path) const {
-        if (rel_path.empty()) {
+    std::filesystem::path WorkTargetPath(std::string_view entry_rel_path) const {
+        if (entry_rel_path.empty()) {
             return work_dir;
         }
-        return work_dir / FS::ToU8String(rel_path);
+        return work_dir / FS::ToU8String(entry_rel_path);
     }
 
-    std::filesystem::path LiveTargetPath(std::string_view rel_path) const {
-        if (rel_path.empty()) {
+    std::filesystem::path LiveTargetPath(std::string_view entry_rel_path) const {
+        if (entry_rel_path.empty()) {
             return live_dir;
         }
-        return live_dir / FS::ToU8String(rel_path);
+        return live_dir / FS::ToU8String(entry_rel_path);
     }
 
-    bool IsAncestorTombstonedLocked(std::string_view rel_path) const {
-        if (rel_path.empty()) {
+    bool IsAncestorTombstonedLocked(std::string_view entry_rel_path) const {
+        if (entry_rel_path.empty()) {
             return false;
         }
-        for (const auto& anc : CollectAncestors(rel_path)) {
+        for (const auto& anc : CollectAncestors(entry_rel_path)) {
             if (tombstones.contains(anc)) {
                 return true;
             }
@@ -996,11 +1065,11 @@ struct TransactionalSaveDirectory::TransactionState {
         return false;
     }
 
-    VfsEntryType ResolveEntryTypeLocked(std::string_view rel_path) const {
-        if (rel_path.empty()) {
+    VfsEntryType ResolveEntryTypeLocked(std::string_view entry_rel_path) const {
+        if (entry_rel_path.empty()) {
             return VfsEntryType::Directory;
         }
-        const std::string key{rel_path};
+        const std::string key{entry_rel_path};
         if (staged_files.contains(key)) {
             return VfsEntryType::File;
         }
@@ -1012,7 +1081,7 @@ struct TransactionalSaveDirectory::TransactionState {
         }
         // If an ancestor was replaced by a staged file, nothing below it exists.
         std::string prefix;
-        for (const auto part : FS::SplitPathComponents(rel_path)) {
+        for (const auto part : FS::SplitPathComponents(entry_rel_path)) {
             if (part.empty() || part == ".") {
                 continue;
             }
@@ -1021,7 +1090,7 @@ struct TransactionalSaveDirectory::TransactionState {
             }
             prefix = JoinRelPath(prefix, part);
         }
-        return live_vfs.GetEntryType(JoinRelPath(live_dir_utf8, rel_path));
+        return live_vfs.GetEntryType(JoinRelPath(live_dir_utf8, entry_rel_path));
     }
 
     bool EnsureWorkDirAndParentsLocked(std::string_view rel_dir) {
@@ -1059,23 +1128,23 @@ struct TransactionalSaveDirectory::TransactionState {
         return ok;
     }
 
-    bool MaterializeFileForWriteLocked(const std::string& rel_path, bool copy_existing) {
+    bool MaterializeFileForWriteLocked(const std::string& target_rel_path, bool copy_existing) {
         if (IsCommitLocked()) {
             return false;
         }
-        if (staged_files.contains(rel_path)) {
+        if (staged_files.contains(target_rel_path)) {
             dirty = true;
             return true;
         }
-        if (ResolveEntryTypeLocked(rel_path) != VfsEntryType::File) {
+        if (ResolveEntryTypeLocked(target_rel_path) != VfsEntryType::File) {
             return false;
         }
-        if (!EnsureWorkDirAndParentsLocked(ExtractParentRel(rel_path))) {
+        if (!EnsureWorkDirAndParentsLocked(ExtractParentRel(target_rel_path))) {
             return false;
         }
         if (copy_existing) {
-            const auto src = LiveTargetPath(rel_path);
-            const auto dst = WorkTargetPath(rel_path);
+            const auto src = LiveTargetPath(target_rel_path);
+            const auto dst = WorkTargetPath(target_rel_path);
             std::error_code ec;
             std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing,
                                        ec);
@@ -1085,7 +1154,7 @@ struct TransactionalSaveDirectory::TransactionState {
                 return false;
             }
         }
-        staged_files.insert(rel_path);
+        staged_files.insert(target_rel_path);
         dirty = true;
         ++generation;
         return true;
@@ -1112,17 +1181,20 @@ struct TransactionalSaveDirectory::TransactionState {
         FS::RemoveDirRecursively(WorkTargetPath(rel_dir));
 
         const auto live_target = LiveTargetPath(rel_dir);
-        std::error_code ec;
-        if (std::filesystem::exists(live_target, ec) &&
-            std::filesystem::is_directory(live_target, ec)) {
+        std::error_code status_ec;
+        if (std::filesystem::exists(live_target, status_ec) && !status_ec &&
+            std::filesystem::is_directory(live_target, status_ec) && !status_ec) {
             tombstones.insert(rel_dir);
-            for (const auto& entry : std::filesystem::recursive_directory_iterator(live_target, ec)) {
-                if (ec) {
-                    break;
-                }
-                const auto rel_entry = PathToForwardUTF8(
-                    std::filesystem::relative(entry.path(), live_dir, ec));
-                if (!ec && !rel_entry.empty() && rel_entry != ".") {
+            std::error_code iter_ec;
+            for (std::filesystem::recursive_directory_iterator
+                     it(live_target, std::filesystem::directory_options::skip_permission_denied,
+                        iter_ec),
+                 end;
+                 !iter_ec && it != end; it.increment(iter_ec)) {
+                std::error_code rel_ec;
+                const auto rel_entry =
+                    PathToForwardUTF8(std::filesystem::relative(it->path(), live_dir, rel_ec));
+                if (!rel_ec && !rel_entry.empty() && rel_entry != ".") {
                     tombstones.insert(rel_entry);
                 }
             }
@@ -1556,8 +1628,8 @@ struct TransactionalSaveDirectory::TransactionState {
         // 2. Remove dirs replaced by staged files (if any).
         for (const auto& d : SortPathsDeepestFirst(dirs_to_remove)) {
             const auto target = LiveTargetPath(d);
-            if (std::filesystem::is_directory(target, ec)) {
-                if (!std::filesystem::remove(target, ec)) {
+            if (std::filesystem::is_directory(target, ec) && !ec) {
+                if (!std::filesystem::remove(target, ec) || ec) {
                     rollback_partial();
                     return ResultUnknown;
                 }
@@ -1783,7 +1855,7 @@ struct TransactionalSaveDirectory::TransactionState {
         bool ok{false};
         bool finalized{false};
         std::filesystem::path committed_dir;
-        SaveTransactionMeta meta{};
+        SaveTransactionMeta committed_meta{};
     };
 
     MultiCommitFinalizeResult TryFinalizeCommittedMultiCommitLocked() {
@@ -1810,7 +1882,7 @@ struct TransactionalSaveDirectory::TransactionState {
             .ok = true,
             .finalized = true,
             .committed_dir = live_dir,
-            .meta = meta,
+            .committed_meta = meta,
         };
     }
 };
@@ -1960,39 +2032,40 @@ private:
 
 std::shared_ptr<TransactionalSaveDirectory> TransactionalSaveDirectory::Create(
     const std::filesystem::path& live_dir, RealVfsFilesystem* backing_vfs,
-    SaveTransactionMeta meta, OpenMode perms) {
+    SaveTransactionMeta meta, OpenMode open_perms) {
     const auto canonical = NormalizeLiveDirPath(live_dir);
     const auto key = PathToForwardUTF8(canonical);
 
     std::optional<std::pair<std::filesystem::path, SaveTransactionMeta>> notify_commit;
-    std::shared_ptr<TransactionState> state;
+    std::shared_ptr<TransactionState> tx_state;
     {
         std::scoped_lock lk{g_state_registry_mutex};
         std::erase_if(g_state_registry, [](const auto& kv) { return kv.second.expired(); });
         if (const auto it = g_state_registry.find(key); it != g_state_registry.end()) {
-            state = it->second.lock();
+            tx_state = it->second.lock();
         }
-        if (!state) {
-            state = std::make_shared<TransactionState>(canonical, backing_vfs, std::move(meta));
-            g_state_registry[key] = state;
+        if (!tx_state) {
+            tx_state = std::make_shared<TransactionState>(canonical, backing_vfs, std::move(meta));
+            g_state_registry[key] = tx_state;
         } else {
-            std::scoped_lock state_lk{state->mutex};
-            if (backing_vfs != nullptr && state->backing_vfs == nullptr) {
-                state->backing_vfs = backing_vfs;
+            std::scoped_lock state_lk{tx_state->mutex};
+            if (backing_vfs != nullptr && tx_state->backing_vfs == nullptr) {
+                tx_state->backing_vfs = backing_vfs;
             }
-            if (state->meta.program_id == 0 && meta.program_id != 0) {
-                state->meta = meta;
+            if (tx_state->meta.program_id == 0 && meta.program_id != 0) {
+                tx_state->meta = meta;
             }
-            if (state->recovery_failed) {
-                if (state->RecoverOnOpenLocked(false)) {
-                    notify_commit.emplace(state->live_dir, state->meta);
+            if (tx_state->recovery_failed) {
+                if (tx_state->RecoverOnOpenLocked(false)) {
+                    notify_commit.emplace(tx_state->live_dir, tx_state->meta);
                 }
             }
-            if (!state->recovery_failed && (state->prepared || state->finalize_cleanup_pending) &&
-                state->prepared_by_multi_commit) {
-                const auto fin = state->TryFinalizeCommittedMultiCommitLocked();
+            if (!tx_state->recovery_failed &&
+                (tx_state->prepared || tx_state->finalize_cleanup_pending) &&
+                tx_state->prepared_by_multi_commit) {
+                const auto fin = tx_state->TryFinalizeCommittedMultiCommitLocked();
                 if (fin.finalized) {
-                    notify_commit.emplace(fin.committed_dir, fin.meta);
+                    notify_commit.emplace(fin.committed_dir, fin.committed_meta);
                 }
             }
         }
@@ -2002,7 +2075,8 @@ std::shared_ptr<TransactionalSaveDirectory> TransactionalSaveDirectory::Create(
         InvokePostCommitCallback(notify_commit->first, notify_commit->second);
     }
 
-    return std::make_shared<TransactionalSaveDirectory>(std::move(state), std::string{}, perms);
+    return std::make_shared<TransactionalSaveDirectory>(std::move(tx_state), std::string{},
+                                                        open_perms);
 }
 
 bool TransactionalSaveDirectory::RecoverPendingJournal(const std::filesystem::path& live_dir,
@@ -2038,7 +2112,7 @@ bool TransactionalSaveDirectory::RecoverPendingJournal(const std::filesystem::pa
                     } else {
                         const auto fin = existing->TryFinalizeCommittedMultiCommitLocked();
                         if (fin.finalized) {
-                            notify_commit.emplace(fin.committed_dir, fin.meta);
+                            notify_commit.emplace(fin.committed_dir, fin.committed_meta);
                         }
                         existing_result =
                             fin.ok && !existing->prepared && !existing->finalize_cleanup_pending;
@@ -2085,8 +2159,8 @@ bool TransactionalSaveDirectory::RecoverPendingJournal(const std::filesystem::pa
         return true;
     }
 
-    TransactionState state{canonical, backing_vfs, {}};
-    return !state.recovery_failed;
+    TransactionState recovery_state{canonical, backing_vfs, {}};
+    return !recovery_state.recovery_failed;
 }
 
 TransactionalSaveDirectory::TransactionalSaveDirectory(std::shared_ptr<TransactionState> state_,
@@ -2403,9 +2477,6 @@ bool TransactionalSaveDirectory::RenameSubdirectory(std::string_view src_path,
 
 std::string TransactionalSaveDirectory::GetFullPath() const {
     std::scoped_lock lk{state->mutex};
-    if (state->created_dirs.contains(rel_path)) {
-        return JoinRelPath(state->work_dir_utf8, rel_path);
-    }
     return JoinRelPath(state->live_dir_utf8, rel_path);
 }
 
@@ -2606,8 +2677,9 @@ void TransactionalSaveDirectory::ClearCommitDecision(u64 owner_id) {
     CleanupEmptyJournalDir(state->journal_dir);
 }
 
-const std::filesystem::path& TransactionalSaveDirectory::GetLivePath() const {
-    return state->live_dir;
+std::filesystem::path TransactionalSaveDirectory::GetLivePath() const {
+    std::scoped_lock lk{state->mutex};
+    return state->LiveTargetPath(rel_path);
 }
 
 bool TransactionalSaveDirectory::IsDirty() const {

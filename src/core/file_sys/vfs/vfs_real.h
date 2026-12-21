@@ -59,6 +59,9 @@ public:
     // encountered a pending writeback error.
     bool CloseFilesUnderPath(std::string_view dir_path);
     bool CloseFilesUnderPaths(const std::vector<std::string>& dir_paths);
+    // Flushes every open writable FileReference under dir_path without closing handles. Returns
+    // false if any reference failed to flush or encountered a pending writeback error.
+    bool FlushFilesUnderPath(std::string_view dir_path);
     void RegisterWritebackObserver(std::string_view dir_path,
                                    std::shared_ptr<std::atomic_bool> failed);
     bool RenameDirectory(std::string_view old_path, std::string_view new_path);
@@ -123,6 +126,7 @@ private:
                                     const std::vector<std::string_view>& dir_paths);
     void CloseReferenceLocked(FileReference& reference);
     void CloseFileLocked(FileReference& reference);
+    void NotifyWritebackObserversLocked(const FileReference& reference);
     void EvictSingleReferenceLocked();
     void InsertReferenceIntoListLocked(FileReference& reference);
     void RemoveReferenceFromListLocked(FileReference& reference);
@@ -187,7 +191,9 @@ public:
     Result DeleteFileWithResult(std::string_view name) override;
     bool Rename(std::string_view name) override;
     bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path) override;
+    Result CommitDirectory() override;
     std::string GetFullPath() const override;
+    std::filesystem::path GetLivePath() const override;
     std::map<std::string, VfsEntryType, std::less<>> GetEntries() const override;
 
     RealVfsFilesystem& GetFilesystem() const {

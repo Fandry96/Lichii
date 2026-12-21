@@ -549,6 +549,11 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "their resolution, details and supported controllers and depending on this setting.\n"
               "Setting to Handheld can help improve performance for low end systems."));
     INSERT(Settings, current_user, QString(), QString());
+    INSERT(Settings, enable_save_journal, tr("Transactional save journaling"),
+           tr("Stages Account and Device save writes in a crash-safe journal and publishes them "
+              "atomically when the game commits its save.\n"
+              "Prevents partially written or corrupted save files if the emulator or PC crashes "
+              "mid-save."));
 
     // Controls
 

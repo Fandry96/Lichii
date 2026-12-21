@@ -6,6 +6,7 @@
 #pragma once
 
 #include <atomic>
+#include <filesystem>
 #include <functional>
 #include <map>
 #include <memory>
@@ -224,22 +225,6 @@ public:
         return {};
     }
 
-    virtual RealVfsDirectory* AsRealDirectory() {
-        return nullptr;
-    }
-
-    virtual bool SupportsTwoPhaseCommit() const {
-        return false;
-    }
-
-    virtual Result PrepareCommit(u64 owner_id = 0, std::string_view decision_path = {});
-    virtual Result FinalizeCommit(u64 owner_id = 0);
-    virtual bool RevertPreparedCommit(u64 owner_id = 0);
-    virtual std::string GetCommitDecisionPath(u64 owner_id) const;
-    virtual std::string GetCommitMarkerPath() const;
-    virtual Result RecordCommitDecision(u64 owner_id, const std::vector<std::string>& marker_paths);
-    virtual void ClearCommitDecision(u64 owner_id);
-
     // Retrieves the file located at path as if the current directory was root. Returns nullptr if
     // not found.
     virtual VirtualFile GetFileRelative(std::string_view path) const;
@@ -325,15 +310,6 @@ public:
     // Returns whether or not this directory was renamed to name.
     virtual bool Rename(std::string_view name) = 0;
 
-    // Renames a subdirectory specified by src_path to dest_path relative to this directory.
-    virtual bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path);
-
-    // Commits any pending directory-level transaction state.
-    virtual Result CommitDirectory();
-
-    // Rolls back any uncommitted directory-level transaction state.
-    virtual Result RollbackDirectory();
-
     // Returns whether or not the file with name src was successfully copied to a new file with name
     // dest.
     virtual bool Copy(std::string_view src, std::string_view dest);
@@ -344,6 +320,35 @@ public:
 
     // Returns the full path of this directory as a string, recursively
     virtual std::string GetFullPath() const;
+
+    // Renames a subdirectory specified by src_path to dest_path relative to this directory.
+    virtual bool RenameSubdirectory(std::string_view src_path, std::string_view dest_path);
+
+    // Commits any pending directory-level transaction state.
+    virtual Result CommitDirectory();
+
+    // Rolls back any uncommitted directory-level transaction state.
+    virtual Result RollbackDirectory();
+
+    virtual RealVfsDirectory* AsRealDirectory() {
+        return nullptr;
+    }
+
+    virtual bool SupportsTwoPhaseCommit() const {
+        return false;
+    }
+
+    virtual Result PrepareCommit(u64 owner_id = 0, std::string_view decision_path = {});
+    virtual Result FinalizeCommit(u64 owner_id = 0);
+    virtual bool RevertPreparedCommit(u64 owner_id = 0);
+    virtual std::string GetCommitDecisionPath(u64 owner_id) const;
+    virtual std::string GetCommitMarkerPath() const;
+    virtual Result RecordCommitDecision(u64 owner_id, const std::vector<std::string>& marker_paths);
+    virtual void ClearCommitDecision(u64 owner_id);
+
+    // Returns the live host filesystem path for host-backed directories, or an empty path for
+    // virtual/in-memory directories.
+    virtual std::filesystem::path GetLivePath() const;
 };
 
 // A convenience partial-implementation of VfsDirectory that stubs out methods that should only work

@@ -1096,6 +1096,13 @@ void ConfigureDialog::BuildSystem(int system_page) {
                              QStringLiteral("sdmc_directory_edit|%1").arg(tr("SD card")),
                              QStringLiteral("save_directory_edit|%1").arg(tr("Save data"))},
                             filesystem_tab_name},
+            AdvancedSection{
+                tr("Save data"),
+                {},
+                {QStringLiteral("enable_save_journal|%1|%2")
+                     .arg(tr("Transactional save journaling"),
+                          tr("Protects save data from corruption if a crash interrupts saving"))},
+                filesystem_tab_name},
             AdvancedSection{tr("Patch manager"),
                             {},
                             {QStringLiteral("load_path_edit|%1").arg(tr("Mod load root"))},
