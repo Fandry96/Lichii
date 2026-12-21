@@ -462,11 +462,12 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "on all other drivers."));
     INSERT(Settings, shader_float16_mode, tr("Shader float16 math:"),
            tr("Controls whether Vulkan guest shaders use native 16-bit floating-point "
-              "arithmetic.\nAuto disables float16 on GPUs with known driver bugs (NVIDIA "
-              "Ampere+, AMD, Intel Windows).\nOn keeps hardware float16 enabled even when a "
-              "driver workaround would disable it.\nOff forces FP32 emulation for guest "
-              "shaders.\nThe EDEN_NX2_ALLOW_FLOAT16 environment variable (1/0) overrides this "
-              "setting."));
+              "arithmetic.\nAuto disables guest float16 on GPUs with known driver bugs (NVIDIA "
+              "Ampere+, AMD, Intel Windows) and also disables host float16 on AMD and Intel "
+              "Windows.\nOn bypasses driver workarounds, keeping hardware float16 enabled for "
+              "guest and host shaders.\nOff forces FP32 emulation for guest shaders while keeping "
+              "host float16 enabled on unaffected drivers.\nThe EDEN_NX2_ALLOW_FLOAT16 environment "
+              "variable (1/0) overrides this setting."));
     INSERT(
         Settings, use_reactive_flushing, tr("Enable Reactive Flushing"),
         tr("Uses reactive flushing instead of predictive flushing, allowing more accurate memory "

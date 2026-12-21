@@ -578,13 +578,14 @@ FN_MAX_LIMIT_LIST
         return features.features.shaderFloat64;
     }
 
-    /// Returns true if the device supports float16 natively.
+    /// Returns true if guest shaders may use native float16 arithmetic.
     bool IsFloat16Supported() const {
         return float16_math;
     }
 
-    /// Whether host-only shaders (frame generation) may use float16. Unlike IsFloat16Supported, it
-    /// stays on under the NVIDIA Ampere workaround, which concerns guest shaders only.
+    /// Whether host-only shaders (present filters, upscalers, frame generation) may use float16.
+    /// Unlike IsFloat16Supported, it stays on under the NVIDIA Ampere workaround and guest-only
+    /// Off overrides, which concern guest shaders only.
     bool IsHostFloat16Supported() const {
         return host_float16_supported;
     }

@@ -756,9 +756,6 @@ struct Values {
     SwitchableSetting<bool> enable_compute_pipelines{linkage, false, "enable_compute_pipelines",
                                                      Category::RendererAdvanced};
 
-    SwitchableSetting<ShaderFloat16Mode> shader_float16_mode{
-        linkage, ShaderFloat16Mode::Auto, "shader_float16_mode", Category::RendererAdvanced};
-
     SwitchableSetting<bool> use_video_framerate{linkage, false, "use_video_framerate",
                                                 Category::RendererAdvanced};
 
@@ -900,6 +897,9 @@ struct Values {
 
     SwitchableSetting<MeshShaderMode> mesh_shaders{linkage, MeshShaderMode::Automatic,
                                                    "mesh_shaders", Category::RendererExtensions};
+
+    SwitchableSetting<ShaderFloat16Mode> shader_float16_mode{
+        linkage, ShaderFloat16Mode::Auto, "shader_float16_mode", Category::RendererExtensions};
 
     Setting<bool> renderer_debug{linkage, false, "debug", Category::RendererDebug};
     Setting<bool> renderer_shader_feedback{linkage, false, "shader_feedback",
