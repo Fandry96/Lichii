@@ -61,13 +61,12 @@ NfcDevice::NfcDevice(Core::HID::NpadIdType npad_id_, Core::System& system_,
 }
 
 NfcDevice::~NfcDevice() {
+    if (is_controller_set) {
+        npad_device->DeleteCallback(callback_key);
+        is_controller_set = false;
+    }
     service_context.CloseEvent(activate_event);
     service_context.CloseEvent(deactivate_event);
-    if (!is_controller_set) {
-        return;
-    }
-    npad_device->DeleteCallback(callback_key);
-    is_controller_set = false;
 };
 
 void NfcDevice::NpadUpdate(Core::HID::ControllerTriggerType type) {
@@ -83,8 +82,11 @@ void NfcDevice::NpadUpdate(Core::HID::ControllerTriggerType type) {
         return;
     }
 
-    if (!is_initialized) {
-        return;
+    {
+        std::scoped_lock lock{device_mutex};
+        if (!is_initialized) {
+            return;
+        }
     }
 
     if (!npad_device->IsConnected()) {
@@ -103,6 +105,10 @@ void NfcDevice::NpadUpdate(Core::HID::ControllerTriggerType type) {
     }
 
     const auto nfc_status = npad_device->GetNfc();
+    std::scoped_lock lock{device_mutex};
+    if (!is_initialized) {
+        return;
+    }
     switch (nfc_status.state) {
     case Common::Input::NfcState::NewAmiibo:
         LoadNfcTag(nfc_status.protocol, nfc_status.tag_type, nfc_status.uuid_length,
@@ -188,7 +194,7 @@ void NfcDevice::CloseNfcTag() {
     LOG_INFO(Service_NFC, "Remove nfc tag");
 
     if (device_state == DeviceState::TagMounted) {
-        Unmount();
+        UnmountLocked();
     }
 
     device_state = DeviceState::TagRemoved;
@@ -207,38 +213,53 @@ Kernel::KReadableEvent& NfcDevice::GetDeactivateEvent() const {
 }
 
 void NfcDevice::Initialize() {
-    device_state = npad_device->HasNfc() ? DeviceState::Initialized : DeviceState::Unavailable;
+    const bool has_nfc = npad_device->HasNfc();
+    const bool added_handle = has_nfc ? npad_device->AddNfcHandle() : false;
+
+    std::scoped_lock lock{device_mutex};
+    device_state = has_nfc ? DeviceState::Initialized : DeviceState::Unavailable;
     encrypted_tag_data = {};
     tag_data = {};
-
-    if (device_state != DeviceState::Initialized) {
-        return;
-    }
-
-    is_initialized = npad_device->AddNfcHandle();
+    is_initialized = has_nfc ? added_handle : false;
 }
 
 void NfcDevice::Finalize() {
-    if (npad_device->IsConnected()) {
-        if (device_state == DeviceState::TagMounted) {
-            Unmount();
+    bool should_stop_polling = false;
+    bool should_remove_handle = false;
+    {
+        std::scoped_lock lock{device_mutex};
+        if (npad_device->IsConnected()) {
+            if (device_state == DeviceState::TagMounted) {
+                UnmountLocked();
+            }
+            if (device_state == DeviceState::SearchingForTag ||
+                device_state == DeviceState::TagFound ||
+                device_state == DeviceState::TagRemoved) {
+                if (device_state == DeviceState::TagFound) {
+                    CloseNfcTag();
+                }
+                should_stop_polling = true;
+            }
         }
-        if (device_state == DeviceState::SearchingForTag ||
-            device_state == DeviceState::TagFound ||
-            device_state == DeviceState::TagRemoved) {
-            StopDetection();
+
+        if (device_state != DeviceState::Unavailable) {
+            should_remove_handle = true;
         }
+
+        device_state = DeviceState::Unavailable;
+        is_initialized = false;
     }
 
-    if (device_state != DeviceState::Unavailable) {
+    if (should_stop_polling) {
+        npad_device->StopNfcPolling();
+    }
+    if (should_remove_handle) {
         npad_device->RemoveNfcHandle();
     }
-
-    device_state = DeviceState::Unavailable;
-    is_initialized = false;
 }
 
 Result NfcDevice::StartDetection(NfcProtocol allowed_protocol) {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::Initialized && device_state != DeviceState::TagRemoved) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         return ResultWrongDeviceState;
@@ -255,25 +276,39 @@ Result NfcDevice::StartDetection(NfcProtocol allowed_protocol) {
 }
 
 Result NfcDevice::StopDetection() {
-    if (device_state == DeviceState::Initialized) {
-        return ResultSuccess;
+    bool should_stop_polling = false;
+    {
+        std::scoped_lock lock{device_mutex};
+        if (device_state == DeviceState::Initialized) {
+            return ResultSuccess;
+        }
+
+        if (device_state == DeviceState::TagFound || device_state == DeviceState::TagMounted) {
+            CloseNfcTag();
+        }
+
+        if (device_state == DeviceState::SearchingForTag ||
+            device_state == DeviceState::TagRemoved) {
+            device_state = DeviceState::Initialized;
+            should_stop_polling = true;
+        } else {
+            LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
+            return ResultWrongDeviceState;
+        }
     }
 
-    if (device_state == DeviceState::TagFound || device_state == DeviceState::TagMounted) {
-        CloseNfcTag();
-    }
-
-    if (device_state == DeviceState::SearchingForTag || device_state == DeviceState::TagRemoved) {
+    if (should_stop_polling) {
         npad_device->StopNfcPolling();
-        device_state = DeviceState::Initialized;
-        return ResultSuccess;
     }
-
-    LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
-    return ResultWrongDeviceState;
+    return ResultSuccess;
 }
 
 Result NfcDevice::GetTagInfo(NFP::TagInfo& tag_info) const {
+    std::scoped_lock lock{device_mutex};
+    return GetTagInfoLocked(tag_info);
+}
+
+Result NfcDevice::GetTagInfoLocked(NFP::TagInfo& tag_info) const {
     if (device_state != DeviceState::TagFound && device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -296,6 +331,7 @@ Result NfcDevice::GetTagInfo(NFP::TagInfo& tag_info) const {
 
 Result NfcDevice::ReadMifare(std::span<const MifareReadBlockParameter> parameters,
                              std::span<MifareReadBlockData> read_block_data) const {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagFound && device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -304,10 +340,8 @@ Result NfcDevice::ReadMifare(std::span<const MifareReadBlockParameter> parameter
         return ResultWrongDeviceState;
     }
 
-    Result result = ResultSuccess;
-
     TagInfo tag_info{};
-    result = GetTagInfo(tag_info);
+    const Result result = GetTagInfoLocked(tag_info);
 
     if (result.IsError()) {
         return result;
@@ -329,63 +363,58 @@ Result NfcDevice::ReadMifare(std::span<const MifareReadBlockParameter> parameter
         }
     }
 
-    constexpr std::size_t BatchSize =
-        std::tuple_size_v<decltype(Common::Input::MifareRequest::data)>;
-
-    // Pack only active commands densely into 16-entry driver batches so both virtual and physical
-    // Joy-Con backends return dense responses that scatter cleanly back to each input index.
-    Common::Input::MifareRequest request{};
-    std::array<std::size_t, BatchSize> slot_to_input{};
-    std::size_t packed = 0;
-
-    const auto dispatch_batch = [&]() -> Result {
-        if (packed == 0) {
-            return ResultSuccess;
-        }
-        Common::Input::MifareRequest out_data{};
-        if (!npad_device->ReadMifareData(request, out_data)) {
-            return ResultMifareError288;
-        }
-        for (std::size_t i = 0; i < packed; i++) {
-            if (static_cast<MifareCmd>(out_data.data[i].command) == MifareCmd::None) {
-                continue;
-            }
-            read_block_data[slot_to_input[i]] = {
-                .data = out_data.data[i].data,
-                .sector_number = out_data.data[i].sector,
-            };
-        }
-        request = {};
-        packed = 0;
-        return ResultSuccess;
-    };
+    // Pack all active commands densely and dispatch them in one driver call so VirtualAmiibo reads
+    // under a single lock and physical Joy-Con hardware pins the tag UUID across >16-block batches.
+    std::vector<Common::Input::MifareData> requests;
+    std::vector<std::size_t> slot_to_input;
+    requests.reserve(parameters.size());
+    slot_to_input.reserve(parameters.size());
 
     for (std::size_t i = 0; i < parameters.size(); i++) {
         const auto& param = parameters[i];
         if (param.sector_key.command == MifareCmd::None) {
             continue;
         }
-        request.data[packed].command = static_cast<u8>(param.sector_key.command);
-        request.data[packed].sector = param.sector_number;
-        memcpy(request.data[packed].key.data(), param.sector_key.sector_key.data(),
-               sizeof(KeyData));
-        slot_to_input[packed] = i;
-        ++packed;
-        if (packed == BatchSize) {
-            if (const Result batch_result = dispatch_batch(); batch_result.IsError()) {
-                return batch_result;
-            }
-        }
+        Common::Input::MifareData entry{};
+        entry.command = static_cast<u8>(param.sector_key.command);
+        entry.sector = param.sector_number;
+        memcpy(entry.key.data(), param.sector_key.sector_key.data(), sizeof(KeyData));
+        requests.push_back(entry);
+        slot_to_input.push_back(i);
     }
 
-    return dispatch_batch();
+    if (requests.empty()) {
+        return ResultSuccess;
+    }
+
+    std::vector<Common::Input::MifareData> responses(requests.size());
+    const auto read_state = npad_device->ReadMifareData(requests, responses);
+    if (read_state == Common::Input::NfcState::AmiiboRemoved) {
+        return ResultTagRemoved;
+    }
+    if (read_state != Common::Input::NfcState::Success) {
+        return ResultMifareError288;
+    }
+
+    for (std::size_t i = 0; i < responses.size(); i++) {
+        if (static_cast<MifareCmd>(responses[i].command) == MifareCmd::None) {
+            continue;
+        }
+        read_block_data[slot_to_input[i]] = {
+            .data = responses[i].data,
+            .sector_number = responses[i].sector,
+        };
+    }
+
+    return ResultSuccess;
 }
 
 Result NfcDevice::WriteMifare(std::span<const MifareWriteBlockParameter> parameters) {
+    std::scoped_lock lock{device_mutex};
     Result result = ResultSuccess;
 
     TagInfo tag_info{};
-    result = GetTagInfo(tag_info);
+    result = GetTagInfoLocked(tag_info);
 
     if (result.IsError()) {
         return result;
@@ -436,6 +465,11 @@ Result NfcDevice::SendCommandByPassThrough(const s64& timeout, std::span<const u
 }
 
 Result NfcDevice::Mount(NFP::ModelType model_type, NFP::MountTarget mount_target_) {
+    std::scoped_lock lock{device_mutex};
+    return MountLocked(model_type, mount_target_);
+}
+
+Result NfcDevice::MountLocked(NFP::ModelType model_type, NFP::MountTarget mount_target_) {
     bool is_corrupted = false;
 
     if (model_type != NFP::ModelType::Amiibo) {
@@ -494,6 +528,11 @@ Result NfcDevice::Mount(NFP::ModelType model_type, NFP::MountTarget mount_target
 }
 
 Result NfcDevice::Unmount() {
+    std::scoped_lock lock{device_mutex};
+    return UnmountLocked();
+}
+
+Result NfcDevice::UnmountLocked() {
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -504,7 +543,7 @@ Result NfcDevice::Unmount() {
 
     // Save data before unloading the amiibo
     if (is_data_moddified) {
-        Flush();
+        FlushLocked();
     }
 
     device_state = DeviceState::TagFound;
@@ -515,6 +554,11 @@ Result NfcDevice::Unmount() {
 }
 
 Result NfcDevice::Flush() {
+    std::scoped_lock lock{device_mutex};
+    return FlushLocked();
+}
+
+Result NfcDevice::FlushLocked() {
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -538,7 +582,7 @@ Result NfcDevice::Flush() {
 
     tag_data.write_counter++;
 
-    const auto result = FlushWithBreak(NFP::BreakType::Normal);
+    const auto result = FlushWithBreakLocked(NFP::BreakType::Normal);
 
     is_data_moddified = false;
 
@@ -546,6 +590,7 @@ Result NfcDevice::Flush() {
 }
 
 Result NfcDevice::FlushDebug() {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -561,7 +606,7 @@ Result NfcDevice::FlushDebug() {
 
     tag_data.write_counter++;
 
-    const auto result = FlushWithBreak(NFP::BreakType::Normal);
+    const auto result = FlushWithBreakLocked(NFP::BreakType::Normal);
 
     is_data_moddified = false;
 
@@ -569,6 +614,11 @@ Result NfcDevice::FlushDebug() {
 }
 
 Result NfcDevice::FlushWithBreak(NFP::BreakType break_type) {
+    std::scoped_lock lock{device_mutex};
+    return FlushWithBreakLocked(break_type);
+}
+
+Result NfcDevice::FlushWithBreakLocked(NFP::BreakType break_type) {
     if (break_type != NFP::BreakType::Normal) {
         LOG_ERROR(Service_NFC, "Break type not implemented {}", break_type);
         return ResultWrongDeviceState;
@@ -602,6 +652,7 @@ Result NfcDevice::FlushWithBreak(NFP::BreakType break_type) {
 }
 
 Result NfcDevice::Restore() {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagFound) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -612,7 +663,7 @@ Result NfcDevice::Restore() {
 
     NFC::TagInfo tag_info{};
     std::array<u8, sizeof(NFP::EncryptedNTAG215File)> data{};
-    Result result = GetTagInfo(tag_info);
+    Result result = GetTagInfoLocked(tag_info);
 
     if (result.IsError()) {
         return result;
@@ -678,6 +729,11 @@ Result NfcDevice::Restore() {
 }
 
 Result NfcDevice::GetCommonInfo(NFP::CommonInfo& common_info) const {
+    std::scoped_lock lock{device_mutex};
+    return GetCommonInfoLocked(common_info);
+}
+
+Result NfcDevice::GetCommonInfoLocked(NFP::CommonInfo& common_info) const {
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -704,6 +760,7 @@ Result NfcDevice::GetCommonInfo(NFP::CommonInfo& common_info) const {
 }
 
 Result NfcDevice::GetModelInfo(NFP::ModelInfo& model_info) const {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -725,6 +782,7 @@ Result NfcDevice::GetModelInfo(NFP::ModelInfo& model_info) const {
 }
 
 Result NfcDevice::GetRegisterInfo(NFP::RegisterInfo& register_info) const {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -761,6 +819,7 @@ Result NfcDevice::GetRegisterInfo(NFP::RegisterInfo& register_info) const {
 }
 
 Result NfcDevice::GetRegisterInfoPrivate(NFP::RegisterInfoPrivate& register_info) const {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -794,6 +853,7 @@ Result NfcDevice::GetRegisterInfoPrivate(NFP::RegisterInfoPrivate& register_info
 }
 
 Result NfcDevice::GetAdminInfo(NFP::AdminInfo& admin_info) const {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -845,6 +905,11 @@ Result NfcDevice::GetAdminInfo(NFP::AdminInfo& admin_info) const {
 }
 
 Result NfcDevice::DeleteRegisterInfo() {
+    std::scoped_lock lock{device_mutex};
+    return DeleteRegisterInfoLocked();
+}
+
+Result NfcDevice::DeleteRegisterInfoLocked() {
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -874,10 +939,11 @@ Result NfcDevice::DeleteRegisterInfo() {
     tag_data.settings.settings.font_region.Assign(0);
     tag_data.settings.settings.amiibo_initialized.Assign(0);
 
-    return Flush();
+    return FlushLocked();
 }
 
 Result NfcDevice::SetRegisterInfoPrivate(const NFP::RegisterInfoPrivate& register_info) {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -909,14 +975,15 @@ Result NfcDevice::SetRegisterInfoPrivate(const NFP::RegisterInfoPrivate& registe
 
     UpdateRegisterInfoCrc();
 
-    return Flush();
+    return FlushLocked();
 }
 
 Result NfcDevice::Format() {
+    std::scoped_lock lock{device_mutex};
     Result result = ResultSuccess;
 
     if (device_state == DeviceState::TagFound) {
-        result = Mount(NFP::ModelType::Amiibo, NFP::MountTarget::All);
+        result = MountLocked(NFP::ModelType::Amiibo, NFP::MountTarget::All);
     }
 
     // We are formatting all data. Corruption is not an issue.
@@ -925,13 +992,14 @@ Result NfcDevice::Format() {
         return result;
     }
 
-    DeleteApplicationArea();
-    DeleteRegisterInfo();
+    DeleteApplicationAreaLocked();
+    DeleteRegisterInfoLocked();
 
-    return Flush();
+    return FlushLocked();
 }
 
 Result NfcDevice::OpenApplicationArea(u32 access_id) {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -961,6 +1029,7 @@ Result NfcDevice::OpenApplicationArea(u32 access_id) {
 }
 
 Result NfcDevice::GetApplicationAreaId(u32& application_area_id) const {
+    std::scoped_lock lock{device_mutex};
     application_area_id = {};
 
     if (device_state != DeviceState::TagMounted) {
@@ -987,6 +1056,7 @@ Result NfcDevice::GetApplicationAreaId(u32& application_area_id) const {
 }
 
 Result NfcDevice::GetApplicationArea(std::span<u8> data) const {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1017,6 +1087,7 @@ Result NfcDevice::GetApplicationArea(std::span<u8> data) const {
 }
 
 Result NfcDevice::SetApplicationArea(std::span<const u8> data) {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1062,6 +1133,7 @@ Result NfcDevice::SetApplicationArea(std::span<const u8> data) {
 }
 
 Result NfcDevice::CreateApplicationArea(u32 access_id, std::span<const u8> data) {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1075,10 +1147,15 @@ Result NfcDevice::CreateApplicationArea(u32 access_id, std::span<const u8> data)
         return ResultApplicationAreaExist;
     }
 
-    return RecreateApplicationArea(access_id, data);
+    return RecreateApplicationAreaLocked(access_id, data);
 }
 
 Result NfcDevice::RecreateApplicationArea(u32 access_id, std::span<const u8> data) {
+    std::scoped_lock lock{device_mutex};
+    return RecreateApplicationAreaLocked(access_id, data);
+}
+
+Result NfcDevice::RecreateApplicationAreaLocked(u32 access_id, std::span<const u8> data) {
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1127,10 +1204,15 @@ Result NfcDevice::RecreateApplicationArea(u32 access_id, std::span<const u8> dat
 
     UpdateRegisterInfoCrc();
 
-    return Flush();
+    return FlushLocked();
 }
 
 Result NfcDevice::DeleteApplicationArea() {
+    std::scoped_lock lock{device_mutex};
+    return DeleteApplicationAreaLocked();
+}
+
+Result NfcDevice::DeleteApplicationAreaLocked() {
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFP, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1165,10 +1247,11 @@ Result NfcDevice::DeleteApplicationArea() {
 
     UpdateRegisterInfoCrc();
 
-    return Flush();
+    return FlushLocked();
 }
 
 Result NfcDevice::ExistsApplicationArea(bool& has_application_area) const {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1188,6 +1271,7 @@ Result NfcDevice::ExistsApplicationArea(bool& has_application_area) const {
 }
 
 Result NfcDevice::GetAll(NFP::NfpData& data) const {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1204,7 +1288,7 @@ Result NfcDevice::GetAll(NFP::NfpData& data) const {
     NFP::CommonInfo common_info{};
     const u64 application_id = tag_data.application_id;
 
-    GetCommonInfo(common_info);
+    GetCommonInfoLocked(common_info);
 
     data = {
         .magic = tag_data.constant_value,
@@ -1235,6 +1319,7 @@ Result NfcDevice::GetAll(NFP::NfpData& data) const {
 }
 
 Result NfcDevice::SetAll(const NFP::NfpData& data) {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1273,6 +1358,7 @@ Result NfcDevice::SetAll(const NFP::NfpData& data) {
 }
 
 Result NfcDevice::BreakTag(NFP::BreakType break_type) {
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1288,7 +1374,7 @@ Result NfcDevice::BreakTag(NFP::BreakType break_type) {
 
     // TODO: Complete this implementation
 
-    return FlushWithBreak(break_type);
+    return FlushWithBreakLocked(break_type);
 }
 
 Result NfcDevice::HasBackup(const UniqueSerialNumber& uid, std::size_t uuid_size) const {
@@ -1384,6 +1470,8 @@ Result NfcDevice::WriteBackupData(const NFP::TagUuid& tag_uid, std::span<const u
 }
 
 Result NfcDevice::WriteNtf(std::span<const u8> data) {
+    (void)data;
+    std::scoped_lock lock{device_mutex};
     if (device_state != DeviceState::TagMounted) {
         LOG_ERROR(Service_NFC, "Wrong device state {}", device_state);
         if (device_state == DeviceState::TagRemoved) {
@@ -1559,6 +1647,7 @@ u64 NfcDevice::GetHandle() const {
 }
 
 DeviceState NfcDevice::GetCurrentState() const {
+    std::scoped_lock lock{device_mutex};
     return device_state;
 }
 

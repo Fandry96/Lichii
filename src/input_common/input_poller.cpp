@@ -863,6 +863,12 @@ public:
         return input_engine->ReadMifareData(identifier, request, out_data);
     }
 
+    Common::Input::NfcState ReadMifareData(
+        std::span<const Common::Input::MifareData> requests,
+        std::span<Common::Input::MifareData> out_data) override {
+        return input_engine->ReadMifareData(identifier, requests, out_data);
+    }
+
     Common::Input::NfcState WriteMifareData(const Common::Input::MifareRequest& request) override {
         return input_engine->WriteMifareData(identifier, request);
     }

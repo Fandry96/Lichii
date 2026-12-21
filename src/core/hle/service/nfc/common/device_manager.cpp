@@ -44,13 +44,12 @@ DeviceManager::DeviceManager(Core::System& system_, KernelHelpers::ServiceContex
 }
 
 DeviceManager ::~DeviceManager() {
-    if (is_initialized) {
-        Finalize();
-    }
+    Finalize();
     service_context.CloseEvent(availability_change_event);
 }
 
 Result DeviceManager::Initialize() {
+    std::scoped_lock lock{mutex};
     for (auto& device : devices) {
         device->Initialize();
     }
@@ -59,6 +58,10 @@ Result DeviceManager::Initialize() {
 }
 
 Result DeviceManager::Finalize() {
+    std::scoped_lock lock{mutex};
+    if (!is_initialized) {
+        return ResultSuccess;
+    }
     for (auto& device : devices) {
         device->Finalize();
     }

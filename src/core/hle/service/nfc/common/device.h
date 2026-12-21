@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <mutex>
 #include <span>
 
 #include "common/common_types.h"
@@ -105,6 +106,15 @@ private:
     bool LoadNfcTag(u8 protocol, u8 tag_type, u8 uuid_length, UniqueSerialNumber uuid);
     bool LoadAmiiboData();
     void CloseNfcTag();
+    Result GetTagInfoLocked(TagInfo& tag_info) const;
+    Result MountLocked(NFP::ModelType model_type, NFP::MountTarget mount_target_);
+    Result UnmountLocked();
+    Result FlushLocked();
+    Result FlushWithBreakLocked(NFP::BreakType break_type);
+    Result GetCommonInfoLocked(NFP::CommonInfo& common_info) const;
+    Result DeleteRegisterInfoLocked();
+    Result RecreateApplicationAreaLocked(u32 access_id, std::span<const u8> data);
+    Result DeleteApplicationAreaLocked();
 
     NFP::AmiiboName GetAmiiboName(const NFP::AmiiboSettings& settings) const;
     void SetAmiiboName(NFP::AmiiboSettings& settings, const NFP::AmiiboName& amiibo_name) const;
@@ -127,6 +137,7 @@ private:
     Kernel::KEvent* deactivate_event = nullptr;
     Kernel::KEvent* availability_change_event = nullptr;
 
+    mutable std::mutex device_mutex;
     bool is_initialized{};
     NfcProtocol allowed_protocols{};
     DeviceState device_state{DeviceState::Unavailable};

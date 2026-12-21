@@ -481,6 +481,8 @@ public:
     /// Returns true if the nfc tag was readable
     bool ReadMifareData(const Common::Input::MifareRequest& request,
                         Common::Input::MifareRequest& out_data);
+    Common::Input::NfcState ReadMifareData(std::span<const Common::Input::MifareData> requests,
+                                           std::span<Common::Input::MifareData> out_data);
 
     /// Returns true if the nfc tag was written
     bool WriteMifareData(const Common::Input::MifareRequest& request);

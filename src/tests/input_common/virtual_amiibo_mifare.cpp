@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <vector>
 
 #ifndef _WIN32
@@ -310,6 +312,123 @@ TEST_CASE("Empty-span WriteMifareData respects base NotSupported and WrongDevice
     InputCommon::VirtualAmiibo idle_amiibo{"virtual_amiibo_empty_span"};
     CHECK(idle_amiibo.WriteMifareData(kPad, std::span<const Common::Input::MifareData>{}) ==
           Common::Input::NfcState::WrongDeviceState);
+}
+
+TEST_CASE("VirtualAmiibo synchronizes concurrent UI LoadAmiibo/CloseAmiibo against HLE MIFARE I/O",
+          "[input_common][nfc][mifare]") {
+    Tests::TempDir temp{"virtual-amiibo-mt"};
+    auto fig_a = MakeMifareImage(0x00);
+    auto fig_b = MakeMifareImage(0x00);
+    for (std::size_t block = 0; block < 64; ++block) {
+        std::fill_n(fig_a.data() + block * kBlockSize, kBlockSize, u8{0xA5});
+        std::fill_n(fig_b.data() + block * kBlockSize, kBlockSize, u8{0x5A});
+    }
+    const auto file_a = WriteTempFile(temp.Path(), "fig_a.sky", fig_a);
+    const auto utf8_a = Common::FS::PathToUTF8String(file_a);
+
+    InputCommon::VirtualAmiibo amiibo{"virtual_amiibo_mt"};
+    StartPolling(amiibo);
+
+    // Register an NFC callback that re-enters VirtualAmiibo getters and MIFARE reads to prove
+    // SetNfc(...) is never invoked while VirtualAmiibo::mutex is held.
+    std::atomic<std::size_t> callback_invocations{0};
+    std::atomic<bool> saw_torn_block{false};
+    const int cb_key = amiibo.SetCallback(InputCommon::InputIdentifier{
+        .identifier = kPad,
+        .type = EngineInputType::Nfc,
+        .index = 0,
+        .callback =
+            InputCommon::UpdateCallback{
+                .on_change =
+                    [&] {
+                        (void)amiibo.GetAmiiboState();
+                        (void)amiibo.GetPollingMode(kPad);
+                        (void)amiibo.GetLastFilePath();
+                        Common::Input::MifareRequest cb_req{};
+                        cb_req.data[0].command = 0x30;
+                        cb_req.data[0].sector = 4;
+                        Common::Input::MifareRequest cb_out{};
+                        const auto st = amiibo.ReadMifareData(kPad, cb_req, cb_out);
+                        if (st == Common::Input::NfcState::Success) {
+                            const u8 first = cb_out.data[0].data[0];
+                            if (first != 0xA5 && first != 0x5A) {
+                                saw_torn_block.store(true, std::memory_order_relaxed);
+                            }
+                        }
+                        callback_invocations.fetch_add(1, std::memory_order_relaxed);
+                    },
+            },
+    });
+
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> hle_ops{0};
+
+    std::thread hle_worker([&] {
+        std::vector<Common::Input::MifareData> multi_read(18);
+        for (std::size_t i = 0; i < multi_read.size(); ++i) {
+            multi_read[i].command = 0x30;
+            multi_read[i].sector = static_cast<u8>(i + 4);
+        }
+        std::vector<Common::Input::MifareData> multi_out(multi_read.size());
+
+        Common::Input::MifareData single_write{};
+        single_write.command = 0xA0;
+        single_write.sector = 60;
+
+        std::size_t iter_count = 0;
+        std::size_t writes_done = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            const auto read_res = amiibo.ReadMifareData(kPad, multi_read, multi_out);
+            if (read_res == Common::Input::NfcState::Success) {
+                const u8 expected = multi_out[0].data[0];
+                if (expected != 0xA5 && expected != 0x5A) {
+                    saw_torn_block.store(true, std::memory_order_relaxed);
+                }
+                for (const auto& blk : multi_out) {
+                    for (const u8 byte : blk.data) {
+                        if (byte != expected) {
+                            saw_torn_block.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                }
+                if ((iter_count++ & 0x7U) == 0 && writes_done < 16) {
+                    single_write.data.fill(expected);
+                    if (amiibo.WriteMifareData(
+                            kPad, std::span<const Common::Input::MifareData>{&single_write, 1}) ==
+                        Common::Input::NfcState::Success) {
+                        ++writes_done;
+                    }
+                }
+            }
+            hle_ops.fetch_add(1, std::memory_order_release);
+            std::this_thread::yield();
+        }
+    });
+
+    while (hle_ops.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+    }
+
+    for (int iter = 0; iter < 48; ++iter) {
+        if ((iter % 3) == 0) {
+            (void)amiibo.LoadAmiibo(utf8_a);
+        } else if ((iter % 3) == 1) {
+            (void)amiibo.LoadAmiibo(std::span<u8>{fig_b});
+        } else {
+            (void)amiibo.LoadAmiibo(std::span<u8>{fig_a});
+        }
+        std::this_thread::yield();
+        (void)amiibo.ReloadAmiibo();
+        (void)amiibo.CloseAmiibo();
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    hle_worker.join();
+    amiibo.DeleteCallback(cb_key);
+
+    CHECK(callback_invocations.load() > 0);
+    CHECK(hle_ops.load(std::memory_order_acquire) > 0);
+    CHECK_FALSE(saw_torn_block.load());
 }
 
 #ifndef _WIN32

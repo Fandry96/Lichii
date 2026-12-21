@@ -3,10 +3,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -15,6 +17,7 @@
 #include "common/fs/path_util.h"
 #include "common/input.h"
 #include "common/scope_exit.h"
+#include "common/settings_input.h"
 #include "core/hle/ipc.h"
 #include "core/hle/kernel/k_event.h"
 #include "core/hle/service/kernel_helpers.h"
@@ -386,6 +389,151 @@ TEST_CASE("NfcInterface Mifare backend translates errors and validates IPC buffe
 
     REQUIRE(invoke(&Service::NFC::NfcInterface::Finalize, {}, {}, std::nullopt, std::nullopt)
                 .IsSuccess());
+}
+
+TEST_CASE("NfcDevice multi-batch ReadMifare surfaces tag-removed on physical mid-read swap and stays thread-safe",
+          "[core][nfc][mifare]") {
+    // 1. Simulate a physical Joy-Con driver detecting a tag UUID change across an 18-block
+    // (>16-block multi-batch) ReadMifare and returning Common::Input::NfcState::AmiiboRemoved.
+    class SwapMidReadOutputFactory final : public Common::Input::Factory<Common::Input::OutputDevice> {
+    public:
+        class Device final : public Common::Input::OutputDevice {
+        public:
+            using Common::Input::OutputDevice::ReadMifareData;
+            Common::Input::NfcState SupportsNfc() const override {
+                return Common::Input::NfcState::Success;
+            }
+            Common::Input::NfcState StartNfcPolling() override {
+                return Common::Input::NfcState::Success;
+            }
+            Common::Input::NfcState StopNfcPolling() override {
+                return Common::Input::NfcState::Success;
+            }
+            Common::Input::NfcState ReadMifareData(
+                std::span<const Common::Input::MifareData> requests,
+                std::span<Common::Input::MifareData> out_data) override {
+                if (requests.size() > 16) {
+                    // Simulate torn first batch that MUST NOT leak to caller when batch 2 sees UUID swap.
+                    if (!out_data.empty()) {
+                        out_data[0].command = requests[0].command;
+                        out_data[0].sector = requests[0].sector;
+                        out_data[0].data.fill(0xDE);
+                    }
+                    return Common::Input::NfcState::AmiiboRemoved;
+                }
+                return Common::Input::NfcState::NotSupported;
+            }
+        };
+
+        std::unique_ptr<Common::Input::OutputDevice> Create(const Common::ParamPackage&) override {
+            return std::make_unique<Device>();
+        }
+    };
+
+    ScopedVirtualAmiibo virtual_amiibo;
+    Common::Input::RegisterOutputFactory("mock_joycon_swap",
+                                         std::make_shared<SwapMidReadOutputFactory>());
+    SCOPE_EXIT {
+        Common::Input::UnregisterOutputFactory("mock_joycon_swap");
+    };
+
+    SysmixTests::Context context;
+    auto* controller =
+        context.system.HIDCore().GetEmulatedController(Core::HID::NpadIdType::Player1);
+    REQUIRE(controller != nullptr);
+    controller->SetNpadStyleIndex(Core::HID::NpadStyleIndex::Fullkey);
+    controller->ReloadFromSettings();
+    Common::ParamPackage mock_joycon_param;
+    mock_joycon_param.Set("engine", "mock_joycon_swap");
+    controller->SetButtonParam(Settings::NativeButton::A, mock_joycon_param);
+    controller->Connect();
+
+    Service::KernelHelpers::ServiceContext service_context{context.system, "nfc:mf:u"};
+    auto* availability_event = service_context.CreateEvent("NfcTest:SwapAvailability");
+    SCOPE_EXIT {
+        service_context.CloseEvent(availability_event);
+    };
+
+    Service::NFC::NfcDevice device{Core::HID::NpadIdType::Player1, context.system, service_context,
+                                   availability_event};
+    device.Initialize();
+    REQUIRE(device.StartDetection(Service::NFC::NfcProtocol::All).IsSuccess());
+
+    auto fig_a = MakeMifareImage(0x21);
+    REQUIRE(virtual_amiibo.engine->LoadAmiibo(std::span<u8>{fig_a}) ==
+            InputCommon::VirtualAmiibo::Info::Success);
+    REQUIRE(device.GetCurrentState() == Service::NFC::DeviceState::TagFound);
+
+    std::vector<Service::NFC::MifareReadBlockParameter> read_18(18);
+    for (std::size_t i = 0; i < read_18.size(); ++i) {
+        read_18[i].sector_number = static_cast<u8>(i + 4);
+        read_18[i].sector_key.command = Service::NFC::MifareCmd::Read;
+        read_18[i].sector_key.unknown = 1;
+    }
+    std::vector<Service::NFC::MifareReadBlockData> out_18(18);
+    CHECK(device.ReadMifare(read_18, out_18) == Service::NFC::ResultTagRemoved);
+    // Output buffer must remain untouched (zero torn blocks from figure 1).
+    for (const auto& entry : out_18) {
+        CHECK(entry.sector_number == 0);
+        CHECK(std::all_of(entry.data.begin(), entry.data.end(), [](u8 b) { return b == 0; }));
+    }
+
+    // Close the Part 1 tag, remove the mock physical controller, and stress concurrent UI
+    // LoadAmiibo/CloseAmiibo vs HLE StartDetection/GetTagInfo/ReadMifare without deadlock or torn
+    // data.
+    REQUIRE(virtual_amiibo.engine->CloseAmiibo() == InputCommon::VirtualAmiibo::Info::Success);
+    controller->SetButtonParam(Settings::NativeButton::A, Common::ParamPackage{});
+    for (std::size_t block = 0; block < 64; ++block) {
+        std::fill_n(fig_a.data() + block * kBlockSize, kBlockSize, u8{0x3C});
+    }
+    auto fig_b = MakeMifareImage(0x00);
+    for (std::size_t block = 0; block < 64; ++block) {
+        std::fill_n(fig_b.data() + block * kBlockSize, kBlockSize, u8{0xC3});
+    }
+
+    std::atomic<std::size_t> hle_ops{0};
+    std::atomic<bool> stop{false};
+    std::atomic<bool> saw_torn{false};
+
+    std::thread hle_thread([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            (void)device.StartDetection(Service::NFC::NfcProtocol::All);
+            Service::NFC::TagInfo info{};
+            (void)device.GetTagInfo(info);
+            std::vector<Service::NFC::MifareReadBlockData> mt_out(18);
+            if (device.ReadMifare(read_18, mt_out).IsSuccess()) {
+                const u8 expected = mt_out[0].data[0];
+                if (expected != 0x3C && expected != 0xC3) {
+                    saw_torn.store(true, std::memory_order_relaxed);
+                }
+                for (const auto& blk : mt_out) {
+                    for (const u8 b : blk.data) {
+                        if (b != expected) {
+                            saw_torn.store(true, std::memory_order_relaxed);
+                        }
+                    }
+                }
+            }
+            hle_ops.fetch_add(1, std::memory_order_release);
+            std::this_thread::yield();
+        }
+    });
+
+    while (hle_ops.load(std::memory_order_acquire) == 0) {
+        std::this_thread::yield();
+    }
+
+    for (int iter = 0; iter < 64; ++iter) {
+        auto& img = (iter % 2 == 0) ? fig_a : fig_b;
+        (void)virtual_amiibo.engine->LoadAmiibo(std::span<u8>{img});
+        std::this_thread::yield();
+        (void)virtual_amiibo.engine->CloseAmiibo();
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    hle_thread.join();
+    device.Finalize();
+    CHECK_FALSE(saw_torn.load());
 }
 
 } // namespace
