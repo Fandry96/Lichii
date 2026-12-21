@@ -155,85 +155,84 @@ FunctionEnd
 !insertmacro ENSURE_NOT_RUNNING ""
 !insertmacro ENSURE_NOT_RUNNING "un."
 
-; Convert forward slashes to backslashes, validate a manifest relative path (rejecting
-; absolute paths, drive prefixes, '..' segments, and protected 'user' paths), delete the file,
-; and prune any now-empty parent directories up to $INSTDIR (non-recursively).
-; Expects relative path on the stack.
-Function un.RemoveManifestFile
-  Exch $R0 ; relative path
-  Push $R1 ; index / length
-  Push $R2 ; normalized backslash path
-  Push $R3 ; current char
-  Push $R4 ; path segment / parent dir
+; Classifies a Win32 path without following its final component:
+; pushes "dir" (normal directory), "file" (normal file), "missing" (not found),
+; or "reparse" (NTFS junction/symlink/mountpoint or unreadable attributes — fail closed).
+Function un.QueryPathSafety
+  Exch $0 ; input path
+  Push $1 ; attributes
+  Push $2 ; last error
+  Push $3 ; bitmask scratch
 
-  StrCpy $R2 ""
-  StrCpy $R4 ""
-  StrLen $R1 $R0
-  ${If} $R1 == 0
-    Goto cleanup_done
-  ${EndIf}
-
-  ; Normalize '/' -> '\' and validate segments as we walk.
-  Push $R5 ; loop cursor
-  StrCpy $R5 0
-  ${DoWhile} $R5 < $R1
-    StrCpy $R3 $R0 1 $R5
-    ${If} $R3 == "/"
-      StrCpy $R3 "\"
-    ${EndIf}
-    ; Reject drive letters or control characters.
-    ${If} $R3 == ":"
-      Pop $R5
-      Goto cleanup_done
-    ${EndIf}
-    ${If} $R3 == "\"
-      ; Reject leading slash, empty segment, or '..' traversal segment.
-      ${If} $R4 == ""
-      ${OrIf} $R4 == "."
-      ${OrIf} $R4 == ".."
-        Pop $R5
-        Goto cleanup_done
-      ${EndIf}
-      ; Never touch the protected top-level portable user/ folder.
-      ${If} $R2 == ""
-      ${AndIf} $R4 == "user"
-        Pop $R5
-        Goto cleanup_done
-      ${EndIf}
-      ${If} $R2 == ""
-        StrCpy $R2 "$R4"
-      ${Else}
-        StrCpy $R2 "$R2\$R4"
-      ${EndIf}
-      StrCpy $R4 ""
+  System::Call 'kernel32::GetFileAttributesW(w r0) i .r1 ?e'
+  Pop $2
+  ${If} $1 == -1
+    ${If} $2 == 2
+    ${OrIf} $2 == 3
+      StrCpy $0 "missing"
     ${Else}
-      StrCpy $R4 "$R4$R3"
+      StrCpy $0 "reparse"
     ${EndIf}
-    IntOp $R5 $R5 + 1
-  ${Loop}
-  Pop $R5
-
-  ; Validate the final filename segment.
-  ${If} $R4 == ""
-  ${OrIf} $R4 == "."
-  ${OrIf} $R4 == ".."
-    Goto cleanup_done
-  ${EndIf}
-  ${If} $R2 == ""
-    ${If} $R4 == "user"
-      Goto cleanup_done
-    ${EndIf}
-    StrCpy $R2 "$R4"
   ${Else}
-    StrCpy $R2 "$R2\$R4"
+    IntOp $3 $1 & 0x400
+    ${If} $3 != 0
+      StrCpy $0 "reparse"
+    ${Else}
+      IntOp $3 $1 & 0x10
+      ${If} $3 != 0
+        StrCpy $0 "dir"
+      ${Else}
+        StrCpy $0 "file"
+      ${EndIf}
+    ${EndIf}
   ${EndIf}
 
-  ; Delete the tracked file.
-  Delete "$INSTDIR\$R2"
+  Pop $3
+  Pop $2
+  Pop $1
+  Exch $0
+FunctionEnd
 
-  ; Non-recursively prune empty parent directories up to $INSTDIR so folders introduced by
-  ; either the installer or subsequent in-app updates are cleaned up without touching user data.
-  StrCpy $R4 $R2
+; Non-recursively prunes empty parent directories of a validated backslash-normalized relative
+; file path up to $INSTDIR, refusing to traverse or remove any NTFS reparse point (junction/symlink).
+; Expects normalized backslash relative path (e.g. "plugins\platforms\qwindows.dll") on the stack.
+Function un.RemoveEmptyParentDirs
+  Exch $R0 ; normalized relative file path
+  Push $R1 ; index / length
+  Push $R2 ; current prefix
+  Push $R3 ; current char
+  Push $R4 ; pruning cursor
+  Push $R5 ; path safety status
+
+  Push "$INSTDIR"
+  Call un.QueryPathSafety
+  Pop $R5
+  ${If} $R5 != "dir"
+    Goto prune_done
+  ${EndIf}
+
+  ; Top-down pass: verify every intermediate parent directory prefix under $INSTDIR is not a
+  ; reparse point before attempting any bottom-up RMDir.
+  StrLen $R1 $R0
+  StrCpy $R4 0
+  ${DoWhile} $R4 < $R1
+    StrCpy $R3 $R0 1 $R4
+    ${If} $R3 == "\"
+      StrCpy $R2 $R0 $R4
+      ${If} $R2 != ""
+        Push "$INSTDIR\$R2"
+        Call un.QueryPathSafety
+        Pop $R5
+        ${If} $R5 == "reparse"
+          Goto prune_done
+        ${EndIf}
+      ${EndIf}
+    ${EndIf}
+    IntOp $R4 $R4 + 1
+  ${Loop}
+
+  ; Bottom-up pass: strip one trailing segment at a time and RMDir only verified normal directories.
+  StrCpy $R4 $R0
   ${Do}
     StrLen $R1 $R4
     ${If} $R1 == 0
@@ -251,10 +250,140 @@ Function un.RemoveManifestFile
       ${ExitDo}
     ${EndIf}
     StrCpy $R4 $R4 $R1
-    RMDir "$INSTDIR\$R4"
+    Push "$INSTDIR\$R4"
+    Call un.QueryPathSafety
+    Pop $R5
+    ${If} $R5 == "reparse"
+      ${ExitDo}
+    ${EndIf}
+    ${If} $R5 == "dir"
+      RMDir "$INSTDIR\$R4"
+    ${EndIf}
   ${Loop}
 
+  prune_done:
+  Pop $R5
+  Pop $R4
+  Pop $R3
+  Pop $R2
+  Pop $R1
+  Pop $R0
+FunctionEnd
+
+; Convert forward slashes to backslashes, validate a manifest relative path (rejecting
+; absolute paths, drive prefixes, Win32 wildcards/invalid chars, '..' segments, protected 'user'
+; paths, and NTFS reparse points), delete the file, and prune any now-empty parent directories.
+; Expects relative path on the stack.
+Function un.RemoveManifestFile
+  Exch $R0 ; relative path
+  Push $R1 ; index / length
+  Push $R2 ; normalized backslash path
+  Push $R3 ; current char
+  Push $R4 ; path segment
+  Push $R5 ; loop cursor
+  Push $R6 ; path safety status
+
+  StrCpy $R2 ""
+  StrCpy $R4 ""
+  StrLen $R1 $R0
+  ${If} $R1 == 0
+    Goto cleanup_done
+  ${EndIf}
+
+  ; Refuse to operate if $INSTDIR itself is missing or an NTFS junction/symlink.
+  Push "$INSTDIR"
+  Call un.QueryPathSafety
+  Pop $R6
+  ${If} $R6 != "dir"
+    Goto cleanup_done
+  ${EndIf}
+
+  ; Normalize '/' -> '\' and validate characters and segments as we walk.
+  StrCpy $R5 0
+  ${DoWhile} $R5 < $R1
+    StrCpy $R3 $R0 1 $R5
+    ${If} $R3 == "/"
+      StrCpy $R3 "\"
+    ${EndIf}
+    ; Reject drive letters, Win32 wildcards (*, ?), and invalid Win32 filename characters.
+    ${If} $R3 == ":"
+    ${OrIf} $R3 == "*"
+    ${OrIf} $R3 == "?"
+    ${OrIf} $R3 == '"'
+    ${OrIf} $R3 == "<"
+    ${OrIf} $R3 == ">"
+    ${OrIf} $R3 == "|"
+      Goto cleanup_done
+    ${EndIf}
+    ${If} $R3 == "\"
+      ; Reject leading slash, empty segment, or '..' traversal segment.
+      ${If} $R4 == ""
+      ${OrIf} $R4 == "."
+      ${OrIf} $R4 == ".."
+        Goto cleanup_done
+      ${EndIf}
+      ; Never touch the protected top-level portable user/ folder.
+      ${If} $R2 == ""
+      ${AndIf} $R4 == "user"
+        Goto cleanup_done
+      ${EndIf}
+      ${If} $R2 == ""
+        StrCpy $R2 "$R4"
+      ${Else}
+        StrCpy $R2 "$R2\$R4"
+      ${EndIf}
+      StrCpy $R4 ""
+      ; Refuse to traverse any NTFS junction or directory symlink under $INSTDIR.
+      Push "$INSTDIR\$R2"
+      Call un.QueryPathSafety
+      Pop $R6
+      ${If} $R6 == "reparse"
+        Goto cleanup_done
+      ${EndIf}
+      ${If} $R6 != "dir"
+        ; Intermediate directory is already absent; prune any empty ancestor prefixes above it.
+        Push $R2
+        Call un.RemoveEmptyParentDirs
+        Goto cleanup_done
+      ${EndIf}
+    ${Else}
+      StrCpy $R4 "$R4$R3"
+    ${EndIf}
+    IntOp $R5 $R5 + 1
+  ${Loop}
+
+  ; Validate the final filename segment.
+  ${If} $R4 == ""
+  ${OrIf} $R4 == "."
+  ${OrIf} $R4 == ".."
+    Goto cleanup_done
+  ${EndIf}
+  ${If} $R2 == ""
+    ${If} $R4 == "user"
+      Goto cleanup_done
+    ${EndIf}
+    StrCpy $R2 "$R4"
+  ${Else}
+    StrCpy $R2 "$R2\$R4"
+  ${EndIf}
+
+  ; Delete the tracked file only if it is a regular non-reparse file.
+  Push "$INSTDIR\$R2"
+  Call un.QueryPathSafety
+  Pop $R6
+  ${If} $R6 == "reparse"
+    Goto cleanup_done
+  ${EndIf}
+  ${If} $R6 == "file"
+    Delete "$INSTDIR\$R2"
+  ${EndIf}
+
+  Push $R2
+  Call un.RemoveEmptyParentDirs
+
   cleanup_done:
+  Pop $R6
+  Pop $R5
   Pop $R4
   Pop $R3
   Pop $R2
@@ -498,94 +627,120 @@ Section Uninstall
   Delete "$DESKTOP\${PRODUCT_NAME}.lnk"
   Delete "$SMPROGRAMS\${PRODUCT_NAME}.lnk"
 
-  ; Read the shared UTF-8 install-manifest.txt (written by the NSIS installer and kept up to date by
-  ; UpdateInstaller::Install on in-app updates). Decode UTF-8 explicitly via MultiByteToWideChar(65001)
-  ; into a temporary UTF-16LE file so non-ASCII paths work on any Windows code page.
-  ${If} ${FileExists} "$INSTDIR\install-manifest.txt"
-    Call un.ConvertUtf8ManifestToUtf16
-    Pop $3
-    ClearErrors
-    ${If} $3 == "1"
-      FileOpen $0 "$PLUGINSDIR\install-manifest.utf16" r
-    ${Else}
-      FileOpen $0 "$INSTDIR\install-manifest.txt" r
-    ${EndIf}
-    ${IfNot} ${Errors}
-      ${Do}
-        ClearErrors
-        ${If} $3 == "1"
-          FileReadUTF16LE $0 $1
-        ${Else}
-          FileRead $0 $1
-        ${EndIf}
-        ${If} ${Errors}
-          ${ExitDo}
-        ${EndIf}
+  ; Refuse to traverse or delete inside $INSTDIR if it was replaced with an NTFS junction/symlink.
+  Push "$INSTDIR"
+  Call un.QueryPathSafety
+  Pop $5
+  ${If} $5 == "dir"
+    ; Read the shared UTF-8 install-manifest.txt (written by the NSIS installer and kept up to date by
+    ; UpdateInstaller::Install on in-app updates). Decode UTF-8 explicitly via MultiByteToWideChar(65001)
+    ; into a temporary UTF-16LE file so non-ASCII paths work on any Windows code page.
+    ${If} ${FileExists} "$INSTDIR\install-manifest.txt"
+      Call un.ConvertUtf8ManifestToUtf16
+      Pop $3
+      ClearErrors
+      ${If} $3 == "1"
+        FileOpen $0 "$PLUGINSDIR\install-manifest.utf16" r
+      ${Else}
+        FileOpen $0 "$INSTDIR\install-manifest.txt" r
+      ${EndIf}
+      ${IfNot} ${Errors}
+        ${Do}
+          ClearErrors
+          ${If} $3 == "1"
+            FileReadUTF16LE $0 $1
+          ${Else}
+            FileRead $0 $1
+          ${EndIf}
+          ${If} ${Errors}
+            ${ExitDo}
+          ${EndIf}
 
-        ; Guard against NSIS's 1023-char FileRead limit splitting an overlong line into a fake half-path.
-        StrLen $2 $1
-        StrCpy $4 $1 1 -1
-        ${If} $2 >= 1023
-        ${AndIf} $4 != "$\r"
-        ${AndIf} $4 != "$\n"
+          ; Guard against NSIS's 1023-char FileRead limit splitting an overlong line into a fake half-path.
+          StrLen $2 $1
+          StrCpy $4 $1 1 -1
+          ${If} $2 >= 1023
+          ${AndIf} $4 != "$\r"
+          ${AndIf} $4 != "$\n"
+            ${Do}
+              ClearErrors
+              ${If} $3 == "1"
+                FileReadUTF16LE $0 $1
+              ${Else}
+                FileRead $0 $1
+              ${EndIf}
+              ${If} ${Errors}
+                ${ExitDo}
+              ${EndIf}
+              StrLen $2 $1
+              StrCpy $4 $1 1 -1
+              ${If} $4 == "$\r"
+              ${OrIf} $4 == "$\n"
+              ${OrIf} $2 < 1023
+                ${ExitDo}
+              ${EndIf}
+            ${Loop}
+            StrCpy $1 ""
+          ${EndIf}
+
+          ; Strip optional leading UTF-8/UTF-16 BOM (U+FEFF).
+          IntFmt $2 "%c" 0xFEFF
+          StrCpy $4 $1 1
+          ${If} $4 == $2
+            StrCpy $1 $1 "" 1
+          ${EndIf}
+
+          ; Strip trailing CR/LF characters
           ${Do}
-            ClearErrors
-            ${If} $3 == "1"
-              FileReadUTF16LE $0 $1
+            StrCpy $2 $1 1 -1
+            ${If} $2 == "$\r"
+            ${OrIf} $2 == "$\n"
+              StrCpy $1 $1 -1
             ${Else}
-              FileRead $0 $1
-            ${EndIf}
-            ${If} ${Errors}
-              ${ExitDo}
-            ${EndIf}
-            StrLen $2 $1
-            StrCpy $4 $1 1 -1
-            ${If} $4 == "$\r"
-            ${OrIf} $4 == "$\n"
-            ${OrIf} $2 < 1023
               ${ExitDo}
             ${EndIf}
           ${Loop}
-          StrCpy $1 ""
-        ${EndIf}
 
-        ; Strip trailing CR/LF characters
-        ${Do}
-          StrCpy $2 $1 1 -1
-          ${If} $2 == "$\r"
-          ${OrIf} $2 == "$\n"
-            StrCpy $1 $1 -1
-          ${Else}
-            ${ExitDo}
+          ${If} $1 != ""
+            Push $1
+            Call un.RemoveManifestFile
           ${EndIf}
         ${Loop}
-
-        ${If} $1 != ""
-          Push $1
-          Call un.RemoveManifestFile
-        ${EndIf}
-      ${Loop}
-      FileClose $0
+        FileClose $0
+      ${EndIf}
+      Delete "$PLUGINSDIR\install-manifest.utf16"
+      Delete "$INSTDIR\install-manifest.txt"
+    ${Else}
+      ; Fallback cleanup when upgrading from an older install without install-manifest.txt.
+      Delete "$INSTDIR\lichii.exe"
+      Delete "$INSTDIR\eden-cli.exe"
+      Delete "$INSTDIR\lichii-updater.exe"
+      Delete "$INSTDIR\LICENSE.txt"
+      Delete "$INSTDIR\README.md"
     ${EndIf}
-    Delete "$PLUGINSDIR\install-manifest.utf16"
-    Delete "$INSTDIR\install-manifest.txt"
-  ${Else}
-    ; Fallback cleanup when upgrading from an older install without install-manifest.txt.
-    Delete "$INSTDIR\lichii.exe"
-    Delete "$INSTDIR\eden-cli.exe"
-    Delete "$INSTDIR\lichii-updater.exe"
-    Delete "$INSTDIR\LICENSE.txt"
-    Delete "$INSTDIR\README.md"
+
+    ; Clean up updater-owned helper log, rollback backup, and lock files (never user/).
+    Delete "$INSTDIR\lichii.exe.lock"
+    Delete "$INSTDIR\.update-helper.log"
+
+    Push "$INSTDIR\.update-backup"
+    Call un.QueryPathSafety
+    Pop $5
+    ${If} $5 == "dir"
+      RMDir /r "$INSTDIR\.update-backup"
+    ${EndIf}
+
+    Push "$INSTDIR\.update-staging"
+    Call un.QueryPathSafety
+    Pop $5
+    ${If} $5 == "dir"
+      RMDir /r "$INSTDIR\.update-staging"
+    ${EndIf}
+
+    Delete "$INSTDIR\uninst.exe"
+    ; Non-recursive RMDir removes $INSTDIR only if empty, preserving user data.
+    RMDir "$INSTDIR"
   ${EndIf}
-
-  ; Clean up updater-owned rollback backup and lock files (UpdateInstaller never stores user/ here).
-  Delete "$INSTDIR\lichii.exe.lock"
-  RMDir /r "$INSTDIR\.update-backup"
-  RMDir /r "$INSTDIR\.update-staging"
-
-  Delete "$INSTDIR\uninst.exe"
-  ; Non-recursive RMDir removes $INSTDIR only if empty, preserving user data.
-  RMDir "$INSTDIR"
 
   !insertmacro UNREGISTER_EXTENSION ".nsp"
   !insertmacro UNREGISTER_EXTENSION ".xci"

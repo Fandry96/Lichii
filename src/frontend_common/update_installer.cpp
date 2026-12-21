@@ -81,14 +81,28 @@ std::string GenericUtf8(const fs::path& path) {
 std::set<fs::path> ReadManifest(const fs::path& install_dir) {
     std::set<fs::path> files;
     std::ifstream stream{install_dir / ManifestName, std::ios::binary};
+    bool first_line = true;
     for (std::string line; std::getline(stream, line);) {
+        if (first_line) {
+            first_line = false;
+            constexpr std::string_view Utf8Bom = "\xEF\xBB\xBF";
+            if (line.starts_with(Utf8Bom)) {
+                line.erase(0, Utf8Bom.size());
+            }
+        }
         if (!line.empty() && line.back() == '\r') {
             line.pop_back();
         }
+        if (line.empty() || line.find_first_of("*?\"<>|:") != std::string::npos ||
+            std::ranges::any_of(line, [](unsigned char ch) { return ch < 0x20U; })) {
+            continue;
+        }
         const std::u8string u8_line(reinterpret_cast<const char8_t*>(line.data()), line.size());
         const fs::path relative{u8_line};
-        if (!line.empty() && relative.is_relative() &&
-            std::ranges::none_of(relative, [](const fs::path& part) { return part == ".."; })) {
+        if (relative.is_relative() && !relative.has_root_name() && !relative.has_root_directory() &&
+            std::ranges::none_of(relative, [](const fs::path& part) {
+                return part.empty() || part == "." || part == "..";
+            })) {
             files.insert(relative);
         }
     }

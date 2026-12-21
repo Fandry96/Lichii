@@ -483,3 +483,47 @@ TEST_CASE("NSIS install manifest interoperates with in-app update and preserves 
     CHECK(Read(install / "install-manifest.txt") ==
           "lichii.exe\nplatforms/qwindows.dll\nresources/na\xC3\xAFve.dat\nstyles/qmodern.dll\n");
 }
+
+TEST_CASE("ReadManifest strips leading UTF-8 BOM on line 1 and ignores Win32 wildcards or unsafe "
+          "entries",
+          "[updater]") {
+    TempDir dir;
+    const auto install = dir.path / "app";
+    const auto staging = install / ".update-staging";
+
+    Put(install, "a_dropped.dll", "v1-first-line-with-bom");
+    Put(install, "lichii.exe", "v1");
+    Put(install, "untracked_save.sav", "must-stay");
+    Put(install, "plugins/keep1.dll", "must-stay-wildcard");
+    Put(install, "user/config/qt-config.ini", "keep-settings");
+
+    // Line 1 carries a UTF-8 BOM (\xEF\xBB\xBF) and CRLF; later lines contain Win32 wildcards and
+    // drive/traversal attempts that must be ignored rather than treated as obsolete paths.
+    Put(install, "install-manifest.txt",
+        "\xEF\xBB\xBF"
+        "a_dropped.dll\r\n"
+        "lichii.exe\r\n"
+        "*.sav\r\n"
+        "plugins/keep?.dll\r\n"
+        "plugins/\"bad\".dll\r\n"
+        "plugins/a|b.dll\r\n"
+        "C:evil.dll\r\n"
+        "../outside.dll\r\n");
+
+    Put(staging, "lichii.exe", "v2");
+
+    std::error_code ec;
+    REQUIRE(UpdateInstaller::Install(staging, install, ec));
+    CHECK_FALSE(ec);
+
+    // Line 1 had its UTF-8 BOM stripped, so a_dropped.dll was recognized and moved to backup.
+    CHECK_FALSE(fs::exists(install / "a_dropped.dll"));
+    CHECK(Read(install / ".update-backup/a_dropped.dll") == "v1-first-line-with-bom");
+    CHECK(Read(install / "lichii.exe") == "v2");
+
+    // Wildcard entries were rejected and left untracked files untouched.
+    CHECK(Read(install / "untracked_save.sav") == "must-stay");
+    CHECK(Read(install / "plugins/keep1.dll") == "must-stay-wildcard");
+    CHECK(Read(install / "user/config/qt-config.ini") == "keep-settings");
+    CHECK(Read(install / "install-manifest.txt") == "lichii.exe\n");
+}

@@ -1075,9 +1075,17 @@ jobs:
           python tools/windows/build_installer_manifest.py --source-dir $binDir --output $manifestPath
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $variant = if ('${{ matrix.pgo }}' -eq 'true') { 'pgo' } else { 'standard' }
+          $rawLabel = "$env:LICHII_BUILD_LABEL".Trim()
+          $productVersion = if ($rawLabel) {
+            ($rawLabel -replace '^Lichii\s+', '' -replace '"', '').Trim()
+          } elseif ($env:LICHII_BUILD_TAG -eq 'nightly') {
+            "nightly-$($env:GITHUB_SHA.Substring(0, 7))"
+          } else {
+            "$env:LICHII_BUILD_TAG"
+          }
           $outExe = Join-Path $installerDir "lichii-${{ github.sha }}-${{ matrix.platform }}-setup.exe"
           & $makensis `
-            "-DPRODUCT_VERSION=build-${{ github.run_number }}" `
+            "-DPRODUCT_VERSION=$productVersion" `
             "-DARCH=x86_64" `
             "-DVARIANT=$variant" `
             "-DBINARY_SOURCE_DIR=$binDir" `
