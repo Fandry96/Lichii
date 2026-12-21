@@ -11,6 +11,8 @@
 #include <string_view>
 #include <vector>
 
+#include "common/common_types.h"
+
 namespace FrontendCommon::CheatDb {
 
 inline constexpr std::string_view kDefaultDatabaseBaseUrl =
@@ -69,6 +71,13 @@ struct InstallResult {
 /// `localhost` or `127.0.0.1` (with an optional `:port`).
 [[nodiscard]] bool IsAllowedCatalogUrl(std::string_view url);
 
+/// Returns true iff redirecting a catalog fetch from `current_url` to `target_url` is safe:
+/// both URLs must pass `IsAllowedCatalogUrl`, `https` may never downgrade to `http`, and
+/// redirects from a non-loopback origin (or cross-origin redirects) to loopback, private,
+/// link-local, or unspecified hosts are rejected.
+[[nodiscard]] bool IsAllowedCatalogRedirectUrl(std::string_view current_url,
+                                               std::string_view target_url);
+
 /// Builds `<base_url>/<TITLE_ID>.json` after verifying `base_url` passes `IsAllowedCatalogUrl`.
 [[nodiscard]] std::optional<std::string> BuildCatalogUrl(std::string_view base_url,
                                                          std::string_view title_id);
@@ -96,10 +105,13 @@ struct InstallResult {
     const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
     std::string_view pack_name);
 
-/// Counts total enabled cheat VM opcode words from other enabled packs for the same title+build.
+/// Counts total enabled cheat VM opcode words from other enabled packs for the same title+build
+/// (including inherited packs under `load/<parent_title_id>` when `parent_title_id != 0` and
+/// differs from `title_id`, matching `PatchManager::CreateCheatList`).
 [[nodiscard]] std::size_t CountOtherEnabledPackOpcodes(
     const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
-    std::string_view exclude_pack_name, std::span<const std::string> disabled_addons = {});
+    std::string_view exclude_pack_name, std::span<const std::string> disabled_addons = {},
+    u64 parent_title_id = 0);
 
 /// Atomically installs selected cheats into
 /// `<load_root>/<TITLE_ID>/<sanitized_pack>/cheats/<BUILD_ID>.txt` after validating that
@@ -108,6 +120,6 @@ struct InstallResult {
 [[nodiscard]] InstallResult InstallSelectedCheats(
     const std::filesystem::path& load_root, std::string_view title_id, std::string_view build_id,
     std::string_view pack_name, std::span<const CheatItem> selected_cheats,
-    std::span<const std::string> disabled_addons = {});
+    std::span<const std::string> disabled_addons = {}, u64 parent_title_id = 0);
 
 } // namespace FrontendCommon::CheatDb

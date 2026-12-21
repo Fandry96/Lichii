@@ -11,6 +11,7 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
@@ -154,7 +155,7 @@ namespace {
     return cp >= 0x10000U && cp <= 0x10FFFFU;
 }
 
-[[nodiscard]] std::string ExtractAttribution(const nlohmann::json& value) {
+[[nodiscard]] std::string ExtractAttribution(const nlohmann::ordered_json& value) {
     if (value.is_string()) {
         return TrimWhitespace(value.get<std::string>());
     }
@@ -252,7 +253,7 @@ namespace {
     return total;
 }
 
-[[nodiscard]] bool IsValidPort(std::string_view port_str) noexcept {
+[[nodiscard]] bool IsValidPort(std::string_view port_str, std::uint16_t& port_out) noexcept {
     if (port_str.empty() || port_str.size() > 5) {
         return false;
     }
@@ -263,7 +264,348 @@ namespace {
         }
         val = val * 10U + static_cast<unsigned int>(ch - '0');
     }
-    return val >= 1U && val <= 65535U;
+    if (val < 1U || val > 65535U) {
+        return false;
+    }
+    port_out = static_cast<std::uint16_t>(val);
+    return true;
+}
+
+[[nodiscard]] std::optional<std::uint32_t> ParseCanonicalIpv4(std::string_view host) noexcept {
+    std::uint32_t result = 0;
+    std::size_t pos = 0;
+    for (int part_idx = 0; part_idx < 4; ++part_idx) {
+        const std::size_t dot = host.find('.', pos);
+        if (part_idx < 3) {
+            if (dot == std::string_view::npos) {
+                return std::nullopt;
+            }
+        } else if (dot != std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view part =
+            dot == std::string_view::npos ? host.substr(pos) : host.substr(pos, dot - pos);
+        if (part.empty() || part.size() > 3 || (part.size() > 1 && part.front() == '0')) {
+            return std::nullopt;
+        }
+        unsigned int octet = 0;
+        for (const char ch : part) {
+            if (ch < '0' || ch > '9') {
+                return std::nullopt;
+            }
+            octet = octet * 10U + static_cast<unsigned int>(ch - '0');
+        }
+        if (octet > 255U) {
+            return std::nullopt;
+        }
+        result = (result << 8U) | static_cast<std::uint32_t>(octet);
+        if (dot != std::string_view::npos) {
+            pos = dot + 1;
+        }
+    }
+    return result;
+}
+
+[[nodiscard]] std::optional<std::array<std::uint8_t, 16>> ParseIpv6Address(
+    std::string_view host) {
+    if (host.empty() || host.size() > 45) {
+        return std::nullopt;
+    }
+
+    const auto parse_groups = [](std::string_view segment_list, bool allow_trailing_ipv4,
+                                 std::vector<std::uint16_t>& words) -> bool {
+        if (segment_list.empty()) {
+            return true;
+        }
+        std::size_t pos = 0;
+        while (true) {
+            const std::size_t colon = segment_list.find(':', pos);
+            const bool is_last = (colon == std::string_view::npos);
+            const std::string_view group =
+                is_last ? segment_list.substr(pos) : segment_list.substr(pos, colon - pos);
+            if (group.empty()) {
+                return false;
+            }
+            if (is_last && allow_trailing_ipv4 && group.find('.') != std::string_view::npos) {
+                const auto ipv4 = ParseCanonicalIpv4(group);
+                if (!ipv4) {
+                    return false;
+                }
+                words.push_back(static_cast<std::uint16_t>((*ipv4 >> 16U) & 0xFFFFU));
+                words.push_back(static_cast<std::uint16_t>(*ipv4 & 0xFFFFU));
+            } else {
+                if (group.size() > 4) {
+                    return false;
+                }
+                std::uint16_t value = 0;
+                for (const char ch : group) {
+                    const auto uch = static_cast<unsigned char>(ch);
+                    if (!IsHexChar(uch)) {
+                        return false;
+                    }
+                    const unsigned int nibble =
+                        (uch >= '0' && uch <= '9')
+                            ? static_cast<unsigned int>(uch - '0')
+                            : static_cast<unsigned int>((uch | 0x20U) - 'a' + 10U);
+                    value = static_cast<std::uint16_t>((value << 4U) | nibble);
+                }
+                words.push_back(value);
+            }
+            if (is_last) {
+                break;
+            }
+            pos = colon + 1;
+        }
+        return true;
+    };
+
+    std::array<std::uint8_t, 16> bytes{};
+    const std::size_t double_colon = host.find("::");
+    if (double_colon == std::string_view::npos) {
+        std::vector<std::uint16_t> words;
+        words.reserve(8);
+        if (!parse_groups(host, true, words) || words.size() != 8) {
+            return std::nullopt;
+        }
+        for (std::size_t i = 0; i < 8; ++i) {
+            bytes[i * 2] = static_cast<std::uint8_t>((words[i] >> 8U) & 0xFFU);
+            bytes[i * 2 + 1] = static_cast<std::uint8_t>(words[i] & 0xFFU);
+        }
+        return bytes;
+    }
+
+    const std::string_view left_part = host.substr(0, double_colon);
+    const std::string_view right_part = host.substr(double_colon + 2);
+    if (right_part.find("::") != std::string_view::npos) {
+        return std::nullopt;
+    }
+
+    std::vector<std::uint16_t> left_words;
+    std::vector<std::uint16_t> right_words;
+    if (!parse_groups(left_part, false, left_words) ||
+        !parse_groups(right_part, true, right_words) ||
+        left_words.size() + right_words.size() > 7) {
+        return std::nullopt;
+    }
+
+    for (std::size_t i = 0; i < left_words.size(); ++i) {
+        bytes[i * 2] = static_cast<std::uint8_t>((left_words[i] >> 8U) & 0xFFU);
+        bytes[i * 2 + 1] = static_cast<std::uint8_t>(left_words[i] & 0xFFU);
+    }
+    const std::size_t right_offset = 8 - right_words.size();
+    for (std::size_t i = 0; i < right_words.size(); ++i) {
+        const std::size_t word_idx = right_offset + i;
+        bytes[word_idx * 2] = static_cast<std::uint8_t>((right_words[i] >> 8U) & 0xFFU);
+        bytes[word_idx * 2 + 1] = static_cast<std::uint8_t>(right_words[i] & 0xFFU);
+    }
+    return bytes;
+}
+
+[[nodiscard]] bool IsNonPublicIpv4(std::uint32_t ipv4) noexcept {
+    const auto a = static_cast<std::uint8_t>((ipv4 >> 24U) & 0xFFU);
+    const auto b = static_cast<std::uint8_t>((ipv4 >> 16U) & 0xFFU);
+    if (a == 0U || a == 10U || a == 127U || a >= 224U) {
+        return true;
+    }
+    if (a == 100U && (b & 0xC0U) == 64U) {
+        return true;
+    }
+    if (a == 169U && b == 254U) {
+        return true;
+    }
+    if (a == 172U && b >= 16U && b <= 31U) {
+        return true;
+    }
+    if (a == 192U && b == 168U) {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsNonPublicIpv6(const std::array<std::uint8_t, 16>& bytes) noexcept {
+    const bool first_80_zero =
+        std::all_of(bytes.begin(), bytes.begin() + 10, [](std::uint8_t b) { return b == 0U; });
+    if (first_80_zero && bytes[10] == 0U && bytes[11] == 0U) {
+        // Covers :: (unspecified), ::1 (loopback), and deprecated ::/96 IPv4-compatible range.
+        return true;
+    }
+    if (first_80_zero && bytes[10] == 0xFFU && bytes[11] == 0xFFU) {
+        const std::uint32_t mapped_ipv4 = (static_cast<std::uint32_t>(bytes[12]) << 24U) |
+                                          (static_cast<std::uint32_t>(bytes[13]) << 16U) |
+                                          (static_cast<std::uint32_t>(bytes[14]) << 8U) |
+                                          static_cast<std::uint32_t>(bytes[15]);
+        return IsNonPublicIpv4(mapped_ipv4);
+    }
+    if (bytes[0] == 0x00U && bytes[1] == 0x64U && bytes[2] == 0xFFU && bytes[3] == 0x9BU &&
+        std::all_of(bytes.begin() + 4, bytes.begin() + 12,
+                    [](std::uint8_t b) { return b == 0U; })) {
+        const std::uint32_t nat64_ipv4 = (static_cast<std::uint32_t>(bytes[12]) << 24U) |
+                                         (static_cast<std::uint32_t>(bytes[13]) << 16U) |
+                                         (static_cast<std::uint32_t>(bytes[14]) << 8U) |
+                                         static_cast<std::uint32_t>(bytes[15]);
+        return IsNonPublicIpv4(nat64_ipv4);
+    }
+    if ((bytes[0] & 0xFEU) == 0xFCU) {
+        return true; // fc00::/7 unique local
+    }
+    if (bytes[0] == 0xFEU && (bytes[1] & 0xC0U) == 0x80U) {
+        return true; // fe80::/10 link-local
+    }
+    if (bytes[0] == 0xFFU) {
+        return true; // ff00::/8 multicast
+    }
+    return false;
+}
+
+struct ParsedCatalogUrl {
+    std::string scheme;
+    std::string host;
+    bool is_ipv6{false};
+    std::optional<std::uint32_t> ipv4;
+    std::optional<std::array<std::uint8_t, 16>> ipv6;
+    std::uint16_t effective_port{0};
+};
+
+[[nodiscard]] std::optional<ParsedCatalogUrl> ParseCatalogUrl(std::string_view raw_url) {
+    const std::string trimmed = TrimWhitespace(raw_url);
+    if (trimmed.empty()) {
+        return std::nullopt;
+    }
+    for (const char ch : trimmed) {
+        const auto uch = static_cast<unsigned char>(ch);
+        if (uch <= 0x20U || uch == 0x7FU || ch == '\\') {
+            return std::nullopt;
+        }
+    }
+
+    const auto scheme_sep = trimmed.find("://");
+    if (scheme_sep == std::string::npos) {
+        return std::nullopt;
+    }
+    ParsedCatalogUrl parsed;
+    parsed.scheme = ToLowerAscii(std::string_view{trimmed}.substr(0, scheme_sep));
+    if (parsed.scheme != "https" && parsed.scheme != "http") {
+        return std::nullopt;
+    }
+
+    const std::string_view rest = std::string_view{trimmed}.substr(scheme_sep + 3);
+    if (rest.empty()) {
+        return std::nullopt;
+    }
+
+    const auto authority_end = rest.find_first_of("/?#");
+    const std::string_view authority =
+        authority_end == std::string_view::npos ? rest : rest.substr(0, authority_end);
+    if (authority.empty() || authority.find('@') != std::string_view::npos) {
+        return std::nullopt;
+    }
+
+    std::uint16_t port = parsed.scheme == "https" ? 443U : 80U;
+    std::string_view raw_host = authority;
+    if (raw_host.front() == '[') {
+        const auto close_bracket = raw_host.find(']');
+        if (close_bracket == std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::string_view trailing = raw_host.substr(close_bracket + 1);
+        if (!trailing.empty()) {
+            if (trailing.front() != ':' || !IsValidPort(trailing.substr(1), port)) {
+                return std::nullopt;
+            }
+        }
+        raw_host = raw_host.substr(1, close_bracket - 1);
+        parsed.is_ipv6 = true;
+        parsed.host = ToLowerAscii(raw_host);
+        parsed.ipv6 = ParseIpv6Address(parsed.host);
+        if (!parsed.ipv6) {
+            return std::nullopt;
+        }
+    } else {
+        if (const auto colon = raw_host.rfind(':'); colon != std::string_view::npos) {
+            if (!IsValidPort(raw_host.substr(colon + 1), port)) {
+                return std::nullopt;
+            }
+            raw_host = raw_host.substr(0, colon);
+        }
+        if (raw_host.empty() || raw_host.front() == '.' ||
+            raw_host.find(':') != std::string_view::npos) {
+            return std::nullopt;
+        }
+        for (const char ch : raw_host) {
+            const auto uch = static_cast<unsigned char>(ch);
+            const bool ok_char = (uch >= 'a' && uch <= 'z') || (uch >= 'A' && uch <= 'Z') ||
+                                 (uch >= '0' && uch <= '9') || ch == '-' || ch == '.';
+            if (!ok_char) {
+                return std::nullopt;
+            }
+        }
+        parsed.host = ToLowerAscii(raw_host);
+        std::string_view host_no_dot = parsed.host;
+        while (!host_no_dot.empty() && host_no_dot.back() == '.') {
+            host_no_dot.remove_suffix(1);
+        }
+        if (host_no_dot.empty() || host_no_dot.find("..") != std::string_view::npos) {
+            return std::nullopt;
+        }
+        const std::size_t last_dot = host_no_dot.rfind('.');
+        const std::string_view last_label =
+            last_dot == std::string_view::npos ? host_no_dot : host_no_dot.substr(last_dot + 1);
+        if (!last_label.empty() && last_label.front() >= '0' && last_label.front() <= '9') {
+            parsed.ipv4 = ParseCanonicalIpv4(parsed.host);
+            if (!parsed.ipv4) {
+                return std::nullopt;
+            }
+        }
+    }
+
+    parsed.effective_port = port;
+    return parsed;
+}
+
+[[nodiscard]] bool IsAllowedParsedCatalogUrl(const ParsedCatalogUrl& parsed) noexcept {
+    if (parsed.scheme == "https") {
+        return true;
+    }
+    if (parsed.scheme == "http") {
+        return !parsed.is_ipv6 && (parsed.host == "localhost" || parsed.host == "127.0.0.1");
+    }
+    return false;
+}
+
+[[nodiscard]] bool IsLocalTestLoopbackOrigin(const ParsedCatalogUrl& parsed) noexcept {
+    return !parsed.is_ipv6 && (parsed.host == "localhost" || parsed.host == "127.0.0.1");
+}
+
+[[nodiscard]] bool IsRestrictedRedirectTargetHost(const ParsedCatalogUrl& parsed) noexcept {
+    if (parsed.is_ipv6) {
+        return !parsed.ipv6 || IsNonPublicIpv6(*parsed.ipv6);
+    }
+    if (parsed.ipv4) {
+        return IsNonPublicIpv4(*parsed.ipv4);
+    }
+    std::string_view host_no_dot = parsed.host;
+    while (!host_no_dot.empty() && host_no_dot.back() == '.') {
+        host_no_dot.remove_suffix(1);
+    }
+    return host_no_dot == "localhost" || host_no_dot.ends_with(".localhost");
+}
+
+[[nodiscard]] std::string FormatTitleIdHex(u64 title_id) {
+    static constexpr char kHexDigits[] = "0123456789ABCDEF";
+    std::string out(16, '0');
+    for (int i = 15; i >= 0; --i) {
+        out[static_cast<std::size_t>(i)] = kHexDigits[title_id & 0xFU];
+        title_id >>= 4U;
+    }
+    return out;
+}
+
+[[nodiscard]] std::string ExtractFormattedSectionName(std::string_view formatted_code) {
+    const std::size_t nl = formatted_code.find('\n');
+    const std::string_view first_line =
+        nl == std::string_view::npos ? formatted_code : formatted_code.substr(0, nl);
+    bool dummy_master = false;
+    return StripOuterBrackets(first_line, dummy_master);
 }
 
 [[nodiscard]] bool AtomicReplaceFile(const std::filesystem::path& temp_file,
@@ -462,64 +804,25 @@ std::string SanitizePackName(std::string_view raw) {
 }
 
 bool IsAllowedCatalogUrl(std::string_view raw_url) {
-    const std::string trimmed = TrimWhitespace(raw_url);
-    if (trimmed.empty()) {
+    const auto parsed = ParseCatalogUrl(raw_url);
+    return parsed.has_value() && IsAllowedParsedCatalogUrl(*parsed);
+}
+
+bool IsAllowedCatalogRedirectUrl(std::string_view current_url, std::string_view target_url) {
+    const auto current = ParseCatalogUrl(current_url);
+    const auto target = ParseCatalogUrl(target_url);
+    if (!current || !target || !IsAllowedParsedCatalogUrl(*current) ||
+        !IsAllowedParsedCatalogUrl(*target)) {
         return false;
     }
-    for (const char ch : trimmed) {
-        const auto uch = static_cast<unsigned char>(ch);
-        if (uch <= 0x20 || uch == 0x7F) {
-            return false;
-        }
-    }
-
-    const auto scheme_sep = trimmed.find("://");
-    if (scheme_sep == std::string::npos) {
+    if (current->scheme == "https" && target->scheme != "https") {
         return false;
     }
-    const std::string scheme = ToLowerAscii(std::string_view{trimmed}.substr(0, scheme_sep));
-    const std::string_view rest = std::string_view{trimmed}.substr(scheme_sep + 3);
-    if (rest.empty()) {
-        return false;
+    if (IsRestrictedRedirectTargetHost(*target)) {
+        return IsLocalTestLoopbackOrigin(*current) && current->scheme == target->scheme &&
+               current->host == target->host && current->effective_port == target->effective_port;
     }
-
-    const auto authority_end = rest.find_first_of("/?#");
-    const std::string_view authority =
-        authority_end == std::string_view::npos ? rest : rest.substr(0, authority_end);
-    if (authority.empty() || authority.find('@') != std::string_view::npos) {
-        return false;
-    }
-
-    std::string_view host = authority;
-    if (!host.empty() && host.front() == '[') {
-        const auto close_bracket = host.find(']');
-        if (close_bracket == std::string_view::npos) {
-            return false;
-        }
-        const std::string_view trailing = host.substr(close_bracket + 1);
-        if (!trailing.empty() && (trailing.front() != ':' || !IsValidPort(trailing.substr(1)))) {
-            return false;
-        }
-        host = host.substr(1, close_bracket - 1);
-    } else if (const auto colon = host.rfind(':'); colon != std::string_view::npos) {
-        if (!IsValidPort(host.substr(colon + 1))) {
-            return false;
-        }
-        host = host.substr(0, colon);
-    }
-
-    if (host.empty()) {
-        return false;
-    }
-
-    if (scheme == "https") {
-        return true;
-    }
-    if (scheme == "http") {
-        const std::string lower_host = ToLowerAscii(host);
-        return lower_host == "localhost" || lower_host == "127.0.0.1";
-    }
-    return false;
+    return true;
 }
 
 std::optional<std::string> BuildCatalogUrl(std::string_view base_url, std::string_view title_id) {
@@ -555,10 +858,10 @@ ParseResult ParseTitleCatalogJson(std::string_view json_text, std::string_view e
         return result;
     }
 
-    nlohmann::json root;
+    nlohmann::ordered_json root;
     try {
-        root = nlohmann::json::parse(json_text);
-    } catch (const nlohmann::json::exception& ex) {
+        root = nlohmann::ordered_json::parse(json_text);
+    } catch (const nlohmann::ordered_json::exception& ex) {
         result.error = std::string{"Malformed cheat database JSON: "} + ex.what();
         return result;
     }
@@ -570,6 +873,7 @@ ParseResult ParseTitleCatalogJson(std::string_view json_text, std::string_view e
 
     result.catalog.title_id = *norm_tid;
     Core::Memory::TextCheatParser parser;
+    std::unordered_map<std::string, std::size_t> build_index_by_id;
 
     for (const auto& [key, value] : root.items()) {
         if (key == "attribution") {
@@ -581,11 +885,19 @@ ParseResult ParseTitleCatalogJson(std::string_view json_text, std::string_view e
             continue;
         }
 
-        BuildCheats build;
-        build.build_id = *norm_bid;
+        BuildCheats* target_build = nullptr;
+        if (const auto existing_it = build_index_by_id.find(*norm_bid);
+            existing_it != build_index_by_id.end()) {
+            target_build = &result.catalog.builds[existing_it->second];
+        } else {
+            const std::size_t idx = result.catalog.builds.size();
+            result.catalog.builds.push_back(BuildCheats{.build_id = *norm_bid, .cheats = {}});
+            build_index_by_id.emplace(*norm_bid, idx);
+            target_build = &result.catalog.builds.back();
+        }
 
         for (const auto& [cheat_key, cheat_val] : value.items()) {
-            if (build.cheats.size() >= kMaxCheatsPerBuild) {
+            if (target_build->cheats.size() >= kMaxCheatsPerBuild) {
                 break;
             }
             if (!cheat_val.is_string()) {
@@ -619,22 +931,34 @@ ParseResult ParseTitleCatalogJson(std::string_view json_text, std::string_view e
                 continue;
             }
 
-            build.cheats.push_back(CheatItem{
+            const std::string section_name = ExtractFormattedSectionName(formatted);
+            const bool duplicate = std::ranges::any_of(
+                target_build->cheats, [&](const CheatItem& existing) {
+                    return existing.is_master == is_master &&
+                           (existing.name == display_name ||
+                            ExtractFormattedSectionName(existing.code) == section_name);
+                });
+            if (duplicate) {
+                continue;
+            }
+
+            target_build->cheats.push_back(CheatItem{
                 .name = std::move(display_name),
                 .code = std::move(formatted),
                 .is_master = is_master,
             });
         }
+    }
 
-        if (!build.cheats.empty()) {
-            std::ranges::stable_sort(build.cheats, [](const CheatItem& a, const CheatItem& b) {
-                if (a.is_master != b.is_master) {
-                    return a.is_master > b.is_master;
-                }
-                return a.name < b.name;
-            });
-            result.catalog.builds.push_back(std::move(build));
-        }
+    std::erase_if(result.catalog.builds,
+                  [](const BuildCheats& build) { return build.cheats.empty(); });
+    for (auto& build : result.catalog.builds) {
+        std::ranges::stable_sort(build.cheats, [](const CheatItem& a, const CheatItem& b) {
+            if (a.is_master != b.is_master) {
+                return a.is_master > b.is_master;
+            }
+            return a.name < b.name;
+        });
     }
 
     std::ranges::sort(result.catalog.builds, [](const BuildCheats& a, const BuildCheats& b) {
@@ -748,7 +1072,8 @@ std::optional<std::filesystem::path> FindExistingCheatFilePath(
 std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
                                          std::string_view title_id, std::string_view build_id,
                                          std::string_view exclude_pack_name,
-                                         std::span<const std::string> disabled_addons) {
+                                         std::span<const std::string> disabled_addons,
+                                         u64 parent_title_id) {
     const auto norm_tid = NormalizeTitleId(title_id);
     const auto norm_bid = NormalizeBuildId(build_id);
     if (load_root.empty() || !norm_tid || !norm_bid) {
@@ -756,8 +1081,26 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
     }
 
     const std::filesystem::path title_dir = load_root / PathFromUtf8(*norm_tid);
-    std::error_code ec;
-    if (!std::filesystem::is_directory(title_dir, ec)) {
+    std::error_code title_ec;
+    const bool has_title_dir = std::filesystem::is_directory(title_dir, title_ec);
+
+    std::filesystem::path parent_dir;
+    bool has_parent_dir = false;
+    if (parent_title_id != 0) {
+        const std::string parent_hex = FormatTitleIdHex(parent_title_id);
+        if (parent_hex != *norm_tid) {
+            parent_dir = load_root / PathFromUtf8(parent_hex);
+            std::error_code parent_ec;
+            has_parent_dir = std::filesystem::is_directory(parent_dir, parent_ec);
+            if (has_parent_dir && has_title_dir) {
+                std::error_code eq_dir_ec;
+                if (std::filesystem::equivalent(title_dir, parent_dir, eq_dir_ec) && !eq_dir_ec) {
+                    has_parent_dir = false;
+                }
+            }
+        }
+    }
+    if (!has_title_dir && !has_parent_dir) {
         return 0;
     }
 
@@ -770,79 +1113,147 @@ std::size_t CountOtherEnabledPackOpcodes(const std::filesystem::path& load_root,
     const std::string excluded = SanitizePackName(exclude_pack_name);
     const std::filesystem::path excluded_dir = title_dir / PathFromUtf8(excluded);
     std::error_code excl_exists_ec;
-    const bool excluded_dir_exists = std::filesystem::is_directory(excluded_dir, excl_exists_ec);
+    const bool excluded_dir_exists =
+        has_title_dir && std::filesystem::is_directory(excluded_dir, excl_exists_ec);
     const std::string upper_txt = *norm_bid + ".txt";
     const std::string lower_txt = ToLowerAscii(*norm_bid) + ".txt";
 
+    // Track pack cheat filenames and top-level cheat_* files shadowed by `load/<title_id>` so
+    // layered `load/<parent_title_id>` entries match `LayeredVfsDirectory` + `CreateCheatList`.
+    struct ShadowedPackFiles {
+        bool upper{false};
+        bool lower{false};
+    };
+    std::unordered_map<std::string, ShadowedPackFiles> shadowed_packs;
+    // Installing into `load/<title_id>/<excluded>/cheats/<BUILD_ID>.txt` shadows `<BUILD_ID>.txt`
+    // in any same-named pack under `load/<parent_title_id>`.
+    shadowed_packs[excluded].upper = true;
+    std::unordered_set<std::string> shadowed_top_files;
+
     std::size_t total_opcodes = 0;
-    std::error_code iter_ec;
-    for (const auto& entry : std::filesystem::directory_iterator(title_dir, iter_ec)) {
-        if (iter_ec) {
-            break;
-        }
-        const std::string entry_name = Common::FS::PathToUTF8String(entry.path().filename());
-        if (disabled_set.contains(entry_name)) {
-            continue;
-        }
-        std::error_code entry_ec;
-        if (entry.is_directory(entry_ec)) {
-            if (entry_name == excluded) {
-                continue;
-            }
-            if (excluded_dir_exists) {
-                std::error_code eq_ec;
-                if (std::filesystem::equivalent(entry.path(), excluded_dir, eq_ec) && !eq_ec) {
-                    continue;
-                }
-            }
-            std::error_code sub_iter_ec;
-            for (const auto& sub : std::filesystem::directory_iterator(entry.path(), sub_iter_ec)) {
-                if (sub_iter_ec) {
-                    break;
-                }
-                std::error_code sub_ec;
-                if (!sub.is_directory(sub_ec)) {
-                    continue;
-                }
-                const std::string sub_name =
-                    ToLowerAscii(Common::FS::PathToUTF8String(sub.path().filename()));
-                if (sub_name != "cheats") {
-                    continue;
-                }
-                std::vector<std::filesystem::path> counted_files;
-                std::error_code cheat_iter_ec;
-                for (const auto& cheat_file :
-                     std::filesystem::directory_iterator(sub.path(), cheat_iter_ec)) {
-                    if (cheat_iter_ec) {
-                        break;
-                    }
-                    std::error_code file_ec;
-                    if (!cheat_file.is_regular_file(file_ec)) {
-                        continue;
-                    }
-                    const std::string file_name =
-                        Common::FS::PathToUTF8String(cheat_file.path().filename());
-                    if (!IsExactCheatFilename(file_name, upper_txt, lower_txt)) {
-                        continue;
-                    }
-                    const bool already_counted = std::ranges::any_of(
-                        counted_files, [&](const std::filesystem::path& seen_path) {
-                            std::error_code eq_ec;
-                            return std::filesystem::equivalent(cheat_file.path(), seen_path,
-                                                               eq_ec) &&
-                                   !eq_ec;
-                        });
-                    if (already_counted) {
-                        continue;
-                    }
-                    counted_files.push_back(cheat_file.path());
-                    total_opcodes += CountOpcodesInFile(cheat_file.path());
-                }
+
+    const auto scan_title_root = [&](const std::filesystem::path& root_dir, bool is_primary_layer) {
+        std::error_code iter_ec;
+        for (const auto& entry : std::filesystem::directory_iterator(root_dir, iter_ec)) {
+            if (iter_ec) {
                 break;
             }
-        } else if (entry.is_regular_file(entry_ec) && entry_name.starts_with("cheat_")) {
-            total_opcodes += CountOpcodesInFile(entry.path());
+            const std::string entry_name = Common::FS::PathToUTF8String(entry.path().filename());
+            if (disabled_set.contains(entry_name)) {
+                continue;
+            }
+            std::error_code entry_ec;
+            if (entry.is_directory(entry_ec)) {
+                if (is_primary_layer) {
+                    if (entry_name == excluded) {
+                        continue;
+                    }
+                    if (excluded_dir_exists) {
+                        std::error_code eq_ec;
+                        if (std::filesystem::equivalent(entry.path(), excluded_dir, eq_ec) &&
+                            !eq_ec) {
+                            shadowed_packs[entry_name].upper = true;
+                            shadowed_packs[entry_name].lower = true;
+                            continue;
+                        }
+                    }
+                }
+                std::error_code sub_iter_ec;
+                for (const auto& sub :
+                     std::filesystem::directory_iterator(entry.path(), sub_iter_ec)) {
+                    if (sub_iter_ec) {
+                        break;
+                    }
+                    std::error_code sub_ec;
+                    if (!sub.is_directory(sub_ec)) {
+                        continue;
+                    }
+                    const std::string sub_name =
+                        ToLowerAscii(Common::FS::PathToUTF8String(sub.path().filename()));
+                    if (sub_name != "cheats") {
+                        continue;
+                    }
+                    if (is_primary_layer && entry_name != excluded) {
+                        std::error_code case_ec;
+                        const bool case_insensitive_cheats_dir =
+                            std::filesystem::exists(sub.path() / PathFromUtf8(upper_txt),
+                                                    case_ec) &&
+                            !case_ec &&
+                            std::filesystem::exists(sub.path() / PathFromUtf8(lower_txt),
+                                                    case_ec) &&
+                            !case_ec &&
+                            std::filesystem::equivalent(sub.path() / PathFromUtf8(upper_txt),
+                                                        sub.path() / PathFromUtf8(lower_txt),
+                                                        case_ec) &&
+                            !case_ec;
+                        if (case_insensitive_cheats_dir) {
+                            shadowed_packs[entry_name].upper = true;
+                            shadowed_packs[entry_name].lower = true;
+                        }
+                    }
+                    std::vector<std::filesystem::path> counted_files;
+                    std::error_code cheat_iter_ec;
+                    for (const auto& cheat_file :
+                         std::filesystem::directory_iterator(sub.path(), cheat_iter_ec)) {
+                        if (cheat_iter_ec) {
+                            break;
+                        }
+                        std::error_code file_ec;
+                        if (!cheat_file.is_regular_file(file_ec)) {
+                            continue;
+                        }
+                        const std::string file_name =
+                            Common::FS::PathToUTF8String(cheat_file.path().filename());
+                        if (!IsExactCheatFilename(file_name, upper_txt, lower_txt)) {
+                            continue;
+                        }
+                        const bool is_upper = (file_name == upper_txt);
+                        if (!is_primary_layer) {
+                            const auto shadow_it = shadowed_packs.find(entry_name);
+                            if (shadow_it != shadowed_packs.end() &&
+                                (is_upper ? shadow_it->second.upper : shadow_it->second.lower)) {
+                                continue;
+                            }
+                        } else {
+                            auto& flags = shadowed_packs[entry_name];
+                            if (is_upper) {
+                                flags.upper = true;
+                            } else {
+                                flags.lower = true;
+                            }
+                        }
+                        const bool already_counted = std::ranges::any_of(
+                            counted_files, [&](const std::filesystem::path& seen_path) {
+                                std::error_code eq_ec;
+                                return std::filesystem::equivalent(cheat_file.path(), seen_path,
+                                                                   eq_ec) &&
+                                       !eq_ec;
+                            });
+                        if (already_counted) {
+                            continue;
+                        }
+                        counted_files.push_back(cheat_file.path());
+                        total_opcodes += CountOpcodesInFile(cheat_file.path());
+                    }
+                    break;
+                }
+            } else if (entry.is_regular_file(entry_ec) && entry_name.starts_with("cheat_")) {
+                if (!is_primary_layer && shadowed_top_files.contains(entry_name)) {
+                    continue;
+                }
+                if (is_primary_layer) {
+                    shadowed_top_files.insert(entry_name);
+                }
+                total_opcodes += CountOpcodesInFile(entry.path());
+            }
         }
+    };
+
+    if (has_title_dir) {
+        scan_title_root(title_dir, true);
+    }
+    if (has_parent_dir) {
+        scan_title_root(parent_dir, false);
     }
     return total_opcodes;
 }
@@ -851,7 +1262,8 @@ InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
                                     std::string_view title_id, std::string_view build_id,
                                     std::string_view pack_name,
                                     std::span<const CheatItem> selected_cheats,
-                                    std::span<const std::string> disabled_addons) {
+                                    std::span<const std::string> disabled_addons,
+                                    u64 parent_title_id) {
     InstallResult result;
     if (load_root.empty()) {
         result.error = "Load directory is not configured.";
@@ -902,8 +1314,8 @@ InstallResult InstallSelectedCheats(const std::filesystem::path& load_root,
         return result;
     }
 
-    const std::size_t other_opcodes =
-        CountOtherEnabledPackOpcodes(load_root, *norm_tid, *norm_bid, safe_pack, disabled_addons);
+    const std::size_t other_opcodes = CountOtherEnabledPackOpcodes(
+        load_root, *norm_tid, *norm_bid, safe_pack, disabled_addons, parent_title_id);
     const std::size_t combined_opcodes = selected_opcodes + other_opcodes;
     if (combined_opcodes > kMaxVmOpcodes) {
         result.error = "Combined enabled cheats for this build would require " +

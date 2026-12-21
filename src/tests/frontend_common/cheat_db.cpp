@@ -95,6 +95,69 @@ TEST_CASE("CheatDb builds HTTPS-safe catalog URLs and validates redirect targets
     CHECK(IsAllowedCatalogUrl("http://localhost:8080/file.json"));
     CHECK_FALSE(IsAllowedCatalogUrl("http://localhost.evil.com/file.json"));
     CHECK_FALSE(IsAllowedCatalogUrl("http://user@localhost/file.json"));
+
+    // Redirect validation: reject https -> http downgrade and non-loopback -> loopback/private/
+    // link-local SSRF redirects while allowing public HTTPS and same-origin loopback redirects.
+    CHECK(IsAllowedCatalogRedirectUrl(
+        "https://raw.githubusercontent.com/HamletDuFromage/switch-cheats-db/master/cheats/"
+        "01007EF00011E000.json",
+        "https://objects.githubusercontent.com/01007EF00011E000.json"));
+    CHECK(IsAllowedCatalogRedirectUrl("http://127.0.0.1:8080/cheats/01007EF00011E000.json",
+                                      "http://127.0.0.1:8080/v2/01007EF00011E000.json"));
+    CHECK(IsAllowedCatalogRedirectUrl("http://127.0.0.1/a.json", "http://127.0.0.1/b.json"));
+    CHECK(IsAllowedCatalogRedirectUrl("http://localhost:9000/a.json",
+                                      "http://localhost:9000/b.json"));
+
+    // Scheme downgrade https -> http (even to 127.0.0.1 / localhost) must be blocked.
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/01007EF00011E000.json",
+                                            "http://127.0.0.1:8080/admin"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/01007EF00011E000.json",
+                                            "http://localhost:8080/admin"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/01007EF00011E000.json",
+                                            "http://example.com/01007EF00011E000.json"));
+
+    // Redirects from public hosts to loopback, unspecified, private, or link-local hosts blocked.
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://localhost/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://sub.localhost./b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://127.0.0.1/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://127.255.0.2/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://[::1]/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://[::]/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://0.0.0.0/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://10.0.0.1/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://172.16.0.1/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://172.31.255.254/b.json"));
+    CHECK(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                      "https://172.32.0.1/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://192.168.1.1/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://169.254.169.254/latest/meta-data/"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://[fc00::1]/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://[fd12:3456::1]/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://[fe80::1]/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://[::ffff:127.0.0.1]/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://2130706433/b.json"));
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("https://example.com/a.json",
+                                            "https://0177.0.0.1/b.json"));
+    // Cross-port loopback redirect is not same-origin and must be blocked.
+    CHECK_FALSE(IsAllowedCatalogRedirectUrl("http://127.0.0.1:8080/a.json",
+                                            "http://127.0.0.1:9090/b.json"));
 }
 
 TEST_CASE("CheatDb parses Switch cheat JSON, matches Build ID, and skips invalid entries",
@@ -141,6 +204,37 @@ TEST_CASE("CheatDb parses Switch cheat JSON, matches Build ID, and skips invalid
     CHECK(matched->cheats[3].code == "[Trailing Space] \t \n04000000 0000ABCD 00000001\n");
 
     CHECK(FindMatchingBuild(parsed.catalog, "FFFFFFFFFFFFFFFF") == nullptr);
+}
+
+TEST_CASE("CheatDb merges duplicate normalized 16-char and 64-char Build ID keys",
+          "[frontend_common][cheat_db]") {
+    const std::string json = R"json({
+        "ABCDEF0123456789": {
+            "{Master Code}": "{Master Code}\n04000000 00001000 11223344\n",
+            "[Infinite Health]": "[Infinite Health]\n04000000 00001234 00000063\n"
+        },
+        "abcdef0123456789000000000000000000000000000000000000000000000000": {
+            "[Infinite Health]": "[Infinite Health]\n04000000 00001234 00000099\n",
+            "[Max Coins]": "[Max Coins]\n04000000 00002000 000003E7\n"
+        },
+        "abcdef0123456789": {
+            "[Alias Key]": "[Max Coins]\n04000000 00002000 000003E7\n",
+            "[Moon Jump]": "04000000 00003000 00000001"
+        }
+    })json";
+
+    const auto parsed = ParseTitleCatalogJson(json, "01007EF00011E000");
+    REQUIRE(parsed.ok);
+    REQUIRE(parsed.catalog.builds.size() == 1);
+    const auto& merged = parsed.catalog.builds.front();
+    CHECK(merged.build_id == "ABCDEF0123456789");
+    REQUIRE(merged.cheats.size() == 4);
+    CHECK(merged.cheats[0].is_master);
+    CHECK(merged.cheats[0].name == "Master Code");
+    CHECK(merged.cheats[1].name == "Infinite Health");
+    CHECK(merged.cheats[1].code == "[Infinite Health]\n04000000 00001234 00000063\n");
+    CHECK(merged.cheats[2].name == "Max Coins");
+    CHECK(merged.cheats[3].name == "Moon Jump");
 }
 
 TEST_CASE("CheatDb rejects malformed JSON and oversized payloads", "[frontend_common][cheat_db]") {
@@ -414,4 +508,71 @@ TEST_CASE("CheatDb fails cleanly before replacing if cheats directory cannot be 
                                          std::filesystem::perm_options::replace, perm_ec);
         }
     }
+}
+
+TEST_CASE("CheatDb counts inherited parent-title cheat opcodes matching PatchManager layering",
+          "[frontend_common][cheat_db]") {
+    Tests::TempDir tmp("lichii_cheat_db_parent_title");
+    constexpr u64 kParentTid = 0x01007EF00011E000ULL;
+    constexpr std::string_view kParentTidHex = "01007EF00011E000";
+    constexpr std::string_view kChildTidHex = "01007EF00011E001";
+    constexpr std::string_view kBuildId = "ABCDEF0123456789";
+
+    std::string big_body;
+    for (int line = 0; line < 85; ++line) {
+        big_body += "04000000 00001234 00000001\n";
+    }
+    std::vector<CheatItem> four_big;
+    for (int idx = 0; idx < 4; ++idx) {
+        four_big.push_back(CheatItem{
+            .name = "ParentBig_" + std::to_string(idx),
+            .code = "[ParentBig_" + std::to_string(idx) + "]\n" + big_body,
+            .is_master = false,
+        });
+    }
+
+    // Install 1020 opcodes under load/<parent_title_id>/ParentPack even before load/<child> exists.
+    const auto parent_install =
+        InstallSelectedCheats(tmp.Path(), kParentTidHex, kBuildId, "ParentPack", four_big);
+    REQUIRE(parent_install.ok);
+    CHECK(parent_install.opcode_count == 1020);
+
+    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), kChildTidHex, kBuildId, "ChildPack", {},
+                                       kParentTid) == 1020);
+    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), kChildTidHex, kBuildId, "ChildPack",
+                                       std::vector<std::string>{"ParentPack"}, kParentTid) == 0);
+
+    // Installing a 6-opcode pack on the child title exceeds 1024 when inherited ParentPack is
+    // enabled, but succeeds when ParentPack is disabled.
+    const std::vector<CheatItem> six_word_pack = {
+        CheatItem{
+            .name = "ChildOverflow",
+            .code = "[ChildOverflow]\n04000000 00001234 00000001\n04000000 00001238 00000002\n",
+            .is_master = false,
+        },
+    };
+    const auto rejected_with_parent = InstallSelectedCheats(
+        tmp.Path(), kChildTidHex, kBuildId, "ChildPack", six_word_pack, {}, kParentTid);
+    CHECK_FALSE(rejected_with_parent.ok);
+
+    const auto allowed_parent_disabled = InstallSelectedCheats(
+        tmp.Path(), kChildTidHex, kBuildId, "ChildPack", six_word_pack,
+        std::vector<std::string>{"ParentPack"}, kParentTid);
+    REQUIRE(allowed_parent_disabled.ok);
+    CHECK(allowed_parent_disabled.combined_opcode_count == 6);
+
+    // A same-named pack on child shadows `<BUILD_ID>.txt` from parent instead of double-counting.
+    const std::vector<CheatItem> three_word_pack = {
+        CheatItem{
+            .name = "ChildOverride",
+            .code = "[ChildOverride]\n04000000 00001234 00000001\n",
+            .is_master = false,
+        },
+    };
+    const auto override_install = InstallSelectedCheats(
+        tmp.Path(), kChildTidHex, kBuildId, "ParentPack", three_word_pack, {}, kParentTid);
+    REQUIRE(override_install.ok);
+    CHECK(override_install.combined_opcode_count == 9);
+    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), kChildTidHex, kBuildId, "OtherPack", {},
+                                       kParentTid) == 9);
 }
