@@ -104,8 +104,10 @@ SaveVaultHooks MakeSaveVaultHooks(Core::System& system, FileSys::SaveDataSpaceId
     if (!save_path.has_value()) {
         return {};
     }
+    const u64 vault_title_id =
+        Common::SaveVault::ResolveVaultTitleIdFromSaveDir(*save_path, resolved_program_id);
     if (attribute.type == FileSys::SaveDataType::Device &&
-        !IsCanonicalDeviceSavePath(system, resolved_program_id, attribute, *save_path)) {
+        !IsCanonicalDeviceSavePath(system, vault_title_id, attribute, *save_path)) {
         return {};
     }
     std::string scope_id =
@@ -115,14 +117,14 @@ SaveVaultHooks MakeSaveVaultHooks(Core::System& system, FileSys::SaveDataSpaceId
     auto write_epoch = Common::SaveVault::GetWriteEpoch(*save_path);
     return SaveVaultHooks{
         .on_commit =
-            [resolved_program_id, captured_scope = std::move(scope_id),
+            [vault_title_id, captured_scope = std::move(scope_id),
              captured_path = std::move(*save_path)]() {
                 if (!Settings::values.enable_save_vault.GetValue()) {
                     return;
                 }
                 try {
                     Common::SaveVault::EnqueueAutoSnapshot(
-                        Common::SaveVault::DefaultVaultRoot(), resolved_program_id, captured_scope,
+                        Common::SaveVault::DefaultVaultRoot(), vault_title_id, captured_scope,
                         captured_path);
                 } catch (const std::exception& e) {
                     LOG_ERROR(Service_FS, "SaveVault post-commit hook failed: {}", e.what());
