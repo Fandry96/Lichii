@@ -4017,10 +4017,10 @@ inline LoweredProgram LowerToMaxwellWith(std::span<const Instruction> code, u32 
                 }
                 const u32 imm_shift = insn.Bits(75, 5);
                 const bool signed_ext = insn.Bits(73, 1) != 0;
-                // Signed shift=0 with Rc=RZ extracts the sign bit; emit SHR.S32 by 31 when carry_out != 7
+                // Signed shift=0 with Rc=RZ extracts the sign bit; emit SHR.S32 by 31
                 // so SSA constant folding never evaluates a host signed shift by 32 (INT32_MIN >> 32 UB).
                 const u32 maxwell_shift =
-                    (signed_ext && imm_shift == 0 && carry_out != 7) ? 31U : 32U - imm_shift;
+                    (signed_ext && imm_shift == 0) ? 31U : 32U - imm_shift;
                 const u64 shift = (u64{maxwell_shift} << 20) | (u64{signed_ext} << 48);
                 // The high word is a right shift of Ra, or with Rc a left funnel shift (SHF.L).
                 const auto high_word = [&](u64 target) {

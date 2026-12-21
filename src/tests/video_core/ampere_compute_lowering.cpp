@@ -292,6 +292,23 @@ TEST_CASE("Ampere LEA.HI carry-out lowers across cbuf, register, immediate, unif
         CHECK(((lowered_sext_zero.instructions[0] >> 48) & 0xffffULL) == 0x3829ULL);
         CHECK(((lowered_sext_zero.instructions[0] >> 20) & 0x7ffffULL) == 31U);
 
+        // carry_out == 7 (PT) with signed shift=0 also clamps SHR.S32 to 31 (both Rb != RZ and Rb == RZ).
+        const Instruction sext_zero_shift_pt{{0x02017211, 0x00000003, 0x078f02ff, 0x000fe400}};
+        const auto lowered_sext_zero_pt = LowerToMaxwell(std::array{sext_zero_shift_pt, Exit});
+        INFO(lowered_sext_zero_pt.error);
+        REQUIRE(static_cast<bool>(lowered_sext_zero_pt));
+        REQUIRE_FALSE(lowered_sext_zero_pt.instructions.empty());
+        CHECK(((lowered_sext_zero_pt.instructions[0] >> 48) & 0xffffULL) == 0x3829ULL);
+        CHECK(((lowered_sext_zero_pt.instructions[0] >> 20) & 0x7ffffULL) == 31U);
+
+        const Instruction sext_zero_shift_pt_rz{{0x02017811, 0x00000000, 0x078f02ff, 0x000fe400}};
+        const auto lowered_sext_zero_pt_rz = LowerToMaxwell(std::array{sext_zero_shift_pt_rz, Exit});
+        INFO(lowered_sext_zero_pt_rz.error);
+        REQUIRE(static_cast<bool>(lowered_sext_zero_pt_rz));
+        REQUIRE_FALSE(lowered_sext_zero_pt_rz.instructions.empty());
+        CHECK(((lowered_sext_zero_pt_rz.instructions[0] >> 48) & 0xffffULL) == 0x3829ULL);
+        CHECK(((lowered_sext_zero_pt_rz.instructions[0] >> 20) & 0x7ffffULL) == 31U);
+
         // Rc != RZ with non-zero shift (shift=4) and carry_out != 7: LEA.HI P1, R1, R2, R3, R4, 0x4
         const Instruction reg_shifted{{0x02017211, 0x00000003, 0x07832004, 0x000fe400}};
         const auto lowered_shifted = LowerToMaxwell(std::array{reg_shifted, Exit});
@@ -336,6 +353,17 @@ TEST_CASE("Ampere LEA.HI carry-out lowers across cbuf, register, immediate, unif
                     const auto ref_sext_zero = ReferenceLeaHi(rc, rb, 0, 0, true, false, false, true);
                     CHECK(eval_sext_zero.regs[1] == ref_sext_zero.rd);
                     CHECK(eval_sext_zero.preds[1] == ref_sext_zero.carry);
+
+                    MaxwellEvaluator eval_sext_zero_pt;
+                    eval_sext_zero_pt.regs[2] = rc;
+                    eval_sext_zero_pt.regs[3] = rb;
+                    eval_sext_zero_pt.Run(lowered_sext_zero_pt.instructions);
+                    CHECK(eval_sext_zero_pt.regs[1] == ref_sext_zero.rd);
+
+                    MaxwellEvaluator eval_sext_zero_pt_rz;
+                    eval_sext_zero_pt_rz.regs[2] = rc;
+                    eval_sext_zero_pt_rz.Run(lowered_sext_zero_pt_rz.instructions);
+                    CHECK(eval_sext_zero_pt_rz.regs[1] == (static_cast<s32>(rc) < 0 ? 0xffffffffU : 0U));
 
                     MaxwellEvaluator eval_shifted;
                     eval_shifted.regs[2] = 0x87654321U;
