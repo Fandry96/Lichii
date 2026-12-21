@@ -211,6 +211,7 @@ add_executable(tests
     core/vfs_vector.cpp
     core/vfs_bounds.cpp
     core/compressed_storage_read_count.cpp
+    core/save_vault_vfs.cpp
     core/vfs_real.cpp
     core/multi_wait_bounds.cpp
     core/lm_log_reader.cpp
