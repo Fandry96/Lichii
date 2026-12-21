@@ -4,12 +4,14 @@
 #include "lichii/spotlight/ingame_menu.h"
 
 #include <algorithm>
+#include <cmath>
 #include <iterator>
 #include <QAbstractSlider>
 #include <QAction>
 #include <QApplication>
 #include <QGraphicsOpacityEffect>
 #include <QGridLayout>
+#include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
@@ -17,6 +19,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QScopedValueRollback>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -24,12 +27,385 @@
 #include <QSignalBlocker>
 #include <QVBoxLayout>
 #include <QWidgetAction>
+#include <QWindow>
 
 #include "lichii/spotlight/game_overlay_scale.h"
 #include "lichii/spotlight/theme.h"
 #include "lichii/spotlight/widgets.h"
 
 namespace Spotlight {
+
+QSize ComputePresetWindowSize(QSize physical_render_size, qreal device_pixel_ratio,
+                              int extra_height, QSize available_size, QSize frame_margins) {
+    const qreal dpr = std::max(device_pixel_ratio, qreal{1.0});
+    int render_w = std::max(1, static_cast<int>(std::lround(physical_render_size.width() / dpr)));
+    int render_h = std::max(1, static_cast<int>(std::lround(physical_render_size.height() / dpr)));
+    const int chrome_h = std::max(0, extra_height);
+
+    if (available_size.isValid() && !available_size.isEmpty()) {
+        const int margin_w = std::max(0, frame_margins.width());
+        const int margin_h = std::max(0, frame_margins.height());
+        const int max_w = available_size.width() - margin_w;
+        const int max_h = available_size.height() - margin_h - chrome_h;
+        if (max_w > 0 && max_h > 0 && (render_w > max_w || render_h > max_h)) {
+            const double scale = std::min(static_cast<double>(max_w) / render_w,
+                                          static_cast<double>(max_h) / render_h);
+            render_w = std::clamp(static_cast<int>(std::lround(render_w * scale)), 1, max_w);
+            render_h = std::clamp(static_cast<int>(std::lround(render_h * scale)), 1, max_h);
+        }
+    }
+    return {render_w, render_h + chrome_h};
+}
+
+QSize ComputePresetMinimumSize(QSize physical_min_size, qreal device_pixel_ratio,
+                               QSize logical_floor) {
+    const qreal dpr = std::max(device_pixel_ratio, qreal{1.0});
+    const int max_w = std::max(1, physical_min_size.width());
+    const int max_h = std::max(1, physical_min_size.height());
+    const int floor_w = std::min(std::max(1, logical_floor.width()), max_w);
+    const int floor_h = std::min(std::max(1, logical_floor.height()), max_h);
+    const int scaled_w = static_cast<int>(std::lround(physical_min_size.width() / dpr));
+    const int scaled_h = static_cast<int>(std::lround(physical_min_size.height() / dpr));
+    return {
+        std::clamp(scaled_w, floor_w, max_w),
+        std::clamp(scaled_h, floor_h, max_h),
+    };
+}
+
+bool IsPresetCompatibleWithMinimumSize(QSize physical_render_size, qreal device_pixel_ratio,
+                                       QSize logical_render_minimum) {
+    if (!logical_render_minimum.isValid() || logical_render_minimum.isEmpty()) {
+        return true;
+    }
+    const QSize logical_render = ComputePresetWindowSize(physical_render_size, device_pixel_ratio, 0);
+    return logical_render.width() >= logical_render_minimum.width() &&
+           logical_render.height() >= logical_render_minimum.height();
+}
+
+PresetWindowFitter::PresetWindowFitter(QObject* parent) : QObject(parent) {
+    check_timer.setSingleShot(true);
+    timeout_timer.setSingleShot(true);
+    connect(&check_timer, &QTimer::timeout, this, [this] { CheckPending(false); });
+    connect(&poll_timer, &QTimer::timeout, this, [this] { CheckPending(true); });
+    connect(&timeout_timer, &QTimer::timeout, this, &PresetWindowFitter::Cancel);
+}
+
+PresetWindowFitter::~PresetWindowFitter() {
+    Cancel();
+}
+
+void PresetWindowFitter::Apply(QWidget* target, const Request& req) {
+    Cancel();
+    applied_count = 0;
+    if (target == nullptr) {
+        return;
+    }
+
+    pending_target = target;
+    pending_preferred_screen = req.preferred_screen;
+    pending_request = req;
+
+    ApplyOnce(req.center_on_screen);
+
+    if (pending_target == nullptr) {
+        return;
+    }
+    const bool frameless = pending_target->windowFlags().testFlag(Qt::FramelessWindowHint);
+    if (!req.await_frame_margins || !pending_target->isVisible() || frameless) {
+        Cancel();
+        return;
+    }
+
+    pending_target->installEventFilter(this);
+    if (QWindow* const handle = pending_target->windowHandle()) {
+        pending_window_handle = handle;
+        handle->installEventFilter(this);
+    }
+    poll_timer.start(poll_interval_ms);
+    timeout_timer.start(settle_timeout_ms);
+}
+
+void PresetWindowFitter::Cancel() {
+    check_timer.stop();
+    poll_timer.stop();
+    timeout_timer.stop();
+    if (pending_window_handle != nullptr) {
+        pending_window_handle->removeEventFilter(this);
+        pending_window_handle.clear();
+    }
+    if (pending_target != nullptr) {
+        pending_target->removeEventFilter(this);
+        pending_target.clear();
+    }
+    pending_preferred_screen.clear();
+    pending_request = {};
+    last_applied_margins = {};
+    refit_count = 0;
+    settled_nonzero_margins = false;
+}
+
+QMargins PresetWindowFitter::EffectiveFrameMargins(const QWidget* window) const {
+    if (window == nullptr) {
+        return {};
+    }
+    if (frame_margins_reader) {
+        const QMargins custom = frame_margins_reader(window);
+        return {
+            std::max(0, custom.left()),
+            std::max(0, custom.top()),
+            std::max(0, custom.right()),
+            std::max(0, custom.bottom()),
+        };
+    }
+    const QRect client = window->geometry();
+    const QRect frame = window->frameGeometry();
+    QMargins margins{
+        std::max(0, client.left() - frame.left()),
+        std::max(0, client.top() - frame.top()),
+        std::max(0, frame.right() - client.right()),
+        std::max(0, frame.bottom() - client.bottom()),
+    };
+    if (const QWindow* const handle = window->windowHandle()) {
+        const QMargins handle_margins = handle->frameMargins();
+        margins.setLeft(std::max(margins.left(), handle_margins.left()));
+        margins.setTop(std::max(margins.top(), handle_margins.top()));
+        margins.setRight(std::max(margins.right(), handle_margins.right()));
+        margins.setBottom(std::max(margins.bottom(), handle_margins.bottom()));
+    }
+    return margins;
+}
+
+QRect PresetWindowFitter::EffectiveFrameGeometry(const QWidget* window) const {
+    if (window == nullptr) {
+        return {};
+    }
+    const QMargins margins = EffectiveFrameMargins(window);
+    const QPoint client_origin =
+        frame_margins_reader ? window->frameGeometry().topLeft() : window->geometry().topLeft();
+    const QRect client(client_origin, window->size());
+    return client.adjusted(-margins.left(), -margins.top(), margins.right(), margins.bottom());
+}
+
+void PresetWindowFitter::SetFrameMarginsReaderForTesting(FrameMarginsReader reader) {
+    frame_margins_reader = std::move(reader);
+}
+
+void PresetWindowFitter::SetAvailableGeometryReaderForTesting(AvailableGeometryReader reader) {
+    available_geometry_reader = std::move(reader);
+}
+
+void PresetWindowFitter::SetDprReaderForTesting(DprReader reader) {
+    dpr_reader = std::move(reader);
+}
+
+void PresetWindowFitter::SetSettleTimeoutMsForTesting(int timeout_ms, int poll_ms) {
+    settle_timeout_ms = std::max(1, timeout_ms);
+    poll_interval_ms = std::max(1, poll_ms);
+}
+
+bool PresetWindowFitter::eventFilter(QObject* watched, QEvent* event) {
+    if (!applying && pending_target != nullptr &&
+        (watched == pending_target || watched == pending_window_handle)) {
+        switch (event->type()) {
+        case QEvent::NonClientAreaMouseButtonPress:
+        case QEvent::Hide:
+        case QEvent::Close:
+        case QEvent::ParentChange:
+            Cancel();
+            break;
+        case QEvent::Resize:
+        case QEvent::Move:
+        case QEvent::WindowStateChange:
+        case QEvent::Show:
+            if (!check_timer.isActive()) {
+                check_timer.start(0);
+            }
+            break;
+        default:
+            break;
+        }
+    }
+    return QObject::eventFilter(watched, event);
+}
+
+void PresetWindowFitter::ApplyOnce(bool allow_center) {
+    if (applying || pending_target == nullptr) {
+        return;
+    }
+    QWidget* const window = pending_target.data();
+    const QScopedValueRollback<bool> guard(applying, true);
+
+    const QScreen* active_screen =
+        pending_preferred_screen ? pending_preferred_screen.data() : window->screen();
+    if (!active_screen) {
+        active_screen = QGuiApplication::primaryScreen();
+    }
+    const QRect available = available_geometry_reader
+                                ? available_geometry_reader(window, active_screen)
+                                : (active_screen ? active_screen->availableGeometry() : QRect{});
+    const qreal raw_dpr = dpr_reader
+                              ? dpr_reader(window, active_screen)
+                              : (active_screen != nullptr && window->screen() != active_screen
+                                     ? active_screen->devicePixelRatio()
+                                     : window->devicePixelRatioF());
+    const qreal dpr = std::max(raw_dpr, qreal{1.0});
+    const int extra_height = pending_request.extra_height_provider
+                                 ? pending_request.extra_height_provider()
+                                 : pending_request.extra_height;
+
+    if (pending_request.before_resize) {
+        pending_request.before_resize(dpr);
+    }
+
+    const QMargins margins = EffectiveFrameMargins(window);
+    const QSize margin_size{
+        std::max(0, margins.left()) + std::max(0, margins.right()),
+        std::max(0, margins.top()) + std::max(0, margins.bottom()),
+    };
+    QSize target_size = ComputePresetWindowSize(
+        pending_request.physical_render_size, dpr, extra_height, available.size(), margin_size);
+    if (available.isValid() && !available.isEmpty()) {
+        const QSize max_client{
+            std::max(1, available.width() - margin_size.width()),
+            std::max(1, available.height() - margin_size.height()),
+        };
+        target_size = target_size.boundedTo(max_client);
+    }
+    target_size = target_size.expandedTo(window->minimumSize());
+
+    if (window->size() != target_size) {
+        window->resize(target_size);
+    }
+
+    if (!available.isEmpty() && !window->isMaximized() && !window->isFullScreen()) {
+        const QMargins post_margins = EffectiveFrameMargins(window);
+        const QRect frame_rect = EffectiveFrameGeometry(window);
+
+        int target_frame_x = frame_rect.x();
+        int target_frame_y = frame_rect.y();
+        if (allow_center) {
+            target_frame_x =
+                available.left() + std::max(0, (available.width() - frame_rect.width()) / 2);
+            target_frame_y =
+                available.top() + std::max(0, (available.height() - frame_rect.height()) / 2);
+        }
+        const int max_frame_x =
+            std::max(available.left(), available.right() + 1 - frame_rect.width());
+        const int max_frame_y =
+            std::max(available.top(), available.bottom() + 1 - frame_rect.height());
+        target_frame_x = std::clamp(target_frame_x, available.left(), max_frame_x);
+        target_frame_y = std::clamp(target_frame_y, available.top(), max_frame_y);
+
+        if (target_frame_x != frame_rect.x() || target_frame_y != frame_rect.y()) {
+            if (frame_margins_reader) {
+                window->move(target_frame_x + post_margins.left(),
+                             target_frame_y + post_margins.top());
+            } else {
+                const QRect client_rect(window->geometry().topLeft(), window->size());
+                const QRect widget_frame = window->frameGeometry();
+                const QMargins widget_margins{
+                    std::max(0, client_rect.left() - widget_frame.left()),
+                    std::max(0, client_rect.top() - widget_frame.top()),
+                    std::max(0, widget_frame.right() - client_rect.right()),
+                    std::max(0, widget_frame.bottom() - client_rect.bottom()),
+                };
+                QWindow* const handle = window->windowHandle();
+                if (handle != nullptr && widget_margins != post_margins &&
+                    !handle->frameMargins().isNull()) {
+                    handle->setFramePosition(QPoint(target_frame_x, target_frame_y));
+                } else {
+                    window->move(target_frame_x, target_frame_y);
+                }
+            }
+        }
+        last_applied_margins = post_margins;
+    } else {
+        last_applied_margins = margins;
+    }
+    ++applied_count;
+}
+
+void PresetWindowFitter::CheckPending(bool from_poll_timer) {
+    if (applying || pending_target == nullptr) {
+        return;
+    }
+    QWidget* const window = pending_target.data();
+    if (!window->isVisible() || window->windowFlags().testFlag(Qt::FramelessWindowHint)) {
+        Cancel();
+        return;
+    }
+    if (window->isFullScreen() || window->isMaximized()) {
+        return;
+    }
+    if (pending_window_handle == nullptr && window->windowHandle() != nullptr) {
+        pending_window_handle = window->windowHandle();
+        pending_window_handle->installEventFilter(this);
+    }
+
+    const QMargins current_margins = EffectiveFrameMargins(window);
+    const QScreen* active_screen =
+        pending_preferred_screen ? pending_preferred_screen.data() : window->screen();
+    if (!active_screen) {
+        active_screen = QGuiApplication::primaryScreen();
+    }
+    const QRect available = available_geometry_reader
+                                ? available_geometry_reader(window, active_screen)
+                                : (active_screen ? active_screen->availableGeometry() : QRect{});
+    const QRect current_frame = EffectiveFrameGeometry(window);
+
+    const int max_frame_x =
+        std::max(available.left(), available.right() + 1 - current_frame.width());
+    const int max_frame_y =
+        std::max(available.top(), available.bottom() + 1 - current_frame.height());
+    const QPoint clamped_frame_pos{
+        std::clamp(current_frame.x(), available.left(), max_frame_x),
+        std::clamp(current_frame.y(), available.top(), max_frame_y),
+    };
+    const QSize margin_size{
+        std::max(0, current_margins.left()) + std::max(0, current_margins.right()),
+        std::max(0, current_margins.top()) + std::max(0, current_margins.bottom()),
+    };
+    const QSize max_client_in_avail{
+        std::max(1, available.width() - margin_size.width()),
+        std::max(1, available.height() - margin_size.height()),
+    };
+    const QSize min_clamped_max = max_client_in_avail.expandedTo(window->minimumSize());
+    const bool exceeds_available_size =
+        !available.isEmpty() &&
+        (window->width() > min_clamped_max.width() || window->height() > min_clamped_max.height());
+    const bool position_out_of_bounds =
+        !available.isEmpty() && current_frame.topLeft() != clamped_frame_pos;
+
+    const bool margins_changed = current_margins != last_applied_margins;
+    const bool frame_overflows_available =
+        !current_margins.isNull() && (exceeds_available_size || position_out_of_bounds);
+
+    if (!margins_changed && !frame_overflows_available) {
+        if (!current_margins.isNull() && from_poll_timer) {
+            if (settled_nonzero_margins) {
+                Cancel();
+            } else {
+                settled_nonzero_margins = true;
+            }
+        }
+        return;
+    }
+
+    static constexpr int MaxRefits = 3;
+    if (refit_count >= MaxRefits) {
+        Cancel();
+        return;
+    }
+
+    ++refit_count;
+    settled_nonzero_margins = false;
+    ApplyOnce(false);
+
+    if (refit_count >= MaxRefits) {
+        Cancel();
+    }
+}
+
 namespace {
 
 constexpr auto PopupFlags = Qt::Popup | Qt::FramelessWindowHint | Qt::NoDropShadowWindowHint;
@@ -661,7 +1037,10 @@ public:
         setVisible(action->isVisible() && (surface == Surface::Both ||
                                            (surface != Surface::Desktop) == IsBigPictureActive()));
         setEnabled(action->isEnabled());
-        setAccessibleName(Name());
+        const QString name = Name();
+        setAccessibleName(name);
+        const QString tip = action->toolTip();
+        setToolTip(tip == name ? QString{} : tip);
         if (surface == Surface::PicturePerformance) {
             setCheckable(true);
             setChecked(action->isChecked());
@@ -1292,7 +1671,8 @@ void InGameMenu::ShowMoreControls(bool show) {
         emit LayoutChanged(menu_scale);
     }
     if (show) {
-        for (QMenu* menu : {controls.effects, controls.audio, controls.speed, controls.session}) {
+        for (QMenu* menu :
+             {controls.effects, controls.audio, controls.speed, controls.window_size, controls.session}) {
             if (menu) {
                 emit menu->aboutToShow();
             }
@@ -1375,6 +1755,7 @@ void InGameMenu::BuildMoreControls() {
                              Surface surface = Surface::Both) {
         auto* row = new MoreRow(action, caret, surface, more_page);
         more_rows.push_back(row);
+        connect(this, &InGameMenu::LayoutChanged, row, &MoreRow::Sync);
         connect(row, &QAbstractButton::clicked, this, [this, action, keep_open] {
             if (!keep_open || action->text().endsWith(QChar(0x2026))) {
                 hide();
@@ -1408,6 +1789,10 @@ void InGameMenu::BuildMoreControls() {
     section(tr("Post-processing"), controls.effects, true);
     section(tr("Audio"), controls.audio, true);
     section(tr("Emulation speed"), controls.speed, true);
+    section(tr("Window size"), controls.window_size, false);
+    if (controls.preserve_window_size) {
+        add_row(controls.preserve_window_size, true, false);
+    }
     add_row(controls.rescan, false, true);
     add_row(controls.performance_overlay, true, false, Surface::Desktop);
     for (auto* action : {controls.amiibo, controls.report_bug, controls.tas_record}) {

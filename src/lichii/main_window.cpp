@@ -17,6 +17,7 @@
 #include <tuple>
 #include <utility>
 #include <QSysInfo>
+#include <QWindow>
 #include <boost/algorithm/string/split.hpp>
 #include "common/fs/path_util.h"
 #include "common/settings.h"
@@ -1931,7 +1932,11 @@ void MainWindow::InitializeWidgets() {
                                              .flyhigh_settings = flyhigh_settings,
                                              .amiibo = ui->action_Load_Amiibo,
                                              .report_bug = ui->action_Report_Bug,
-                                             .tas_record = ui->action_TAS_Record};
+                                             .tas_record = ui->action_TAS_Record,
+                                             .window_size = ui->menu_Reset_Window_Size,
+                                             .preserve_window_size =
+                                                 ui->action_Preserve_Window_Size};
+    preset_window_fitter = new Spotlight::PresetWindowFitter(this);
     ingame_menu = new Spotlight::InGameMenu({.pause = ui->action_Pause,
                                              .restart = ui->action_Restart,
                                              .stop = ui->action_Stop,
@@ -2010,11 +2015,17 @@ void MainWindow::InitializeWidgets() {
     running_title_bar->AddMenu(tr("Graphics"), graphics_menu);
     running_title_bar->AddMenu(tr("Audio"), audio);
     auto* view_menu = new Spotlight::Menu(this);
+    view_menu->setToolTipsVisible(true);
     view_menu->addActions(
         {ui->action_Show_Performance_Overlay, ingame_menu_action, ui->action_Show_Status_Bar});
     view_menu->addSeparator();
+    view_menu->AddSharedMenu(ui->menu_Reset_Window_Size,
+                             Spotlight::Icon(u"monitor", Spotlight::Color::MenuInk, 16));
+    view_menu->addAction(ui->action_Preserve_Window_Size);
+    view_menu->addSeparator();
     view_menu->addMenu(session);
     view_menu->addAction(refresh_action);
+    connect(view_menu, &QMenu::aboutToShow, this, &MainWindow::UpdateWindowSizePresetActions);
     show_hotkeys(view_menu, {{ui->action_Show_Performance_Overlay, "Toggle Performance Overlay"},
                              {ingame_menu_action, "In-game Menu"},
                              {ui->action_Show_Status_Bar, "Toggle Status Bar"}});
@@ -2407,12 +2418,18 @@ void MainWindow::SetDefaultUIGeometry() {
     setGeometry(x, y, w, h);
 }
 
-#ifdef Q_OS_WIN
 bool MainWindow::event(QEvent* event) {
+#ifdef Q_OS_WIN
     Spotlight::WindowsWindowFrame::HandleEvent(*this, event);
-    return QMainWindow::event(event);
+#endif
+    const bool handled = QMainWindow::event(event);
+    if (event->type() == QEvent::DevicePixelRatioChange) {
+        UpdateWindowSizePresetActions();
+    }
+    return handled;
 }
 
+#ifdef Q_OS_WIN
 bool MainWindow::nativeEvent(const QByteArray& event_type, void* message, qintptr* result) {
     if (event_type == QByteArrayLiteral("windows_generic_MSG") && Spotlight::ClientFrame() &&
         window_frame.HandleMessage(*this, message, result)) {
@@ -2629,9 +2646,14 @@ void MainWindow::ConnectMenuEvents() {
     connect_menu(ui->action_Reset_Window_Size_720, &MainWindow::ResetWindowSize720);
     connect_menu(ui->action_Reset_Window_Size_900, &MainWindow::ResetWindowSize900);
     connect_menu(ui->action_Reset_Window_Size_1080, &MainWindow::ResetWindowSize1080);
-    ui->menu_Reset_Window_Size->addActions({ui->action_Reset_Window_Size_720,
-                                            ui->action_Reset_Window_Size_900,
-                                            ui->action_Reset_Window_Size_1080});
+    connect_menu(ui->action_Reset_Window_Size_1440, &MainWindow::ResetWindowSize1440);
+    ui->menu_Reset_Window_Size->addActions(
+        {ui->action_Reset_Window_Size_720, ui->action_Reset_Window_Size_900,
+         ui->action_Reset_Window_Size_1080, ui->action_Reset_Window_Size_1440});
+    connect(ui->menu_View, &QMenu::aboutToShow, this, &MainWindow::UpdateWindowSizePresetActions);
+    connect(ui->menu_Reset_Window_Size, &QMenu::aboutToShow, this,
+            &MainWindow::UpdateWindowSizePresetActions);
+    UpdateWindowSizePresetActions();
 
     connect_menu(ui->action_Grid_View, &MainWindow::SetGridView);
     connect_menu(ui->action_Tree_View, &MainWindow::SetTreeView);
@@ -4085,6 +4107,9 @@ void MainWindow::OnEmulationStopped() {
         return;
     }
     UndoSessionSpeedChanges();
+    if (preset_window_fitter != nullptr) {
+        preset_window_fitter->Cancel();
+    }
     shutdown_timer.stop();
     emu_terminate_timer.stop();
     if (QtCommon::emu_thread) {
@@ -5608,6 +5633,9 @@ bool MainWindow::UsingExclusiveFullscreen() {
 }
 
 void MainWindow::ShowFullscreen() {
+    if (preset_window_fitter != nullptr) {
+        preset_window_fitter->Cancel();
+    }
     ingame_fullscreen = true;
     ingame_bar->hide();
     ingame_menu->hide();
@@ -5677,6 +5705,7 @@ void MainWindow::ShowFullscreen() {
             big_picture_active ? tr("Guide") : ControllerKeys("In-game Menu"),
             Spotlight::KeyText(ui->action_Fullscreen->shortcut()));
     }
+    UpdateWindowSizePresetActions();
 }
 
 void MainWindow::ToggleBigPictureMode() {
@@ -5758,6 +5787,9 @@ void MainWindow::SetBigPictureMode(bool enabled, bool play_boot) {
     }
     if (big_picture_active == enabled) {
         return;
+    }
+    if (preset_window_fitter != nullptr) {
+        preset_window_fitter->Cancel();
     }
     big_picture_active = enabled;
     if (perf_overlay) {
@@ -5880,6 +5912,9 @@ void MainWindow::SetBigPictureMode(bool enabled, bool play_boot) {
 }
 
 void MainWindow::HideFullscreen() {
+    if (preset_window_fitter != nullptr) {
+        preset_window_fitter->Cancel();
+    }
     ingame_fullscreen = false;
     fullscreen_shader_active = false;
     ingame_menu->hide();
@@ -5923,9 +5958,13 @@ void MainWindow::HideFullscreen() {
         }
     }
     OnToggleStatusBar();
+    UpdateWindowSizePresetActions();
 }
 
 void MainWindow::ToggleWindowMode() {
+    if (preset_window_fitter != nullptr) {
+        preset_window_fitter->Cancel();
+    }
     if (ui->action_Single_Window_Mode->isChecked()) {
         // Render in the main window...
         if (ui->horizontalLayout->indexOf(render_window) < 0) {
@@ -5933,6 +5972,7 @@ void MainWindow::ToggleWindowMode() {
         }
         ui->horizontalLayout->addWidget(render_window);
         render_window->setFocusPolicy(Qt::StrongFocus);
+        render_window->RefreshMinimumClientAreaSize();
         if (emulation_running) {
             render_window->setVisible(true);
             render_window->setFocus();
@@ -5944,65 +5984,193 @@ void MainWindow::ToggleWindowMode() {
         ui->horizontalLayout->removeWidget(render_window);
         render_window->setParent(nullptr);
         render_window->setFocusPolicy(Qt::NoFocus);
+        render_window->RefreshMinimumClientAreaSize();
         if (emulation_running) {
             render_window->setVisible(true);
             render_window->RestoreGeometry();
             launcher->SetInlineEmulation(false);
         }
     }
+    UpdateWindowSizePresetActions();
+}
+
+void MainWindow::UpdateWindowSizePresetActions() {
+    const bool single_window = ui->action_Single_Window_Mode->isChecked();
+    QWidget* const target =
+        single_window ? static_cast<QWidget*>(this) : static_cast<QWidget*>(render_window);
+    const QScreen* active_screen = target->screen();
+    if (ingame_fullscreen && !active_screen) {
+        active_screen = GuessCurrentScreen(target);
+    }
+    if (!active_screen) {
+        active_screen = QGuiApplication::primaryScreen();
+    }
+    const qreal raw_dpr = target->screen() || !active_screen ? target->devicePixelRatioF()
+                                                             : active_screen->devicePixelRatio();
+    const qreal dpr = (std::max)(raw_dpr, qreal{1.0});
+    const auto [min_w, min_h] = render_window->GetActiveConfig().min_client_area_size;
+    const QSize raw_min{
+        (std::max)(1, static_cast<int>(min_w)),
+        (std::max)(1, static_cast<int>(min_h)),
+    };
+    const QSize required_logical_min =
+        single_window ? raw_min : Spotlight::ComputePresetMinimumSize(raw_min, dpr);
+
+    struct PresetEntry {
+        QAction* action;
+        u32 width;
+        u32 height;
+    };
+    const std::array<PresetEntry, 4> presets{{
+        {ui->action_Reset_Window_Size_720, Layout::ScreenUndocked::Width,
+         Layout::ScreenUndocked::Height},
+        {ui->action_Reset_Window_Size_900, 1600U, 900U},
+        {ui->action_Reset_Window_Size_1080, Layout::ScreenDocked::Width,
+         Layout::ScreenDocked::Height},
+        {ui->action_Reset_Window_Size_1440, 2560U, 1440U},
+    }};
+
+    const int scale_percent = static_cast<int>(std::lround(dpr * 100.0));
+    const QString incompatible_tip =
+        single_window
+            ? tr("Unavailable at %1% display scale in Single Window Mode because the window cannot "
+                 "shrink below %2×%3 logical pixels.")
+                  .arg(scale_percent)
+                  .arg(required_logical_min.width())
+                  .arg(required_logical_min.height())
+            : tr("Unavailable at %1% display scale because the window cannot shrink below %2×%3 "
+                 "logical pixels.")
+                  .arg(scale_percent)
+                  .arg(required_logical_min.width())
+                  .arg(required_logical_min.height());
+
+    for (const auto& preset : presets) {
+        const auto aspect_ratio = Layout::EmulationAspectRatio(
+            Settings::values.aspect_ratio.GetValue(), float(preset.height) / preset.width);
+        const QSize physical_render_size{
+            (std::max)(1, static_cast<int>(std::lround(preset.height / aspect_ratio))),
+            (std::max)(1, static_cast<int>(preset.height)),
+        };
+        const bool compatible = Spotlight::IsPresetCompatibleWithMinimumSize(
+            physical_render_size, dpr, required_logical_min);
+        preset.action->setEnabled(compatible);
+        preset.action->setToolTip(compatible ? QString{} : incompatible_tip);
+    }
 }
 
 void MainWindow::ResetWindowSize(u32 width, u32 height) {
+    const bool single_window = ui->action_Single_Window_Mode->isChecked();
+    QWidget* const target =
+        single_window ? static_cast<QWidget*>(this) : static_cast<QWidget*>(render_window);
+
     const auto aspect_ratio = Layout::EmulationAspectRatio(Settings::values.aspect_ratio.GetValue(),
                                                            float(height) / width);
-    const bool single_window = ui->action_Single_Window_Mode->isChecked();
-    // Resizing a maximized window leaves it marked as maximized at the new size, stuck in a corner.
-    if (single_window && isMaximized()) {
+    const QSize physical_render_size{
+        (std::max)(1, static_cast<int>(std::lround(height / aspect_ratio))),
+        (std::max)(1, static_cast<int>(height)),
+    };
+    const auto [min_w, min_h] = render_window->GetActiveConfig().min_client_area_size;
+    const QSize raw_min{
+        (std::max)(1, static_cast<int>(min_w)),
+        (std::max)(1, static_cast<int>(min_h)),
+    };
+
+    const qreal pre_dpr = (std::max)(target->devicePixelRatioF(), qreal{1.0});
+    const QSize pre_min =
+        single_window ? raw_min : Spotlight::ComputePresetMinimumSize(raw_min, pre_dpr);
+    if (!Spotlight::IsPresetCompatibleWithMinimumSize(physical_render_size, pre_dpr, pre_min)) {
+        UpdateWindowSizePresetActions();
+        return;
+    }
+
+    bool exited_window_state =
+        ingame_fullscreen || big_picture_active || target->isFullScreen() || target->isMaximized();
+
+    QScreen* fullscreen_screen = nullptr;
+    if (ingame_fullscreen || big_picture_active) {
+        fullscreen_screen = target->screen();
+        if (!fullscreen_screen) {
+            fullscreen_screen = GuessCurrentScreen(target);
+        }
+    }
+    if (big_picture_active) {
+        SetBigPictureMode(false, false);
+    }
+    if (ingame_fullscreen) {
+        ui->action_Fullscreen->setChecked(false);
+        HideFullscreen();
+    }
+
+    // Resizing a maximized or fullscreen window leaves it stuck in that window state.
+    if (single_window && (isMaximized() || isFullScreen())) {
+        exited_window_state = true;
         showNormal();
-    } else if (!single_window && render_window->isMaximized()) {
+    } else if (!single_window && (render_window->isMaximized() || render_window->isFullScreen())) {
+        exited_window_state = true;
         // A stopped game hides the render window; showNormal() would show it again.
         if (render_window->isHidden()) {
-            render_window->setWindowState(render_window->windowState() & ~Qt::WindowMaximized);
+            render_window->setWindowState(render_window->windowState() &
+                                          ~(Qt::WindowMaximized | Qt::WindowFullScreen));
         } else {
             render_window->showNormal();
         }
     }
-    const auto status_bar_height = !single_window ? 0
-                                   : ui->action_Show_Status_Bar->isChecked()
-                                       ? Spotlight::InGameBar::Height
-                                       : Spotlight::InGameBar::CollapsedHeight;
-    const auto menu_bar_height = single_window && menuBar()->isVisible() ? menuBar()->height() : 0;
-    const auto title_bar_height =
-        running_title_bar->isVisible() ? Spotlight::RunningTitleBar::Height : 0;
-    const auto extra_height = menu_bar_height + title_bar_height + status_bar_height;
 
-    auto* current_screen = this->screen();
+    auto* current_screen = fullscreen_screen ? fullscreen_screen : target->screen();
     if (!current_screen) {
         current_screen = QGuiApplication::primaryScreen();
     }
     const auto available = current_screen ? current_screen->availableGeometry() : QRect();
-
-    u32 target_h = height;
-    u32 target_w = static_cast<u32>(std::round(height / aspect_ratio));
-
-    if (!available.isEmpty()) {
-        const int max_w = available.width();
-        const int max_h = available.height() - extra_height;
-        if (max_w > 0 && max_h > 0 &&
-            (target_w > static_cast<u32>(max_w) || target_h > static_cast<u32>(max_h))) {
-            const float scale = (std::min)(float(max_w) / target_w, float(max_h) / target_h);
-            target_w = (std::max)(1U, static_cast<u32>(std::round(target_w * scale)));
-            target_h = (std::max)(1U, static_cast<u32>(std::round(target_h * scale)));
+    const bool moved_screens =
+        fullscreen_screen != nullptr && target->screen() != fullscreen_screen;
+    if (moved_screens && !available.isEmpty()) {
+        if (QWindow* const handle = target->windowHandle()) {
+            handle->setScreen(current_screen);
         }
+        target->move(available.topLeft());
     }
 
-    if (!single_window) {
-        render_window->resize(target_w, target_h);
-        KeepOnScreen(render_window);
-    } else {
-        resize(target_w, target_h + extra_height);
-        KeepOnScreen(this);
+    const auto compute_extra_height = [this, single_window]() -> int {
+        if (!single_window) {
+            return 0;
+        }
+        const bool show_in_game_bar =
+            (emulation_running && !ingame_fullscreen) || ingame_bar->isVisible();
+        const int status_bar_height = !show_in_game_bar ? 0
+                                      : ui->action_Show_Status_Bar->isChecked()
+                                          ? Spotlight::InGameBar::Height
+                                          : Spotlight::InGameBar::CollapsedHeight;
+        const int menu_bar_height = menuBar()->isVisible() ? menuBar()->height() : 0;
+        const int title_bar_height =
+            running_title_bar->isVisible() ? Spotlight::RunningTitleBar::Height : 0;
+        return menu_bar_height + title_bar_height + status_bar_height;
+    };
+
+    if (preset_window_fitter == nullptr) {
+        preset_window_fitter = new Spotlight::PresetWindowFitter(this);
     }
+    const bool await_frame_margins =
+        exited_window_state ||
+        (!target->windowFlags().testFlag(Qt::FramelessWindowHint) &&
+         preset_window_fitter->EffectiveFrameMargins(target).isNull());
+    preset_window_fitter->Apply(
+        target,
+        {
+            .physical_render_size = physical_render_size,
+            .extra_height_provider = compute_extra_height,
+            .before_resize =
+                [this, single_window, raw_min](qreal dpr) {
+                    if (!single_window && render_window != nullptr &&
+                        !render_window->minimumSize().isEmpty()) {
+                        render_window->setMinimumSize(
+                            Spotlight::ComputePresetMinimumSize(raw_min, dpr));
+                    }
+                },
+            .preferred_screen = current_screen,
+            .center_on_screen = moved_screens,
+            .await_frame_margins = await_frame_margins,
+        });
+    UpdateWindowSizePresetActions();
 }
 
 void MainWindow::ResetWindowSize720() {
@@ -6015,6 +6183,10 @@ void MainWindow::ResetWindowSize900() {
 
 void MainWindow::ResetWindowSize1080() {
     ResetWindowSize(Layout::ScreenDocked::Width, Layout::ScreenDocked::Height);
+}
+
+void MainWindow::ResetWindowSize1440() {
+    ResetWindowSize(2560U, 1440U);
 }
 
 void MainWindow::SetGameListMode(Settings::GameListMode mode) {
@@ -8692,6 +8864,7 @@ void MainWindow::ToggleInGameMenu() {
                                   : tr("%1m played").arg(minutes);
     UpdateStatusButtons();
     UpdateInGameGraphicsSummary();
+    UpdateWindowSizePresetActions();
     ingame_menu->Open(render_window, ingame_menu_action->shortcut(), icon, title, play_time,
                       !QtCommon::emu_thread->IsRunning());
     UpdateBigPictureGameplayGuard();
@@ -9204,6 +9377,7 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
 void MainWindow::moveEvent(QMoveEvent* event) {
     auto window_frame_height = frameGeometry().height() - geometry().height();
     emit positionChanged(event->pos() - QPoint{0, window_frame_height});
+    UpdateWindowSizePresetActions();
 }
 
 static bool IsSingleFileDropEvent(const QMimeData* mime) {

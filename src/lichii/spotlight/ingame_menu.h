@@ -4,16 +4,22 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <vector>
 #include <QKeySequence>
+#include <QMargins>
 #include <QPixmap>
+#include <QPointer>
+#include <QTimer>
 #include <QWidget>
 
 class QAbstractSlider;
 class QAction;
 class QLabel;
 class QMenu;
+class QScreen;
 class QScrollArea;
+class QWindow;
 
 namespace Spotlight {
 
@@ -22,6 +28,93 @@ class GameArt;
 class SegmentedControl;
 class ValueButton;
 class VolumeControl;
+
+/// Converts a physical-pixel render preset (e.g. 1920x1080) to logical DIPs for
+/// `device_pixel_ratio`, adds logical window chrome `extra_height`, and scales the render area
+/// down proportionally if the window frame (`frame_margins`) would exceed `available_size`.
+QSize ComputePresetWindowSize(QSize physical_render_size, qreal device_pixel_ratio,
+                              int extra_height = 0, QSize available_size = {},
+                              QSize frame_margins = {});
+
+/// Scales a physical client-area minimum (e.g. Layout::MinimumSize 640x360) into logical DIPs
+/// for a standalone render window at `device_pixel_ratio`, keeping a usable logical floor.
+QSize ComputePresetMinimumSize(QSize physical_min_size, qreal device_pixel_ratio,
+                               QSize logical_floor = {160, 90});
+
+/// Returns whether `physical_render_size` at `device_pixel_ratio` reaches
+/// `logical_render_minimum` in logical DIPs without being clamped up by the widget minimum.
+bool IsPresetCompatibleWithMinimumSize(QSize physical_render_size, qreal device_pixel_ratio,
+                                       QSize logical_render_minimum);
+
+/// Fits a top-level window to a physical-pixel render preset within its screen's available work
+/// area, and re-applies the fit once asynchronous window-manager frame decorations arrive after
+/// exiting fullscreen or maximized state (e.g. X11/Openbox updating _NET_FRAME_EXTENTS after
+/// showNormal()).
+class PresetWindowFitter final : public QObject {
+    Q_OBJECT
+
+public:
+    struct Request {
+        QSize physical_render_size;
+        int extra_height = 0;
+        std::function<int()> extra_height_provider{};
+        std::function<void(qreal)> before_resize{};
+        QScreen* preferred_screen = nullptr;
+        bool center_on_screen = false;
+        bool await_frame_margins = false;
+    };
+
+    using FrameMarginsReader = std::function<QMargins(const QWidget*)>;
+    using AvailableGeometryReader = std::function<QRect(const QWidget*, const QScreen*)>;
+    using DprReader = std::function<qreal(const QWidget*, const QScreen*)>;
+
+    explicit PresetWindowFitter(QObject* parent = nullptr);
+    ~PresetWindowFitter() override;
+
+    void Apply(QWidget* target, const Request& request);
+    void Cancel();
+
+    [[nodiscard]] bool IsPending() const noexcept {
+        return pending_target != nullptr;
+    }
+
+    [[nodiscard]] int AppliedCount() const noexcept {
+        return applied_count;
+    }
+
+    [[nodiscard]] QMargins EffectiveFrameMargins(const QWidget* window) const;
+    [[nodiscard]] QRect EffectiveFrameGeometry(const QWidget* window) const;
+
+    void SetFrameMarginsReaderForTesting(FrameMarginsReader reader);
+    void SetAvailableGeometryReaderForTesting(AvailableGeometryReader reader);
+    void SetDprReaderForTesting(DprReader reader);
+    void SetSettleTimeoutMsForTesting(int timeout_ms, int poll_ms = 16);
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
+
+private:
+    void ApplyOnce(bool allow_center);
+    void CheckPending(bool from_poll_timer);
+
+    QPointer<QWidget> pending_target;
+    QPointer<QWindow> pending_window_handle;
+    QPointer<QScreen> pending_preferred_screen;
+    Request pending_request{};
+    QMargins last_applied_margins{};
+    int refit_count = 0;
+    int applied_count = 0;
+    bool settled_nonzero_margins = false;
+    bool applying = false;
+    int settle_timeout_ms = 500;
+    int poll_interval_ms = 16;
+    QTimer check_timer;
+    QTimer poll_timer;
+    QTimer timeout_timer;
+    FrameMarginsReader frame_margins_reader;
+    AvailableGeometryReader available_geometry_reader;
+    DprReader dpr_reader;
+};
 
 /// The menus behind the in-game dropdowns; each choice applies at once, as in the View menu.
 struct InGameControls {
@@ -46,6 +139,8 @@ struct InGameControls {
     QAction* amiibo = nullptr;
     QAction* report_bug = nullptr;
     QAction* tas_record = nullptr;
+    QMenu* window_size = nullptr;
+    QAction* preserve_window_size = nullptr;
 };
 
 /// What the in-game panels show, refreshed by MainWindow.
