@@ -287,20 +287,23 @@ TEST_CASE("Saving shrunk or deleted Mod Sets leaves zero orphaned INI keys", "[a
     constexpr u64 SecondTitleId = 0x0100000000010000;
 
     Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "First Set",
-                         {MaxResolution, DynamicFps, "OrphanDisabledMod"});
+                         {MaxResolution, DynamicFps, "OrphanDisabledMod"},
+                         {MaxResolution, DynamicFps, "OrphanDisabledMod", "OrphanKnownMod"});
     Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "Second Set",
-                         {"OrphanSetTwoMod"});
+                         {"OrphanSetTwoMod"}, {"OrphanSetTwoMod", "OrphanSetTwoKnown"});
     Common::UpsertModSet(Settings::values.mod_sets[SecondTitleId], "Third Set",
-                         {"OrphanSetThreeMod"});
+                         {"OrphanSetThreeMod"}, {"OrphanSetThreeMod"});
     config.SaveModSetValues();
 
     const auto initial = config.Serialize();
     REQUIRE(initial.find("3\\title_id") != std::string::npos);
     REQUIRE(initial.find("OrphanDisabledMod") != std::string::npos);
+    REQUIRE(initial.find("OrphanKnownMod") != std::string::npos);
 
-    // Shrink from 3 mod sets (first with 3 disabled entries) to 1 mod set with 1 disabled entry.
+    // Shrink from 3 mod sets (first with 3 disabled + 4 known entries) to 1 mod set with 1 each.
     Settings::values.mod_sets.clear();
-    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "First Set", {MaxResolution});
+    Common::UpsertModSet(Settings::values.mod_sets[OcarinaTitleId], "First Set", {MaxResolution},
+                         {MaxResolution});
     config.SaveModSetValues();
 
     const auto shrunk = config.Serialize();
@@ -308,10 +311,15 @@ TEST_CASE("Saving shrunk or deleted Mod Sets leaves zero orphaned INI keys", "[a
     CHECK(shrunk.find("3\\") == std::string::npos);
     CHECK(shrunk.find("1\\disabled\\2\\") == std::string::npos);
     CHECK(shrunk.find("1\\disabled\\3\\") == std::string::npos);
+    CHECK(shrunk.find("1\\known_addons\\2\\") == std::string::npos);
+    CHECK(shrunk.find("1\\known_addons\\3\\") == std::string::npos);
+    CHECK(shrunk.find("1\\known_addons\\4\\") == std::string::npos);
     CHECK(shrunk.find("Second Set") == std::string::npos);
     CHECK(shrunk.find("Third Set") == std::string::npos);
     CHECK(shrunk.find("OrphanDisabledMod") == std::string::npos);
+    CHECK(shrunk.find("OrphanKnownMod") == std::string::npos);
     CHECK(shrunk.find("OrphanSetTwoMod") == std::string::npos);
+    CHECK(shrunk.find("OrphanSetTwoKnown") == std::string::npos);
     CHECK(shrunk.find("OrphanSetThreeMod") == std::string::npos);
 
     Settings::values.mod_sets.clear();
@@ -319,6 +327,8 @@ TEST_CASE("Saving shrunk or deleted Mod Sets leaves zero orphaned INI keys", "[a
     REQUIRE(Settings::values.mod_sets.size() == 1);
     REQUIRE(Settings::values.mod_sets.at(OcarinaTitleId).size() == 1);
     CHECK(Settings::values.mod_sets.at(OcarinaTitleId)[0].disabled_addons ==
+          std::vector<std::string>{MaxResolution});
+    CHECK(Settings::values.mod_sets.at(OcarinaTitleId)[0].known_addons ==
           std::vector<std::string>{MaxResolution});
 
     // Clear all mod sets and verify zero array entries remain under [ModSets].
@@ -415,4 +425,109 @@ TEST_CASE("Applying add-ons preserves hidden updates only when installed updates
     const std::vector<std::string> updates_visible{"+OptionalPatch", DynamicFps};
     CHECK(Common::MergeAppliedDisabledAddons(visible_addons, previous_disabled, true) ==
           updates_visible);
+}
+
+TEST_CASE("Saved Mod Sets disable newly installed mods while legacy empty-known_addons stay compatible",
+          "[addon_config]") {
+    AddonSettingsScope scope;
+    AddonConfig config;
+
+    // Initial snapshot when "Vanilla" and "Pack A" are captured.
+    const std::vector<Common::ModSetAddon> vanilla_snapshot{
+        {.key = DynamicFps, .enabled = false},
+        {.key = MaxResolution, .enabled = false},
+        {.key = "OptionalPatch",
+         .enabled = false,
+         .off_by_default = true,
+         .enabled_key = "+OptionalPatch"},
+    };
+    const std::vector<Common::ModSetAddon> pack_a_snapshot{
+        {.key = DynamicFps, .enabled = true},
+        {.key = MaxResolution, .enabled = false},
+        {.key = "OptionalPatch",
+         .enabled = true,
+         .off_by_default = true,
+         .enabled_key = "+OptionalPatch"},
+    };
+
+    auto& sets = Settings::values.mod_sets[OcarinaTitleId];
+    REQUIRE(Common::CaptureModSet(sets, "Vanilla", vanilla_snapshot));
+    REQUIRE(Common::CaptureModSet(sets, "Pack A", pack_a_snapshot));
+    // Legacy set saved without known_addons (empty vector).
+    REQUIRE(Common::UpsertModSet(sets, "Legacy All On", {}));
+
+    // Round-trip through INI serialization, plus a raw legacy INI block lacking known_addons keys.
+    config.SaveModSetValues();
+    const auto saved = config.Serialize();
+    Settings::values.mod_sets.clear();
+    config.Load(saved);
+
+    const auto& loaded = Settings::values.mod_sets.at(OcarinaTitleId);
+    REQUIRE(loaded.size() == 3);
+    const std::vector<std::string> expected_known{DynamicFps, MaxResolution, "OptionalPatch"};
+    CHECK(loaded[0].name == "Vanilla");
+    CHECK(loaded[0].known_addons == expected_known);
+    CHECK(loaded[1].name == "Pack A");
+    CHECK(loaded[1].known_addons == expected_known);
+    CHECK(loaded[2].name == "Legacy All On");
+    CHECK(loaded[2].known_addons.empty());
+
+    // Now a large new cheat pack ("ExtraCheatPack_1024Opcodes") is installed after saving sets!
+    CHECK_FALSE(Common::IsAddonEnabledInSet(loaded[0], "ExtraCheatPack_1024Opcodes"));
+    CHECK_FALSE(Common::IsAddonEnabledInSet(loaded[1], "ExtraCheatPack_1024Opcodes"));
+    CHECK(Common::IsAddonEnabledInSet(loaded[1], DynamicFps));
+    CHECK_FALSE(Common::IsAddonEnabledInSet(loaded[1], MaxResolution));
+    CHECK(Common::IsAddonEnabledInSet(loaded[1], "OptionalPatch", true, "+OptionalPatch"));
+    // Legacy empty-known_addons set retains backward-compatible default-enabled behavior.
+    CHECK(Common::IsAddonEnabledInSet(loaded[2], "ExtraCheatPack_1024Opcodes"));
+
+    // Freshly installed cheat pack defaults to Checked in UI -> neither Vanilla nor Pack A matches
+    // until applied (falls back to Custom instead of falsely claiming Pack A is active).
+    std::vector<Common::ModSetAddon> with_new_cheat_pack{
+        {.key = DynamicFps, .enabled = true},
+        {.key = MaxResolution, .enabled = false},
+        {.key = "OptionalPatch",
+         .enabled = true,
+         .off_by_default = true,
+         .enabled_key = "+OptionalPatch"},
+        {.key = "ExtraCheatPack_1024Opcodes", .enabled = true},
+    };
+    CHECK_FALSE(Common::ResolveActiveModSet(loaded, with_new_cheat_pack, "Pack A").has_value());
+
+    // Applying "Pack A" disables the newly installed cheat pack while keeping Pack A's own choices.
+    const auto pack_a_states = Common::ResolveModSetAddonStates(with_new_cheat_pack, loaded[1]);
+    REQUIRE(pack_a_states == std::vector<bool>{true, false, true, false});
+    for (std::size_t i = 0; i < with_new_cheat_pack.size(); ++i) {
+        with_new_cheat_pack[i].enabled = pack_a_states[i];
+    }
+    CHECK(Common::ResolveActiveModSet(loaded, with_new_cheat_pack, "Pack A") ==
+          std::optional<std::size_t>{1});
+
+    // Applying "Vanilla" disables all add-ons including the newly installed cheat pack.
+    const auto vanilla_states = Common::ResolveModSetAddonStates(with_new_cheat_pack, loaded[0]);
+    REQUIRE(vanilla_states == std::vector<bool>{false, false, false, false});
+    for (std::size_t i = 0; i < with_new_cheat_pack.size(); ++i) {
+        with_new_cheat_pack[i].enabled = vanilla_states[i];
+    }
+    CHECK(Common::ResolveActiveModSet(loaded, with_new_cheat_pack, "Vanilla") ==
+          std::optional<std::size_t>{0});
+
+    // Raw legacy INI without any known_addons sub-arrays loads with empty known_addons.
+    AddonConfig legacy_ini;
+    legacy_ini.Load(
+        "[ModSets]\n"
+        "size=1\n"
+        "1\\title_id\\default=false\n"
+        "1\\title_id=288309953924349952\n"
+        "1\\name\\default=false\n"
+        "1\\name=LegacyOnlyDisabled\n"
+        "1\\disabled\\size=1\n"
+        "1\\disabled\\1\\d\\default=false\n"
+        "1\\disabled\\1\\d=Max Resolution (built-in)\n");
+    REQUIRE(Settings::values.mod_sets.contains(OcarinaTitleId));
+    const auto& raw_legacy = Settings::values.mod_sets.at(OcarinaTitleId);
+    REQUIRE(raw_legacy.size() == 1);
+    CHECK(raw_legacy[0].known_addons.empty());
+    CHECK(Common::IsAddonEnabledInSet(raw_legacy[0], "ExtraCheatPack_1024Opcodes"));
+    CHECK_FALSE(Common::IsAddonEnabledInSet(raw_legacy[0], MaxResolution));
 }

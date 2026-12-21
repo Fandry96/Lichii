@@ -561,8 +561,17 @@ void Config::ReadModSetValues() {
                 ReadStringSetting(std::string("d"), std::string(""))));
         }
         EndArray(); // disabled
+        std::vector<std::string> known;
+        const int k_size = BeginArray("known_addons");
+        for (int j = 0; j < k_size; ++j) {
+            SetArrayIndex(j);
+            known.push_back(Common::DecodeModSetConfigName(
+                ReadStringSetting(std::string("k"), std::string(""))));
+        }
+        EndArray(); // known_addons
         if (title_id != 0) {
-            Common::UpsertModSet(Settings::values.mod_sets[title_id], name, std::move(disabled));
+            Common::UpsertModSet(Settings::values.mod_sets[title_id], name, std::move(disabled),
+                                 std::move(known));
             if (Settings::values.mod_sets[title_id].empty()) {
                 Settings::values.mod_sets.erase(title_id);
             }
@@ -916,6 +925,14 @@ void Config::SaveModSetValues() {
                                    std::make_optional(std::string("")));
             }
             EndArray(); // disabled
+            BeginArray(std::string("known_addons"));
+            for (std::size_t j = 0; j < set.known_addons.size(); ++j) {
+                SetArrayIndex(int(j));
+                WriteStringSetting(std::string("k"),
+                                   Common::EncodeModSetConfigName(set.known_addons[j]),
+                                   std::make_optional(std::string("")));
+            }
+            EndArray(); // known_addons
             ++i;
         }
     }

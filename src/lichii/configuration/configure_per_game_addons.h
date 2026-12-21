@@ -13,6 +13,7 @@
 #include <vector>
 
 #include <QList>
+#include <QModelIndex>
 #include <QSet>
 #include <QWidget>
 
@@ -88,8 +89,7 @@ private:
 
     void LoadConfiguration();
     void OnItemChanged(QStandardItem* item);
-    std::vector<std::string> CurrentStoredDisabledAddons() const;
-    std::vector<std::string> KnownStoredAddonKeys() const;
+    std::vector<Common::ModSetAddon> CurrentModSetAddons() const;
     void RefreshModSetControls(std::string_view preferred_name = {});
     void OnModSetSelected(int index);
     void OnSaveModSet();
