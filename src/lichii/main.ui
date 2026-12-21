@@ -95,9 +95,15 @@
     <property name="title">
      <string>&amp;View</string>
     </property>
+    <property name="toolTipsVisible">
+     <bool>true</bool>
+    </property>
     <widget class="QMenu" name="menu_Reset_Window_Size">
      <property name="title">
       <string>&amp;Reset Window Size</string>
+     </property>
+     <property name="toolTipsVisible">
+      <bool>true</bool>
      </property>
     </widget>
     <widget class="QMenu" name="menu_View_Debugging">
@@ -140,6 +146,14 @@
      </property>
      <property name="iconText">
       <string>Reset Window Size to 1080p</string>
+     </property>
+    </action>
+    <action name="action_Reset_Window_Size_1440">
+     <property name="text">
+      <string>Reset Window Size to &amp;1440p</string>
+     </property>
+     <property name="iconText">
+      <string>Reset Window Size to 1440p</string>
      </property>
     </action>
     <addaction name="action_Fullscreen"/>

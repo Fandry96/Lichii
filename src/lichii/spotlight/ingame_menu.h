@@ -23,6 +23,23 @@ class SegmentedControl;
 class ValueButton;
 class VolumeControl;
 
+/// Converts a physical-pixel render preset (e.g. 1920x1080) to logical DIPs for
+/// `device_pixel_ratio`, adds logical window chrome `extra_height`, and scales the render area
+/// down proportionally if the window frame (`frame_margins`) would exceed `available_size`.
+QSize ComputePresetWindowSize(QSize physical_render_size, qreal device_pixel_ratio,
+                              int extra_height = 0, QSize available_size = {},
+                              QSize frame_margins = {});
+
+/// Scales a physical client-area minimum (e.g. Layout::MinimumSize 640x360) into logical DIPs
+/// for a standalone render window at `device_pixel_ratio`, keeping a usable logical floor.
+QSize ComputePresetMinimumSize(QSize physical_min_size, qreal device_pixel_ratio,
+                               QSize logical_floor = {160, 90});
+
+/// Returns whether `physical_render_size` at `device_pixel_ratio` reaches
+/// `logical_render_minimum` in logical DIPs without being clamped up by the widget minimum.
+bool IsPresetCompatibleWithMinimumSize(QSize physical_render_size, qreal device_pixel_ratio,
+                                       QSize logical_render_minimum);
+
 /// The menus behind the in-game dropdowns; each choice applies at once, as in the View menu.
 struct InGameControls {
     QMenu* renderer;
@@ -46,6 +63,8 @@ struct InGameControls {
     QAction* amiibo = nullptr;
     QAction* report_bug = nullptr;
     QAction* tas_record = nullptr;
+    QMenu* window_size = nullptr;
+    QAction* preserve_window_size = nullptr;
 };
 
 /// What the in-game panels show, refreshed by MainWindow.

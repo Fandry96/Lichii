@@ -56,6 +56,7 @@
 #include "video_core/renderer_base.h"
 #include "lichii/bootmanager.h"
 #include "lichii/main_window.h"
+#include "lichii/spotlight/ingame_menu.h"
 
 #include "qt_common/render/context.h"
 #include "qt_common/render/emu_thread.h"
@@ -164,6 +165,7 @@ bool GRenderWindow::IsShown() const {
 }
 
 void GRenderWindow::OnFramebufferSizeChanged() {
+    RefreshMinimumClientAreaSize();
     const auto framebuffer_size = size() * windowPixelRatio();
     UpdateCurrentFramebufferLayout(framebuffer_size.width(), framebuffer_size.height());
 }
@@ -722,6 +724,15 @@ bool GRenderWindow::event(QEvent* event) {
     } else if (event->type() == QEvent::TouchEnd || event->type() == QEvent::TouchCancel) {
         TouchEndEvent();
         return true;
+    } else if (event->type() == QEvent::DevicePixelRatioChange ||
+               event->type() == QEvent::ParentChange) {
+        const bool handled = QWidget::event(event);
+        if (event->type() == QEvent::DevicePixelRatioChange) {
+            OnFramebufferSizeChanged();
+        } else {
+            RefreshMinimumClientAreaSize();
+        }
+        return handled;
     }
 
     return QWidget::event(event);
@@ -777,6 +788,7 @@ bool GRenderWindow::InitRenderTarget() {
     child_widget->resize(target_width, target_height);
     layout()->addWidget(child_widget);
     // Reset minimum required size to avoid resizing issues on the main window after restarting.
+    requested_min_client_area_size.reset();
     setMinimumSize(1, 1);
 
     // A separate render window keeps the size it was restored to when the user asked for that.
@@ -851,8 +863,19 @@ bool GRenderWindow::IsLoadingComplete() const {
     return first_frame;
 }
 
+void GRenderWindow::RefreshMinimumClientAreaSize() {
+    if (!requested_min_client_area_size.has_value()) {
+        return;
+    }
+    const QSize raw_min{static_cast<int>(requested_min_client_area_size->first),
+                        static_cast<int>(requested_min_client_area_size->second)};
+    setMinimumSize(isWindow() ? Spotlight::ComputePresetMinimumSize(raw_min, windowPixelRatio())
+                              : raw_min);
+}
+
 void GRenderWindow::OnMinimalClientAreaChangeRequest(std::pair<u32, u32> minimal_size) {
-    setMinimumSize(minimal_size.first, minimal_size.second);
+    requested_min_client_area_size = minimal_size;
+    RefreshMinimumClientAreaSize();
 }
 
 bool GRenderWindow::InitializeVulkan() {
@@ -876,6 +899,7 @@ void GRenderWindow::showEvent(QShowEvent* event) {
         connect(top_window->windowHandle(), &QWindow::screenChanged, this,
                 &GRenderWindow::OnFramebufferSizeChanged, Qt::UniqueConnection);
     }
+    RefreshMinimumClientAreaSize();
 }
 
 bool GRenderWindow::eventFilter(QObject* object, QEvent* event) {

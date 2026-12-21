@@ -469,10 +469,12 @@ private slots:
     void ShowFullscreen();
     void HideFullscreen();
     void ToggleWindowMode();
+    void UpdateWindowSizePresetActions();
     void ResetWindowSize(u32 width, u32 height);
     void ResetWindowSize720();
     void ResetWindowSize900();
     void ResetWindowSize1080();
+    void ResetWindowSize1440();
 
     void SetGameListMode(Settings::GameListMode mode);
     void SetGridView();
@@ -816,8 +818,8 @@ private:
                         std::string arguments, const bool needs_title);
 
 protected:
-#ifdef Q_OS_WIN
     bool event(QEvent* event) override;
+#ifdef Q_OS_WIN
     bool nativeEvent(const QByteArray& event_type, void* message, qintptr* result) override;
 #endif
     void dropEvent(QDropEvent* event) override;
