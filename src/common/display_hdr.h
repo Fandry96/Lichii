@@ -74,13 +74,28 @@ struct DisplayHdrCapability {
 /// Backend hooks for WindowsHdrSwitchController (real Win32 DisplayConfig in production, fake
 /// callbacks in unit tests).
 struct DisplayHdrSwitchBackend {
+    using CrashRestoreFn = bool (*)(u32 adapter_luid_low, s32 adapter_luid_high, u32 target_id,
+                                    void* user_data) noexcept;
+
     std::function<std::optional<DisplayHdrTarget>(void* window)> resolve_target;
     std::function<std::vector<DisplayHdrTarget>()> enumerate_targets;
     std::function<std::optional<DisplayHdrCapability>(const DisplayHdrTarget& target)> query_state;
     std::function<bool(const DisplayHdrTarget& target, bool enable)> set_state;
     std::function<std::pair<u64, u64>()> current_process_identity;
     std::function<bool(u64 pid, u64 start_time)> is_process_alive;
+    CrashRestoreFn crash_set_sdr{nullptr};
+    void* crash_user_data{nullptr};
 };
+
+/// Estimates OS boot timestamp in Win32 FILETIME (100-ns intervals since 1601-01-01 UTC) from the
+/// current wall-clock FILETIME and monotonic uptime in milliseconds.
+[[nodiscard]] u64 EstimateSystemBootFileTime(u64 now_filetime_100ns, u64 uptime_ms) noexcept;
+
+/// Decides whether an inaccessible PID (OpenProcess -> ERROR_ACCESS_DENIED) may still belong to
+/// the recorded marker owner. An owner started strictly before the current OS boot cannot still be
+/// alive (its PID was reused after reboot).
+[[nodiscard]] bool IsOwnerAliveOnAccessDenied(u64 owner_start_time,
+                                              u64 system_boot_filetime_100ns) noexcept;
 
 /// Crash-safely persists, inspects, or invalidates and removes the SDR restore marker.
 bool WriteHdrRestoreMarker(const std::filesystem::path& path, const HdrRestoreRecord& record);
@@ -97,15 +112,25 @@ public:
     bool Acquire(void* window, Settings::HdrMode mode, bool auto_switch_enabled,
                  const std::filesystem::path& marker_path);
     bool Release();
-    /// Non-blocking variant safe inside an unhandled-exception filter.
-    bool TryRelease();
+    /// Lock-free, allocation-free, filesystem-free SDR restore safe inside an unhandled-exception
+    /// filter; leaves the on-disk marker for RecoverPendingRestore() on next launch.
+    bool TryRelease() noexcept;
     [[nodiscard]] std::optional<DisplayHdrTarget> ActiveTarget() const;
+    [[nodiscard]] bool HasSwitchedHdrActive() const;
 
     static bool RecoverPendingRestore(const std::filesystem::path& marker_path,
                                       const DisplayHdrSwitchBackend& recovery_backend);
 
 private:
-    bool ReleaseLocked(bool blocking_lock);
+    enum class CrashTargetState : u8 {
+        Disarmed = 0,
+        Updating = 1,
+        Armed = 2,
+    };
+
+    bool ReleaseLocked();
+    void ArmCrashTarget(const DisplayHdrTarget& target) noexcept;
+    void DisarmCrashTarget() noexcept;
 
     mutable std::mutex mutex;
     DisplayHdrSwitchBackend backend;
@@ -113,6 +138,10 @@ private:
     std::optional<HdrRestoreRecord> active_record;
     std::filesystem::path active_marker_path;
     bool sdr_restored{false};
+    std::atomic<CrashTargetState> crash_target_state{CrashTargetState::Disarmed};
+    std::atomic<u32> crash_adapter_luid_low{0};
+    std::atomic<s32> crash_adapter_luid_high{0};
+    std::atomic<u32> crash_target_id{0};
 };
 
 /// Returns the native Win32 DisplayConfig backend on Windows (no-op backend on other platforms).
@@ -126,7 +155,12 @@ DisplayHdrSwitchBackend NativeDisplayHdrSwitchBackend();
 /// a new DXGI factory. Readers only load the cached state.
 class DisplayHdrMonitor {
 public:
+    using SampleFn =
+        std::function<std::pair<std::optional<DisplayHdrInfo>, std::optional<DisplayHdrTarget>>(
+            void* window)>;
+
     DisplayHdrMonitor();
+    explicit DisplayHdrMonitor(DisplayHdrSwitchBackend switch_backend, SampleFn sampler = {});
     ~DisplayHdrMonitor();
 
     DisplayHdrMonitor(const DisplayHdrMonitor&) = delete;
@@ -176,8 +210,9 @@ public:
     /// Restores SDR via hdr_switch without sampling DXGI or updating cached display state.
     void ReleaseAutoHdrWithoutSample();
 
-    /// Non-blocking variant for unhandled-exception and console-control handlers.
-    void TryReleaseAutoHdr();
+    /// Lock-free, heap-free, filesystem-free variant for unhandled-exception and console-control
+    /// handlers.
+    void TryReleaseAutoHdr() noexcept;
 
     [[nodiscard]] bool HasPendingAutoHdr() const;
 
@@ -185,6 +220,7 @@ public:
     static bool RecoverPendingHdrRestore(const std::filesystem::path& marker_path);
 
 private:
+    explicit DisplayHdrMonitor(bool install_process_handlers);
     void Run(std::stop_token stop);
 
     mutable std::mutex mutex;
@@ -192,7 +228,10 @@ private:
     std::optional<DisplayHdrTarget> current_target;
     std::atomic<u64> generation{};
     std::atomic<void*> window{};
+    std::atomic<void*> auto_hdr_window{};
     std::atomic<bool> presenting_hdr{};
+    bool install_restore_handlers{false};
+    SampleFn sample_fn;
     WindowsHdrSwitchController hdr_switch;
     std::jthread thread;
 };

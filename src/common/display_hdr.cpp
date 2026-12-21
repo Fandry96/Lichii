@@ -358,7 +358,37 @@ MarkerRecoveryOutcome RecoverSingleMarkerWithLockHeld(
     return MarkerRecoveryOutcome::RestoredToSdr;
 }
 
+void TryRemoveMarkerLockFile(const std::filesystem::path& marker_path) {
+    if (marker_path.empty()) {
+        return;
+    }
+    std::error_code ec;
+    if (std::filesystem::exists(marker_path, ec) || ec) {
+        return;
+    }
+    std::filesystem::path lock_path = marker_path;
+    lock_path += ".lock";
+    std::filesystem::remove(lock_path, ec);
+}
+
 } // Anonymous namespace
+
+u64 EstimateSystemBootFileTime(u64 now_filetime_100ns, u64 uptime_ms) noexcept {
+    constexpr u64 HnsPerMs = 10000ULL;
+    if (uptime_ms > std::numeric_limits<u64>::max() / HnsPerMs) {
+        return 0;
+    }
+    const u64 uptime_100ns = uptime_ms * HnsPerMs;
+    return now_filetime_100ns > uptime_100ns ? (now_filetime_100ns - uptime_100ns) : 0;
+}
+
+bool IsOwnerAliveOnAccessDenied(u64 owner_start_time, u64 system_boot_filetime_100ns) noexcept {
+    if (owner_start_time != 0 && system_boot_filetime_100ns != 0 &&
+        owner_start_time < system_boot_filetime_100ns) {
+        return false;
+    }
+    return true;
+}
 
 #ifdef _WIN32
 namespace {
@@ -501,6 +531,12 @@ std::pair<u64, u64> CurrentProcessIdentity() {
     return {pid, FileTimeToU64(created)};
 }
 
+u64 CurrentSystemBootFileTime() noexcept {
+    FILETIME now_ft{};
+    GetSystemTimeAsFileTime(&now_ft);
+    return EstimateSystemBootFileTime(FileTimeToU64(now_ft), GetTickCount64());
+}
+
 bool IsProcessAlive(u64 pid, u64 start_time) {
     if (pid == 0 || pid > std::numeric_limits<DWORD>::max()) {
         return false;
@@ -508,7 +544,10 @@ bool IsProcessAlive(u64 pid, u64 start_time) {
     HANDLE process =
         OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, static_cast<DWORD>(pid));
     if (process == nullptr) {
-        return GetLastError() == ERROR_ACCESS_DENIED;
+        if (GetLastError() != ERROR_ACCESS_DENIED) {
+            return false;
+        }
+        return IsOwnerAliveOnAccessDenied(start_time, CurrentSystemBootFileTime());
     }
     DWORD exit_code = 0;
     const bool got_exit = GetExitCodeProcess(process, &exit_code) != FALSE;
@@ -561,16 +600,17 @@ std::optional<DisplayHdrCapability> QueryTargetHdrCapability(const DisplayHdrTar
     };
 }
 
-bool SetTargetHdrState(const DisplayHdrTarget& target, bool enable) {
+bool SetTargetAdvancedColorEnabled(u32 adapter_luid_low, s32 adapter_luid_high, u32 target_id,
+                                   bool enable) noexcept {
     LUID adapter_id{};
-    adapter_id.LowPart = target.adapter_luid_low;
-    adapter_id.HighPart = target.adapter_luid_high;
+    adapter_id.LowPart = adapter_luid_low;
+    adapter_id.HighPart = adapter_luid_high;
 
     DisplayConfigSetHdrState v2{};
     v2.header.type = DisplayConfigSetHdrStateType;
     v2.header.size = sizeof(v2);
     v2.header.adapterId = adapter_id;
-    v2.header.id = target.target_id;
+    v2.header.id = target_id;
     v2.value = enable ? 1U : 0U;
     const LONG v2_status = DisplayConfigSetDeviceInfo(&v2.header);
     if (v2_status == ERROR_SUCCESS) {
@@ -584,32 +624,50 @@ bool SetTargetHdrState(const DisplayHdrTarget& target, bool enable) {
     v1.header.type = DISPLAYCONFIG_DEVICE_INFO_SET_ADVANCED_COLOR_STATE;
     v1.header.size = sizeof(v1);
     v1.header.adapterId = adapter_id;
-    v1.header.id = target.target_id;
+    v1.header.id = target_id;
     v1.enableAdvancedColor = enable ? 1U : 0U;
     return DisplayConfigSetDeviceInfo(&v1.header) == ERROR_SUCCESS;
 }
 
+bool SetTargetHdrState(const DisplayHdrTarget& target, bool enable) {
+    return SetTargetAdvancedColorEnabled(target.adapter_luid_low, target.adapter_luid_high,
+                                         target.target_id, enable);
+}
+
+bool CrashRestoreTargetSdr(u32 adapter_luid_low, s32 adapter_luid_high, u32 target_id,
+                           void*) noexcept {
+    return SetTargetAdvancedColorEnabled(adapter_luid_low, adapter_luid_high, target_id, false);
+}
+
 std::once_flag hdr_restore_handlers_once;
+std::atomic<DisplayHdrMonitor*> g_crash_restore_monitor{nullptr};
 LPTOP_LEVEL_EXCEPTION_FILTER previous_exception_filter = nullptr;
 
 void RestoreHdrAtExit() {
-    DisplayHdrMonitor::Instance().ReleaseAutoHdrWithoutSample();
+    if (auto* const monitor = g_crash_restore_monitor.load(std::memory_order_acquire)) {
+        monitor->ReleaseAutoHdrWithoutSample();
+    }
 }
 
 BOOL WINAPI RestoreHdrOnConsoleCtrl(DWORD) {
-    DisplayHdrMonitor::Instance().TryReleaseAutoHdr();
+    if (auto* const monitor = g_crash_restore_monitor.load(std::memory_order_acquire)) {
+        monitor->TryReleaseAutoHdr();
+    }
     return FALSE;
 }
 
 LONG WINAPI RestoreHdrOnUnhandledException(EXCEPTION_POINTERS* info) {
-    DisplayHdrMonitor::Instance().TryReleaseAutoHdr();
+    if (auto* const monitor = g_crash_restore_monitor.load(std::memory_order_acquire)) {
+        monitor->TryReleaseAutoHdr();
+    }
     if (previous_exception_filter != nullptr) {
         return previous_exception_filter(info);
     }
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void InstallHdrRestoreHandlers() {
+void InstallHdrRestoreHandlers(DisplayHdrMonitor* monitor) {
+    g_crash_restore_monitor.store(monitor, std::memory_order_release);
     std::call_once(hdr_restore_handlers_once, [] {
         std::atexit(RestoreHdrAtExit);
         SetConsoleCtrlHandler(RestoreHdrOnConsoleCtrl, TRUE);
@@ -758,6 +816,8 @@ DisplayHdrSwitchBackend NativeDisplayHdrSwitchBackend() {
         .set_state = SetTargetHdrState,
         .current_process_identity = CurrentProcessIdentity,
         .is_process_alive = IsProcessAlive,
+        .crash_set_sdr = CrashRestoreTargetSdr,
+        .crash_user_data = nullptr,
     };
 #else
     return DisplayHdrSwitchBackend{
@@ -879,10 +939,27 @@ bool InvalidateAndRemoveHdrRestoreMarker(const std::filesystem::path& path) {
 }
 
 WindowsHdrSwitchController::WindowsHdrSwitchController(DisplayHdrSwitchBackend backend_)
-    : backend{std::move(backend_)} {}
+    : backend{std::move(backend_)} {
+    static_assert(std::atomic<CrashTargetState>::is_always_lock_free);
+    static_assert(std::atomic<u32>::is_always_lock_free);
+    static_assert(std::atomic<s32>::is_always_lock_free);
+}
 
-bool WindowsHdrSwitchController::ReleaseLocked(bool blocking_lock) {
+void WindowsHdrSwitchController::ArmCrashTarget(const DisplayHdrTarget& target) noexcept {
+    crash_target_state.store(CrashTargetState::Updating, std::memory_order_release);
+    crash_adapter_luid_low.store(target.adapter_luid_low, std::memory_order_relaxed);
+    crash_adapter_luid_high.store(target.adapter_luid_high, std::memory_order_relaxed);
+    crash_target_id.store(target.target_id, std::memory_order_relaxed);
+    crash_target_state.store(CrashTargetState::Armed, std::memory_order_release);
+}
+
+void WindowsHdrSwitchController::DisarmCrashTarget() noexcept {
+    crash_target_state.store(CrashTargetState::Disarmed, std::memory_order_release);
+}
+
+bool WindowsHdrSwitchController::ReleaseLocked() {
     if (!active_target) {
+        DisarmCrashTarget();
         return false;
     }
     if (!sdr_restored) {
@@ -905,28 +982,35 @@ bool WindowsHdrSwitchController::ReleaseLocked(bool blocking_lock) {
         if (!sdr_confirmed) {
             return false;
         }
+        DisarmCrashTarget();
         active_target = release_target;
         sdr_restored = true;
     }
-    MarkerFileLock file_lock{active_marker_path, blocking_lock};
-    if (!file_lock.Locked()) {
-        return false;
+    const std::filesystem::path marker_to_clean = active_marker_path;
+    {
+        MarkerFileLock file_lock{marker_to_clean, true};
+        if (!file_lock.Locked()) {
+            return false;
+        }
+        const auto current_marker = ReadHdrRestoreMarkerState(marker_to_clean);
+        if (current_marker.status == HdrRestoreMarkerStatus::IoError) {
+            return false;
+        }
+        if (current_marker.status == HdrRestoreMarkerStatus::Valid && current_marker.record &&
+            active_record && *current_marker.record != *active_record) {
+            DisarmCrashTarget();
+            active_target.reset();
+            active_record.reset();
+            active_marker_path.clear();
+            sdr_restored = false;
+            return true;
+        }
+        if (!InvalidateAndRemoveHdrRestoreMarker(marker_to_clean)) {
+            return false;
+        }
     }
-    const auto current_marker = ReadHdrRestoreMarkerState(active_marker_path);
-    if (current_marker.status == HdrRestoreMarkerStatus::IoError) {
-        return false;
-    }
-    if (current_marker.status == HdrRestoreMarkerStatus::Valid && current_marker.record &&
-        active_record && *current_marker.record != *active_record) {
-        active_target.reset();
-        active_record.reset();
-        active_marker_path.clear();
-        sdr_restored = false;
-        return true;
-    }
-    if (!InvalidateAndRemoveHdrRestoreMarker(active_marker_path)) {
-        return false;
-    }
+    TryRemoveMarkerLockFile(marker_to_clean);
+    DisarmCrashTarget();
     active_target.reset();
     active_record.reset();
     active_marker_path.clear();
@@ -940,7 +1024,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     std::scoped_lock lock{mutex};
     if (!auto_switch_enabled || mode == Settings::HdrMode::Off) {
         if (active_target) {
-            ReleaseLocked(true);
+            ReleaseLocked();
         }
         return false;
     }
@@ -950,7 +1034,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     auto target = backend.resolve_target(target_window);
     if (!target) {
         if (active_target) {
-            ReleaseLocked(true);
+            ReleaseLocked();
         }
         return false;
     }
@@ -958,7 +1042,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
         if (*active_target == *target && !sdr_restored) {
             return true;
         }
-        if (!ReleaseLocked(true)) {
+        if (!ReleaseLocked()) {
             return false;
         }
     }
@@ -1012,7 +1096,7 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     target = backend.resolve_target(target_window);
     if (!target) {
         if (active_target) {
-            ReleaseLocked(true);
+            ReleaseLocked();
         }
         return false;
     }
@@ -1021,20 +1105,23 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
         const auto self_companion = CompanionMarkerPath(marker_path, target->monitor_device_path);
         std::error_code ec;
         if (self_companion != marker_path && std::filesystem::exists(self_companion, ec) && !ec) {
-            MarkerFileLock self_companion_lock{self_companion, true};
-            if (!self_companion_lock.Locked()) {
-                return false;
+            {
+                MarkerFileLock self_companion_lock{self_companion, true};
+                if (!self_companion_lock.Locked()) {
+                    return false;
+                }
+                const auto companion_recovery =
+                    RecoverSingleMarkerWithLockHeld(self_companion, backend, true);
+                if (companion_recovery != MarkerRecoveryOutcome::RestoredToSdr &&
+                    companion_recovery != MarkerRecoveryOutcome::ClearedAlreadySdr) {
+                    return false;
+                }
             }
-            const auto companion_recovery =
-                RecoverSingleMarkerWithLockHeld(self_companion, backend, true);
-            if (companion_recovery != MarkerRecoveryOutcome::RestoredToSdr &&
-                companion_recovery != MarkerRecoveryOutcome::ClearedAlreadySdr) {
-                return false;
-            }
+            TryRemoveMarkerLockFile(self_companion);
             target = backend.resolve_target(target_window);
             if (!target) {
                 if (active_target) {
-                    ReleaseLocked(true);
+                    ReleaseLocked();
                 }
                 return false;
             }
@@ -1054,7 +1141,9 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
     if (!WriteHdrRestoreMarker(marker_path, record)) {
         return false;
     }
+    ArmCrashTarget(*target);
     if (!backend.set_state(*target, true)) {
+        DisarmCrashTarget();
         const auto after_fail = ReadHdrRestoreMarkerState(marker_path);
         if (after_fail.status == HdrRestoreMarkerStatus::Malformed ||
             (after_fail.status == HdrRestoreMarkerStatus::Valid && after_fail.record &&
@@ -1072,20 +1161,40 @@ bool WindowsHdrSwitchController::Acquire(void* target_window, Settings::HdrMode 
 
 bool WindowsHdrSwitchController::Release() {
     std::scoped_lock lock{mutex};
-    return ReleaseLocked(true);
+    return ReleaseLocked();
 }
 
-bool WindowsHdrSwitchController::TryRelease() {
-    std::unique_lock lock{mutex, std::try_to_lock};
-    if (!lock.owns_lock()) {
+bool WindowsHdrSwitchController::TryRelease() noexcept {
+    if (backend.crash_set_sdr == nullptr) {
         return false;
     }
-    return ReleaseLocked(false);
+    CrashTargetState expected = CrashTargetState::Armed;
+    if (!crash_target_state.compare_exchange_strong(expected, CrashTargetState::Disarmed,
+                                                    std::memory_order_acq_rel,
+                                                    std::memory_order_acquire)) {
+        return false;
+    }
+    const u32 luid_low = crash_adapter_luid_low.load(std::memory_order_relaxed);
+    const s32 luid_high = crash_adapter_luid_high.load(std::memory_order_relaxed);
+    const u32 target_id = crash_target_id.load(std::memory_order_relaxed);
+    if (!backend.crash_set_sdr(luid_low, luid_high, target_id, backend.crash_user_data)) {
+        CrashTargetState disarmed = CrashTargetState::Disarmed;
+        crash_target_state.compare_exchange_strong(disarmed, CrashTargetState::Armed,
+                                                   std::memory_order_release,
+                                                   std::memory_order_relaxed);
+        return false;
+    }
+    return true;
 }
 
 std::optional<DisplayHdrTarget> WindowsHdrSwitchController::ActiveTarget() const {
     std::scoped_lock lock{mutex};
     return active_target;
+}
+
+bool WindowsHdrSwitchController::HasSwitchedHdrActive() const {
+    std::scoped_lock lock{mutex};
+    return active_target.has_value() && !sdr_restored;
 }
 
 bool WindowsHdrSwitchController::RecoverPendingRestore(
@@ -1094,35 +1203,44 @@ bool WindowsHdrSwitchController::RecoverPendingRestore(
         return false;
     }
     bool restored_any = false;
-    {
-        MarkerFileLock file_lock{marker_path, true};
-        if (file_lock.Locked() &&
-            RecoverSingleMarkerWithLockHeld(marker_path, recovery_backend, false) ==
-                MarkerRecoveryOutcome::RestoredToSdr) {
-            restored_any = true;
+    std::error_code marker_ec;
+    const bool primary_exists = std::filesystem::exists(marker_path, marker_ec);
+    if (primary_exists && !marker_ec && !std::filesystem::is_directory(marker_path, marker_ec) &&
+        !marker_ec) {
+        {
+            MarkerFileLock file_lock{marker_path, true};
+            if (file_lock.Locked() &&
+                RecoverSingleMarkerWithLockHeld(marker_path, recovery_backend, false) ==
+                    MarkerRecoveryOutcome::RestoredToSdr) {
+                restored_any = true;
+            }
         }
+        TryRemoveMarkerLockFile(marker_path);
     }
 
     const auto dir = MarkerDirectory(marker_path);
     std::error_code dir_ec;
-    if (std::filesystem::exists(dir, dir_ec) && !dir_ec &&
-        std::filesystem::is_directory(dir, dir_ec) && !dir_ec) {
-        std::vector<std::filesystem::path> companion_paths;
-        const auto marker_filename = marker_path.filename();
-        for (std::filesystem::directory_iterator it(dir, dir_ec), end; !dir_ec && it != end;
-             it.increment(dir_ec)) {
-            std::error_code entry_ec;
-            if (!it->is_regular_file(entry_ec) || entry_ec) {
-                continue;
-            }
-            const auto filename = it->path().filename();
-            if (filename == marker_filename || !IsCompanionMarkerFilename(filename)) {
-                continue;
-            }
-            companion_paths.push_back(it->path());
+    if (!std::filesystem::exists(dir, dir_ec) || dir_ec ||
+        !std::filesystem::is_directory(dir, dir_ec) || dir_ec) {
+        return restored_any;
+    }
+    std::vector<std::filesystem::path> companion_paths;
+    const auto marker_filename = marker_path.filename();
+    for (std::filesystem::directory_iterator it(dir, dir_ec), end; !dir_ec && it != end;
+         it.increment(dir_ec)) {
+        std::error_code entry_ec;
+        if (!it->is_regular_file(entry_ec) || entry_ec) {
+            continue;
         }
-        std::sort(companion_paths.begin(), companion_paths.end());
-        for (const auto& companion_path : companion_paths) {
+        const auto filename = it->path().filename();
+        if (filename == marker_filename || !IsCompanionMarkerFilename(filename)) {
+            continue;
+        }
+        companion_paths.push_back(it->path());
+    }
+    std::sort(companion_paths.begin(), companion_paths.end());
+    for (const auto& companion_path : companion_paths) {
+        {
             MarkerFileLock companion_lock{companion_path, true};
             if (companion_lock.Locked() &&
                 RecoverSingleMarkerWithLockHeld(companion_path, recovery_backend, false) ==
@@ -1130,11 +1248,25 @@ bool WindowsHdrSwitchController::RecoverPendingRestore(
                 restored_any = true;
             }
         }
+        TryRemoveMarkerLockFile(companion_path);
     }
     return restored_any;
 }
 
-DisplayHdrMonitor::DisplayHdrMonitor() : hdr_switch{NativeDisplayHdrSwitchBackend()} {}
+DisplayHdrMonitor::DisplayHdrMonitor() : DisplayHdrMonitor(false) {}
+
+DisplayHdrMonitor::DisplayHdrMonitor(bool install_process_handlers)
+    : install_restore_handlers{install_process_handlers},
+      sample_fn{
+#ifdef _WIN32
+          [](void* w) { return SampleWindowDisplay(w); }
+#endif
+      },
+      hdr_switch{NativeDisplayHdrSwitchBackend()} {
+}
+
+DisplayHdrMonitor::DisplayHdrMonitor(DisplayHdrSwitchBackend switch_backend, SampleFn sampler)
+    : sample_fn{std::move(sampler)}, hdr_switch{std::move(switch_backend)} {}
 
 DisplayHdrMonitor::~DisplayHdrMonitor() {
     thread.request_stop();
@@ -1142,47 +1274,88 @@ DisplayHdrMonitor::~DisplayHdrMonitor() {
         thread.join();
     }
     hdr_switch.Release();
+#ifdef _WIN32
+    DisplayHdrMonitor* expected = this;
+    g_crash_restore_monitor.compare_exchange_strong(expected, nullptr, std::memory_order_acq_rel);
+#endif
 }
 
 bool DisplayHdrMonitor::AcquireAutoHdr(void* target_window, Settings::HdrMode mode,
                                        bool auto_switch,
                                        const std::filesystem::path& marker_path) {
+    if (target_window != nullptr) {
+        auto_hdr_window.store(target_window, std::memory_order_release);
+    }
+    const bool was_hdr_switched = hdr_switch.HasSwitchedHdrActive();
     if (!hdr_switch.Acquire(target_window, mode, auto_switch, marker_path)) {
+        if (was_hdr_switched && !hdr_switch.HasSwitchedHdrActive() && sample_fn) {
+            void* sample_window =
+                target_window != nullptr ? target_window : window.load(std::memory_order_acquire);
+            if (sample_window == nullptr) {
+                sample_window = auto_hdr_window.load(std::memory_order_acquire);
+            }
+            if (sample_window != nullptr) {
+                for (int attempt = 0; attempt < 10; ++attempt) {
+                    const auto [info, target] = sample_fn(sample_window);
+                    Update(info, target);
+                    if (!info || !info->hdr_enabled) {
+                        break;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds{50});
+                }
+            }
+        }
         return false;
     }
 #ifdef _WIN32
-    InstallHdrRestoreHandlers();
-    // Give Windows a short window to finish the SDR->HDR mode transition so the first swapchain
-    // sees DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 immediately.
-    for (int attempt = 0; attempt < 10; ++attempt) {
-        const auto [info, target] = SampleWindowDisplay(target_window);
-        Update(info, target);
-        if (info && info->hdr_enabled) {
-            break;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds{50});
+    if (install_restore_handlers) {
+        InstallHdrRestoreHandlers(this);
     }
 #endif
+    if (sample_fn) {
+        // Give Windows a short window to finish the SDR->HDR mode transition so the first swapchain
+        // sees DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 immediately.
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            const auto [info, target] = sample_fn(target_window);
+            Update(info, target);
+            if (info && info->hdr_enabled) {
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds{50});
+        }
+    }
     return true;
 }
 
 void DisplayHdrMonitor::ReleaseAutoHdr() {
-    if (!hdr_switch.Release()) {
+    const bool was_hdr_switched = hdr_switch.HasSwitchedHdrActive();
+    const bool released = hdr_switch.Release();
+    if (!released && !(was_hdr_switched && !hdr_switch.HasSwitchedHdrActive())) {
         return;
     }
-#ifdef _WIN32
-    if (void* const current_window = window.load(); current_window != nullptr) {
-        const auto [info, target] = SampleWindowDisplay(current_window);
-        Update(info, target);
+    if (sample_fn) {
+        void* sample_window = window.load(std::memory_order_acquire);
+        if (sample_window == nullptr) {
+            sample_window = auto_hdr_window.load(std::memory_order_acquire);
+        }
+        if (sample_window != nullptr) {
+            for (int attempt = 0; attempt < 10; ++attempt) {
+                const auto [info, target] = sample_fn(sample_window);
+                Update(info, target);
+                if (!info || !info->hdr_enabled) {
+                    break;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds{50});
+            }
+        }
     }
-#endif
 }
 
 void DisplayHdrMonitor::ReleaseAutoHdrWithoutSample() {
     hdr_switch.Release();
 }
 
-void DisplayHdrMonitor::TryReleaseAutoHdr() {
+void DisplayHdrMonitor::TryReleaseAutoHdr() noexcept {
     hdr_switch.TryRelease();
 }
 
@@ -1196,7 +1369,7 @@ bool DisplayHdrMonitor::RecoverPendingHdrRestore(const std::filesystem::path& ma
 }
 
 DisplayHdrMonitor& DisplayHdrMonitor::Instance() {
-    static DisplayHdrMonitor monitor;
+    static DisplayHdrMonitor monitor{true};
     return monitor;
 }
 

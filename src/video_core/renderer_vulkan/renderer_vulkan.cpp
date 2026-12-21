@@ -152,6 +152,9 @@ VkSurfaceFormatKHR ChooseOutputFormat(const vk::PhysicalDevice& physical, VkSurf
         if (hdr) {
             return *hdr;
         }
+        if (monitor.HasPendingAutoHdr()) {
+            monitor.ReleaseAutoHdr();
+        }
         LOG_WARNING(Render_Vulkan,
                     "HDR output is on, but the surface lists no HDR10 or scRGB format");
     }
@@ -323,6 +326,7 @@ try
                 if (Settings::GetCurrentProgramID() == Settings::MarioKartWorldProgramId) {
                     present_manager.EnablePresentThread();
                 }
+                Common::DisplayHdrMonitor::Instance().ReleaseAutoHdr();
                 LOG_INFO(Render_Vulkan, "VTX-HLE Vulkan replay context created");
             } catch (const std::exception& exception) {
                 nvn_context.reset();
@@ -495,6 +499,10 @@ void RendererVulkan::Composite(std::span<const Tegra::FramebufferConfig> framebu
 HdrPresent RendererVulkan::UpdateHdrPresent() {
 #ifdef LICHII_ENABLE_VTX_HLE
     if (nvn_context) {
+        if (auto& hdr_monitor = Common::DisplayHdrMonitor::Instance();
+            hdr_monitor.HasPendingAutoHdr()) {
+            hdr_monitor.ReleaseAutoHdr();
+        }
         output_format = {VK_FORMAT_B8G8R8A8_UNORM, VK_COLOR_SPACE_SRGB_NONLINEAR_KHR};
         return CaptureHdrPresent();
     }
@@ -502,9 +510,12 @@ HdrPresent RendererVulkan::UpdateHdrPresent() {
     auto& monitor = Common::DisplayHdrMonitor::Instance();
     const bool auto_switch = Settings::values.hdr_auto_switch_windows.GetValue();
     const Settings::HdrMode mode = Settings::values.hdr_mode.GetValue();
-    const u64 key = (monitor.Generation() << 8) | (u64{auto_switch ? 1U : 0U} << 6) |
-                    (u64{static_cast<u8>(mode)} << 4) |
-                    static_cast<u8>(Settings::values.hdr_swapchain.GetValue());
+    const auto make_key = [&] {
+        return (monitor.Generation() << 8) | (u64{auto_switch ? 1U : 0U} << 6) |
+               (u64{static_cast<u8>(mode)} << 4) |
+               static_cast<u8>(Settings::values.hdr_swapchain.GetValue());
+    };
+    const u64 key = make_key();
     const u32 luminance_key = (u32{Settings::values.hdr_peak_luminance.GetValue()} << 16) |
                               Settings::values.hdr_reference_white.GetValue();
     const bool wants_auto_hdr = auto_switch && mode != Settings::HdrMode::Off;
@@ -522,14 +533,14 @@ HdrPresent RendererVulkan::UpdateHdrPresent() {
         }
         return {output_format.colorSpace, output_reference_white, output_peak};
     }
-    output_format_key = key;
+    const auto previous = output_format;
+    output_format = ChooseOutputFormat(device.GetPhysical(), *surface,
+                                       render_window.GetWindowInfo().render_surface);
+    output_format_key = make_key();
     output_luminance_key = luminance_key;
     last_hdr_release_retry = wants_auto_hdr || !monitor.HasPendingAutoHdr()
                                  ? std::chrono::steady_clock::time_point{}
                                  : std::chrono::steady_clock::now();
-    const auto previous = output_format;
-    output_format = ChooseOutputFormat(device.GetPhysical(), *surface,
-                                       render_window.GetWindowInfo().render_surface);
     const auto told = CaptureHdrPresent();
     output_reference_white = told.reference_white;
     output_peak = told.peak;
