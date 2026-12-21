@@ -42,3 +42,48 @@ TEST_CASE("Push descriptor policy disables Mesa ANV and affected Qualcomm driver
     CHECK_FALSE(ShouldDisablePushDescriptors(VK_DRIVER_ID_MESA_RADV,
                                              VK_MAKE_VERSION(26, 3, 2)));
 }
+
+TEST_CASE("Precache warm variant invalidates when push descriptor or descriptor buffer state changes",
+          "[video_core][vulkan]") {
+    using Vulkan::ComputePrecacheWarmVariant;
+    using Vulkan::PrecacheWarmVariantInput;
+    using Vulkan::ShouldDisablePushDescriptors;
+
+    const PrecacheWarmVariantInput base{
+        .emission_stamp = 0x123456789ABCDEF0ULL,
+        .resolution_active = true,
+        .resolution_up_scale = 2,
+        .resolution_down_shift = 0,
+        .disable_shader_loop_safety_checks = false,
+        .fix_bloom_effects = true,
+        .renderer_debug = false,
+        .persisted = true,
+    };
+
+    const auto variant = [&](bool push_descriptor, bool descriptor_buffer) {
+        auto input = base;
+        input.push_descriptor_supported = push_descriptor;
+        input.descriptor_buffer_supported = descriptor_buffer;
+        return ComputePrecacheWarmVariant(input);
+    };
+
+    const u64 none = variant(false, false);
+    const u64 push_only = variant(true, false);
+    const u64 desc_buf_only = variant(false, true);
+    const u64 both = variant(true, true);
+
+    CHECK(variant(true, false) == push_only);
+    CHECK(none != push_only);
+    CHECK(none != desc_buf_only);
+    CHECK(none != both);
+    CHECK(push_only != desc_buf_only);
+    CHECK(push_only != both);
+    CHECK(desc_buf_only != both);
+
+    // Simulating Mesa ANV upgrading from push_descriptor=true to ShouldDisablePushDescriptors:
+    const bool anv_effective_push =
+        !ShouldDisablePushDescriptors(VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA,
+                                      VK_MAKE_VERSION(26, 3, 2));
+    CHECK_FALSE(anv_effective_push);
+    CHECK(variant(anv_effective_push, false) != variant(true, false));
+}
