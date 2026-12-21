@@ -40,6 +40,7 @@ struct RoomInformation {
     std::string host_username;      ///< Forum username of the host
     std::vector<std::string> mod_list; ///< Optional bounded list of active host mods
     bool mod_list_truncated{false}; ///< True when active host mods exceeded kMaxRoomMods
+    bool has_mod_manifest{false};   ///< True when host explicitly shared its active mod manifest
 };
 
 struct Room {
@@ -78,7 +79,8 @@ public:
                                     const u16 port, const u32 max_player, const u32 net_version,
                                     const bool has_password, const GameInfo& preferred_game,
                                     const std::vector<std::string>& mod_list = {},
-                                    bool mod_list_truncated = false) = 0;
+                                    bool mod_list_truncated = false,
+                                    bool has_mod_manifest = false) = 0;
     /**
      * Adds a player information to the data that gets announced
      * @param member The player to add
@@ -126,7 +128,8 @@ public:
                             const u16 /*port*/, const u32 /*max_player*/, const u32 /*net_version*/,
                             const bool /*has_password*/, const GameInfo& /*preferred_game*/,
                             const std::vector<std::string>& /*mod_list*/ = {},
-                            bool /*mod_list_truncated*/ = false) override {}
+                            bool /*mod_list_truncated*/ = false,
+                            bool /*has_mod_manifest*/ = false) override {}
     void AddPlayer(const Member& /*member*/) override {}
     WebService::WebResult Update() override {
         return WebService::WebResult{WebService::WebResult::Code::NoWebservice,

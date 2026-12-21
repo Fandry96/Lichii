@@ -62,9 +62,16 @@ MultiplayerState::MultiplayerState(QWidget* parent, QStandardItemModel* game_lis
     retranslateUi();
 }
 
-MultiplayerState::~MultiplayerState() = default;
+MultiplayerState::~MultiplayerState() {
+    if (announce_multiplayer_session) {
+        announce_multiplayer_session->Stop();
+    }
+}
 
 void MultiplayerState::Close() {
+    if (announce_multiplayer_session) {
+        announce_multiplayer_session->Stop();
+    }
     if (state_callback_handle) {
         if (auto member = Network::GetRoomMember().lock()) {
             member->Unbind(state_callback_handle);
@@ -285,8 +292,10 @@ bool MultiplayerState::OnCloseRoom() {
         // Save ban list
         UISettings::values.multiplayer_ban_list = room->GetBanList();
 
+        if (announce_multiplayer_session) {
+            announce_multiplayer_session->Stop();
+        }
         room->Destroy();
-        announce_multiplayer_session->Stop();
         LOG_DEBUG(Frontend, "Closed the room (as a server)");
     }
     return true;
@@ -353,5 +362,8 @@ void MultiplayerState::UpdateGameList(QStandardItemModel* game_list) {
     }
     if (host_room) {
         host_room->UpdateGameList(game_list);
+    }
+    if (client_room) {
+        client_room->InvalidateModCache();
     }
 }

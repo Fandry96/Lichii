@@ -90,9 +90,9 @@ public:
     State GetState() const;
 
     /**
-     * Gets the room information of the room.
+     * Gets a thread-safe snapshot of the room information.
      */
-    const RoomInformation& GetRoomInformation() const;
+    RoomInformation GetRoomInformation() const;
 
     /**
      * Gets the verify UID of this room.
@@ -126,7 +126,8 @@ public:
                 std::unique_ptr<VerifyUser::Backend> verify_backend = nullptr,
                 const BanList& ban_list = {},
                 const std::vector<std::string>& mod_list = {},
-                bool mod_list_truncated = false);
+                bool mod_list_truncated = false,
+                bool has_mod_manifest = false);
 
     /**
      * Sets the verification GUID of the room.

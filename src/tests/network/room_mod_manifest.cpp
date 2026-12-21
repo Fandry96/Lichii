@@ -2,15 +2,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
 
 #include "common/room_mod_manifest.h"
+#include "core/file_sys/registered_cache.h"
+#include "core/file_sys/vfs/vfs_vector.h"
+#include "network/network.h"
 #include "network/packet.h"
+#include "network/room.h"
 #include "network/room_mod_packet.h"
 #include "tests/common/temp_dir.h"
 
@@ -68,6 +74,16 @@ TEST_CASE("RoomModManifest sanitizes, deduplicates, truncates, and bounds mod li
     CHECK(bounded_asc.front() == "Mod_00");
     CHECK(asc_truncated);
     CHECK(desc_truncated);
+
+    // Raw mod input strings larger than kMaxRawModInputBytes are clamped before scanning.
+    const std::string huge_spaces_with_tail =
+        std::string(kMaxRawModInputBytes, ' ') + "HiddenPast1024";
+    const std::string huge_prefix_and_tail =
+        "ValidPrefix " + std::string(kMaxRawModInputBytes, ' ') + "TailPast1024";
+    const auto clamped_raw =
+        SanitizeModList(std::vector<std::string>{huge_spaces_with_tail, huge_prefix_and_tail});
+    REQUIRE(clamped_raw.size() == 1);
+    CHECK(clamped_raw[0] == "ValidPrefix");
 }
 
 TEST_CASE("RoomModManifest computes match, missing, and extra compatibility diffs",
@@ -79,6 +95,23 @@ TEST_CASE("RoomModManifest computes match, missing, and extra compatibility diff
         CHECK(diff.status == CompatibilityStatus::NoModsAdvertised);
         CHECK(diff.missing.empty());
         CHECK(diff.extra.empty());
+    }
+
+    SECTION("Explicitly-shared 0-mod vanilla host flags extra local mods and matches vanilla clients") {
+        const std::vector<std::string> vanilla_host{};
+        const std::vector<std::string> vanilla_client{};
+        const auto vanilla_match = CompareMods(vanilla_host, vanilla_client, false, false, true);
+        CHECK(vanilla_match.status == CompatibilityStatus::Compatible);
+        CHECK(vanilla_match.matched.empty());
+        CHECK(vanilla_match.missing.empty());
+        CHECK(vanilla_match.extra.empty());
+
+        const std::vector<std::string> modded_client{"60FPS", "cheat_infinite_hp.txt"};
+        const auto vanilla_mismatch = CompareMods(vanilla_host, modded_client, false, false, true);
+        CHECK(vanilla_mismatch.status == CompatibilityStatus::Mismatch);
+        CHECK(vanilla_mismatch.missing.empty());
+        CHECK(vanilla_mismatch.extra ==
+              std::vector<std::string>{"60FPS", "cheat_infinite_hp.txt"});
     }
 
     SECTION("Identical sets (ignoring case and order) report Compatible") {
@@ -228,18 +261,35 @@ TEST_CASE("RoomModPacket preserves backward compatibility for legacy and modern 
 
         u64 game_id = 0x1234ULL;
         std::vector<std::string> mods{"stale"};
-        Network::ReadRoomModManifestTail(packet, game_id, mods);
+        bool has_manifest = true;
+        Network::ReadRoomModManifestTail(packet, game_id, mods, nullptr, &has_manifest);
         CHECK(game_id == 0x1234ULL);
         CHECK(mods.empty());
+        CHECK_FALSE(has_manifest);
     }
 
-    SECTION("Empty mod list writes zero trailing bytes") {
+    SECTION("Unadvertised empty mod list writes zero trailing bytes while 0-mod vanilla host round-trips") {
         Network::Packet packet;
         packet.Write(static_cast<u32>(42));
         const std::size_t before = packet.GetDataSize();
         const std::vector<std::string> empty{};
-        Network::WriteRoomModManifestTail(packet, 0x01007EF00011E000ULL, empty);
+        Network::WriteRoomModManifestTail(packet, 0x01007EF00011E000ULL, empty, false, false);
         CHECK(packet.GetDataSize() == before);
+
+        Network::Packet vanilla_packet;
+        Network::WriteRoomModManifestTail(vanilla_packet, 0x01007EF00011E000ULL, empty, false,
+                                          true);
+        CHECK(vanilla_packet.GetDataSize() > 0);
+        u64 game_id = 0;
+        std::vector<std::string> decoded{"stale"};
+        bool truncated = true;
+        bool has_manifest = false;
+        Network::ReadRoomModManifestTail(vanilla_packet, game_id, decoded, &truncated,
+                                         &has_manifest);
+        CHECK(game_id == 0x01007EF00011E000ULL);
+        CHECK(decoded.empty());
+        CHECK_FALSE(truncated);
+        CHECK(has_manifest);
     }
 
     SECTION("Modern packet round-trips preferred game ID and sanitized mod list") {
@@ -352,10 +402,20 @@ TEST_CASE("announce_room_json serializes and deserializes room mod manifests",
         CHECK(serialized.value("modsTruncated", false));
 
         AnnounceMultiplayerRoom::Room empty_room;
-        empty_room.information.name = "Vanilla Room";
+        empty_room.information.name = "Unadvertised Room";
         const nlohmann::json empty_json = empty_room;
         CHECK_FALSE(empty_json.contains("mods"));
         CHECK_FALSE(empty_json.contains("modsTruncated"));
+
+        // Explicitly-shared 0-mod vanilla host emits `"mods": []`.
+        AnnounceMultiplayerRoom::Room vanilla_room;
+        vanilla_room.information.name = "Vanilla Room";
+        vanilla_room.information.has_mod_manifest = true;
+        const nlohmann::json vanilla_json = vanilla_room;
+        REQUIRE(vanilla_json.contains("mods"));
+        CHECK(vanilla_json.at("mods").is_array());
+        CHECK(vanilla_json.at("mods").empty());
+        CHECK_FALSE(vanilla_json.contains("modsTruncated"));
     }
 
     SECTION("from_json round-trips mods, handles legacy payloads, and bounds raw arrays") {
@@ -376,6 +436,15 @@ TEST_CASE("announce_room_json serializes and deserializes room mod manifests",
         const auto legacy = base.get<AnnounceMultiplayerRoom::Room>();
         CHECK(legacy.information.mod_list.empty());
         CHECK_FALSE(legacy.information.mod_list_truncated);
+        CHECK_FALSE(legacy.information.has_mod_manifest);
+
+        // Explicitly-shared 0-mod vanilla payload with `"mods": []`.
+        nlohmann::json vanilla_payload = base;
+        vanilla_payload["mods"] = nlohmann::json::array();
+        const auto vanilla = vanilla_payload.get<AnnounceMultiplayerRoom::Room>();
+        CHECK(vanilla.information.mod_list.empty());
+        CHECK_FALSE(vanilla.information.mod_list_truncated);
+        CHECK(vanilla.information.has_mod_manifest);
 
         // Modern payload ignores non-strings and sanitizes.
         nlohmann::json modern_json = base;
@@ -384,17 +453,164 @@ TEST_CASE("announce_room_json serializes and deserializes room mod manifests",
         const auto modern = modern_json.get<AnnounceMultiplayerRoom::Room>();
         CHECK(modern.information.mod_list == std::vector<std::string>{"60FPS", "HD Pack"});
         CHECK_FALSE(modern.information.mod_list_truncated);
+        CHECK(modern.information.has_mod_manifest);
 
-        // Oversized raw mods array (> kMaxRoomMods * 8) stops early and marks truncated.
+        // Oversized raw mods array (> kMaxRawModArrayItems) stops early and marks truncated.
         nlohmann::json oversized_json = base;
         nlohmann::json arr = nlohmann::json::array();
-        for (std::size_t i = 0; i < kMaxRoomMods * 8 + 10; ++i) {
+        for (std::size_t i = 0; i < kMaxRawModArrayItems + 10; ++i) {
             arr.push_back("Mod_" + std::to_string(i));
         }
         oversized_json["mods"] = arr;
         const auto oversized = oversized_json.get<AnnounceMultiplayerRoom::Room>();
         CHECK(oversized.information.mod_list.size() == kMaxRoomMods);
         CHECK(oversized.information.mod_list_truncated);
+        CHECK(oversized.information.has_mod_manifest);
+
+        // Oversized array of non-string items (> kMaxRawModArrayItems) also stops at 256 items.
+        nlohmann::json non_string_flood = base;
+        nlohmann::json int_arr = nlohmann::json::array();
+        for (std::size_t i = 0; i < kMaxRawModArrayItems + 50; ++i) {
+            int_arr.push_back(static_cast<int>(i));
+        }
+        int_arr.push_back("UnreachableTailMod");
+        non_string_flood["mods"] = int_arr;
+        const auto flooded = non_string_flood.get<AnnounceMultiplayerRoom::Room>();
+        CHECK(flooded.information.mod_list.empty());
+        CHECK(flooded.information.mod_list_truncated);
+        CHECK(flooded.information.has_mod_manifest);
+
+        // Oversized JSON string (> kMaxRawModInputBytes) is clamped before string copy/UTF-8 scan.
+        nlohmann::json huge_str_json = base;
+        huge_str_json["mods"] = nlohmann::json::array(
+            {std::string(kMaxRawModInputBytes, ' ') + "DroppedPast1024",
+             "PrefixMod " + std::string(kMaxRawModInputBytes, ' ') + "DroppedTail"});
+        const auto huge_str_room = huge_str_json.get<AnnounceMultiplayerRoom::Room>();
+        CHECK(huge_str_room.information.mod_list == std::vector<std::string>{"PrefixMod"});
     }
 }
 #endif
+
+TEST_CASE("Room::GetRoomInformation is thread-safe concurrently with Room::Create and Room::Destroy",
+          "[network][room_mod_manifest]") {
+    REQUIRE(Network::Init());
+    struct NetworkGuard {
+        ~NetworkGuard() {
+            Network::Shutdown();
+        }
+    } guard;
+
+    Network::Room room;
+    std::atomic<bool> reader_started{false};
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> snapshots_read{0};
+    std::atomic<bool> saw_invalid_snapshot{false};
+
+    std::thread reader([&] {
+        reader_started.store(true, std::memory_order_release);
+        while (!stop.load(std::memory_order_relaxed)) {
+            const auto info = room.GetRoomInformation();
+            const bool has_pwd = room.HasPassword();
+            (void)has_pwd;
+            if (!info.name.empty()) {
+                if (info.name != "Concurrent Test Room" || info.member_slots != 8 ||
+                    !info.has_mod_manifest) {
+                    saw_invalid_snapshot.store(true, std::memory_order_relaxed);
+                }
+            } else if (info.member_slots != 0 || !info.mod_list.empty() || info.has_mod_manifest) {
+                saw_invalid_snapshot.store(true, std::memory_order_relaxed);
+            }
+            snapshots_read.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    while (!reader_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    const AnnounceMultiplayerRoom::GameInfo game{.name = "Test Title",
+                                                 .id = 0x01007EF00011E000ULL};
+    const std::vector<std::string> mods{"60FPS", "HD Pack"};
+    for (int iter = 0; iter < 25; ++iter) {
+        const bool created =
+            room.Create("Concurrent Test Room", "Stress test", "127.0.0.1", 0, "secret", 8,
+                        "HostUser", game, nullptr, {}, mods, false, true);
+        REQUIRE(created);
+        room.Destroy();
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    CHECK(snapshots_read.load() > 0);
+    CHECK_FALSE(saw_invalid_snapshot.load());
+    const auto final_info = room.GetRoomInformation();
+    CHECK(final_info.name.empty());
+    CHECK(final_info.member_slots == 0);
+    CHECK(final_info.mod_list.empty());
+    CHECK_FALSE(final_info.has_mod_manifest);
+}
+
+TEST_CASE("ContentProviderUnion and ManualContentProvider synchronize concurrent readers and writers",
+          "[network][room_mod_manifest]") {
+    constexpr u64 base_app_id = 0x01007EF00011E000ULL;
+    constexpr u64 child_program_id = base_app_id + 1;
+    const auto dummy_file =
+        std::make_shared<FileSys::VectorVfsFile>(std::vector<u8>{0x1, 0x2, 0x3, 0x4}, "dummy.nca");
+
+    FileSys::ContentProviderUnion union_provider;
+    FileSys::ManualContentProvider manual_provider;
+    union_provider.SetSlot(FileSys::ContentProviderUnionSlot::FrontendManual, &manual_provider);
+
+    std::atomic<bool> reader_started{false};
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> reader_queries{0};
+    std::atomic<bool> saw_unexpected_parent{false};
+
+    std::thread reader([&] {
+        reader_started.store(true, std::memory_order_release);
+        while (!stop.load(std::memory_order_relaxed)) {
+            const auto parent = union_provider.GetParentApplicationId(child_program_id);
+            if (parent.has_value() && *parent != base_app_id) {
+                saw_unexpected_parent.store(true, std::memory_order_relaxed);
+            }
+            const auto entries = union_provider.ListEntriesFilter(
+                FileSys::TitleType::Application, FileSys::ContentRecordType::Meta, base_app_id);
+            (void)entries;
+            const auto path = manual_provider.GetApplicationPath(base_app_id);
+            (void)path;
+            reader_queries.fetch_add(1, std::memory_order_relaxed);
+        }
+    });
+
+    while (!reader_started.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    for (int iter = 0; iter < 500; ++iter) {
+        manual_provider.AddEntry(FileSys::TitleType::Application, FileSys::ContentRecordType::Meta,
+                                 base_app_id, dummy_file);
+        manual_provider.AddEntry(FileSys::TitleType::Application,
+                                 FileSys::ContentRecordType::Program, child_program_id, dummy_file);
+        manual_provider.AddEntryWithVersion(
+            FileSys::TitleType::Update, FileSys::ContentRecordType::Program,
+            FileSys::GetUpdateTitleID(base_app_id), static_cast<u32>(iter + 1), "1.0", dummy_file);
+        manual_provider.ReplaceApplicationPaths({{base_app_id, "game.nsp"}});
+        if ((iter % 10) == 0) {
+            union_provider.SetSlot(FileSys::ContentProviderUnionSlot::FrontendManual, nullptr);
+            union_provider.SetSlot(FileSys::ContentProviderUnionSlot::FrontendManual,
+                                   &manual_provider);
+        }
+        manual_provider.ClearAllEntries();
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    reader.join();
+
+    manual_provider.AddEntry(FileSys::TitleType::Application, FileSys::ContentRecordType::Meta,
+                             base_app_id, dummy_file);
+    manual_provider.AddEntry(FileSys::TitleType::Application, FileSys::ContentRecordType::Program,
+                             child_program_id, dummy_file);
+    CHECK(union_provider.GetParentApplicationId(child_program_id) ==
+          std::optional<u64>{base_app_id});
+    CHECK(reader_queries.load() > 0);
+    CHECK_FALSE(saw_unexpected_parent.load());
+}

@@ -4,7 +4,6 @@
 // SPDX-FileCopyrightText: Copyright 2017 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <span>
 #include <unordered_map>
 #include <QBrush>
 #include <QFontDatabase>
@@ -16,12 +15,10 @@
 #include <QStyledItemDelegate>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
-#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/room_mod_manifest.h"
 #include "common/settings.h"
 #include "core/core.h"
-#include "core/file_sys/registered_cache.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/internal_network/network_interface.h"
 #include "lichii/game/artwork_image.h"
@@ -68,7 +65,18 @@ protected:
         if (Spotlight::IsBigPictureActive()) {
             const bool primary = !index.parent().isValid() && index.column() <= Column::ROOM_NAME;
             option->font.setWeight(primary ? QFont::DemiBold : QFont::Normal);
-            option->palette.setColor(QPalette::Text, primary ? Spotlight::Color::Text() : color);
+            if (index.parent().isValid()) {
+                const QVariant foreground = index.data(Qt::ForegroundRole);
+                if (foreground.canConvert<QBrush>()) {
+                    const QBrush brush = foreground.value<QBrush>();
+                    option->palette.setBrush(QPalette::Text, brush);
+                    option->palette.setBrush(QPalette::HighlightedText, brush);
+                } else {
+                    option->palette.setColor(QPalette::Text, color);
+                }
+            } else {
+                option->palette.setColor(QPalette::Text, primary ? Spotlight::Color::Text() : color);
+            }
             option->decorationPosition = QStyleOptionViewItem::Right;
             if (!index.parent().isValid() && index.column() == Column::GAME_NAME) {
                 option->icon = {};
@@ -490,7 +498,8 @@ void Lobby::OnRefreshLobby() {
             first_item->appendRow(
                 new LobbyItemDescription(QString::fromStdString(room.information.description)));
         }
-        if (!room.information.mod_list.empty() || room.information.mod_list_truncated) {
+        if (room.information.has_mod_manifest || !room.information.mod_list.empty() ||
+            room.information.mod_list_truncated) {
             const u64 game_id = room.information.preferred_game.id;
             auto [cache_it, inserted] = local_mods_cache.try_emplace(game_id);
             if (inserted) {
@@ -498,7 +507,8 @@ void Lobby::OnRefreshLobby() {
             }
             const auto& local_mods = cache_it->second;
             const auto diff = Common::RoomModManifest::CompareMods(
-                room.information.mod_list, local_mods, room.information.mod_list_truncated, false);
+                room.information.mod_list, local_mods, room.information.mod_list_truncated, false,
+                room.information.has_mod_manifest);
 
             const bool compatible =
                 diff.status == Common::RoomModManifest::CompatibilityStatus::Compatible;
@@ -531,12 +541,15 @@ void Lobby::OnRefreshLobby() {
             }
             }
             if (diff.status != Common::RoomModManifest::CompatibilityStatus::NoModsAdvertised) {
+                const QString room_mods_label =
+                    room.information.mod_list.empty()
+                        ? tr("None (vanilla)")
+                        : MultiplayerModManifest::JoinModNames(room.information.mod_list);
                 const QString tooltip =
                     tr("Room mods (%1%2): %3\n%4")
                         .arg(room.information.mod_list.size())
                         .arg(room.information.mod_list_truncated ? QStringLiteral("+") : QString())
-                        .arg(MultiplayerModManifest::JoinModNames(room.information.mod_list),
-                             summary);
+                        .arg(room_mods_label, summary);
                 name_item->setToolTip(tooltip);
                 first_item->appendRow(new LobbyItemModCompatibility(summary, compatible, tooltip));
             }

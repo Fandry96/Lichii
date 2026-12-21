@@ -4,7 +4,9 @@
 // SPDX-FileCopyrightText: Copyright 2017 Citra Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
 #include <future>
+#include <string_view>
 #include <nlohmann/json.hpp>
 #include "common/logging.h"
 #include "common/room_mod_manifest.h"
@@ -53,10 +55,13 @@ void to_json(nlohmann::json& json, const Room& room) {
     bool sanitized_truncated = false;
     const auto sanitized_mods =
         Common::RoomModManifest::SanitizeModList(room.information.mod_list, &sanitized_truncated);
-    if (!sanitized_mods.empty()) {
+    const bool effective_truncated = room.information.mod_list_truncated || sanitized_truncated;
+    const bool effective_has_manifest =
+        room.information.has_mod_manifest || effective_truncated || !sanitized_mods.empty();
+    if (effective_has_manifest) {
         json["mods"] = sanitized_mods;
     }
-    if (room.information.mod_list_truncated || sanitized_truncated) {
+    if (effective_truncated) {
         json["modsTruncated"] = true;
     }
     if (room.members.size() > 0) {
@@ -93,24 +98,31 @@ void from_json(const nlohmann::json& json, Room& room) {
         json_truncated = trunc_it->get<bool>();
     }
     if (const auto mods_it = json.find("mods"); mods_it != json.end() && mods_it->is_array()) {
-        constexpr std::size_t kMaxRawJsonMods = Common::RoomModManifest::kMaxRoomMods * 8;
         std::vector<std::string> raw_mods;
+        std::size_t inspected_items = 0;
         for (const auto& item : *mods_it) {
+            if (inspected_items >= Common::RoomModManifest::kMaxRawModArrayItems) {
+                json_truncated = true;
+                break;
+            }
+            ++inspected_items;
             if (item.is_string()) {
-                if (raw_mods.size() >= kMaxRawJsonMods) {
-                    json_truncated = true;
-                    break;
-                }
-                raw_mods.push_back(item.get<std::string>());
+                const auto& str = item.get_ref<const std::string&>();
+                const std::string_view bounded{
+                    str.data(),
+                    std::min(str.size(), Common::RoomModManifest::kMaxRawModInputBytes)};
+                raw_mods.emplace_back(bounded);
             }
         }
         bool sanitized_truncated = false;
         room.information.mod_list =
             Common::RoomModManifest::SanitizeModList(raw_mods, &sanitized_truncated);
         room.information.mod_list_truncated = json_truncated || sanitized_truncated;
+        room.information.has_mod_manifest = true;
     } else {
         room.information.mod_list.clear();
         room.information.mod_list_truncated = json_truncated;
+        room.information.has_mod_manifest = json_truncated;
     }
 }
 
@@ -123,7 +135,7 @@ void RoomJson::SetRoomInformation(const std::string& name, const std::string& de
                                   const bool has_password,
                                   const AnnounceMultiplayerRoom::GameInfo& preferred_game,
                                   const std::vector<std::string>& mod_list,
-                                  bool mod_list_truncated) {
+                                  bool mod_list_truncated, bool has_mod_manifest) {
     room.information.name = name;
     room.information.description = description;
     room.information.port = port;
@@ -134,7 +146,10 @@ void RoomJson::SetRoomInformation(const std::string& name, const std::string& de
     bool sanitized_truncated = false;
     room.information.mod_list =
         Common::RoomModManifest::SanitizeModList(mod_list, &sanitized_truncated);
-    room.information.mod_list_truncated = mod_list_truncated || sanitized_truncated;
+    const bool effective_truncated = mod_list_truncated || sanitized_truncated;
+    room.information.mod_list_truncated = effective_truncated;
+    room.information.has_mod_manifest =
+        has_mod_manifest || effective_truncated || !room.information.mod_list.empty();
 }
 void RoomJson::AddPlayer(const AnnounceMultiplayerRoom::Member& member) {
     room.members.push_back(member);

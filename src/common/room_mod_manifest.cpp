@@ -80,6 +80,9 @@ inline constexpr std::string_view kHostRedirectModPrefix = "[Host redirect]";
 }
 
 [[nodiscard]] std::string SanitizeOneModName(std::string_view raw) {
+    if (raw.size() > kMaxRawModInputBytes) {
+        raw = raw.substr(0, kMaxRawModInputBytes);
+    }
     std::string cleaned;
     cleaned.reserve(std::min(raw.size(), kMaxModNameLength));
     bool prev_space = false;
@@ -286,19 +289,21 @@ std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load
 
 CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
                               std::span<const std::string> local_mods, bool room_truncated,
-                              bool local_truncated) {
+                              bool local_truncated, bool room_has_manifest) {
     CompatibilityDiff diff;
     bool room_overflow = false;
     const auto norm_room = SanitizeModList(room_mods, &room_overflow, true);
     const bool effective_room_truncated = room_truncated || room_overflow;
+    const bool effective_has_manifest =
+        room_has_manifest || effective_room_truncated || !norm_room.empty();
 
-    if (norm_room.empty()) {
-        if (effective_room_truncated) {
-            diff.truncated = true;
-            diff.status = CompatibilityStatus::Incomplete;
-        } else {
-            diff.status = CompatibilityStatus::NoModsAdvertised;
-        }
+    if (!effective_has_manifest) {
+        diff.status = CompatibilityStatus::NoModsAdvertised;
+        return diff;
+    }
+    if (norm_room.empty() && effective_room_truncated) {
+        diff.truncated = true;
+        diff.status = CompatibilityStatus::Incomplete;
         return diff;
     }
 

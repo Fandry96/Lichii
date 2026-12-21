@@ -130,7 +130,8 @@ void AnnounceMultiplayerSession::UpdateBackendData(std::shared_ptr<Network::Room
                                 room_information.port, room_information.member_slots,
                                 Network::network_version, room->HasPassword(),
                                 room_information.preferred_game, room_information.mod_list,
-                                room_information.mod_list_truncated);
+                                room_information.mod_list_truncated,
+                                room_information.has_mod_manifest);
     backend->ClearPlayers();
     for (const auto& member : memberlist) {
         backend->AddPlayer(member);

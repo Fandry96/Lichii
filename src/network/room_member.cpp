@@ -357,7 +357,7 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
     }
     members_lock.unlock();
     ReadRoomModManifestTail(packet, info.preferred_game.id, info.mod_list,
-                            &info.mod_list_truncated);
+                            &info.mod_list_truncated, &info.has_mod_manifest);
     {
         std::lock_guard lock{room_information_mutex};
         room_information = info;

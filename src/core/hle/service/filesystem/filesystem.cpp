@@ -719,6 +719,10 @@ FileSys::VirtualDir FileSystemController::GetBCATDirectory(u64 title_id) const {
 
 void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool overwrite) {
     if (overwrite) {
+        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::SysNAND, nullptr);
+        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::UserNAND, nullptr);
+        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::SDMC, nullptr);
+        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::External, nullptr);
         bis_factory = nullptr;
         sdmc_factory = nullptr;
         external_provider = nullptr;

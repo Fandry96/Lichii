@@ -11,11 +11,12 @@
 namespace Network {
 
 void WriteRoomModManifestTail(Packet& packet, u64 preferred_game_id,
-                              std::span<const std::string> mod_list, bool truncated) {
+                              std::span<const std::string> mod_list, bool truncated,
+                              bool has_mod_manifest) {
     bool sanitized_truncated = false;
     const auto sanitized = Common::RoomModManifest::SanitizeModList(mod_list, &sanitized_truncated);
     const bool is_truncated = truncated || sanitized_truncated;
-    if (sanitized.empty() && !is_truncated) {
+    if (!has_mod_manifest && sanitized.empty() && !is_truncated) {
         return;
     }
 
@@ -29,10 +30,14 @@ void WriteRoomModManifestTail(Packet& packet, u64 preferred_game_id,
 }
 
 void ReadRoomModManifestTail(Packet& packet, u64& preferred_game_id,
-                             std::vector<std::string>& out_mod_list, bool* out_truncated) {
+                             std::vector<std::string>& out_mod_list, bool* out_truncated,
+                             bool* out_has_mod_manifest) {
     out_mod_list.clear();
     if (out_truncated != nullptr) {
         *out_truncated = false;
+    }
+    if (out_has_mod_manifest != nullptr) {
+        *out_has_mod_manifest = false;
     }
     if (packet.EndOfPacket()) {
         return;
@@ -85,6 +90,9 @@ void ReadRoomModManifestTail(Packet& packet, u64& preferred_game_id,
     out_mod_list = Common::RoomModManifest::SanitizeModList(raw, &sanitized_truncated);
     if (out_truncated != nullptr) {
         *out_truncated = wire_truncated || sanitized_truncated;
+    }
+    if (out_has_mod_manifest != nullptr) {
+        *out_has_mod_manifest = true;
     }
 }
 

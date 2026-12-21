@@ -29,6 +29,7 @@ public:
 
     std::atomic<State> state{State::Closed}; ///< Current state of the room.
     RoomInformation room_information;        ///< Information about this room.
+    mutable std::mutex room_information_mutex; ///< Mutex guarding room_information and password.
 
     std::string verify_uid;              ///< A GUID which may be used for verification.
     mutable std::mutex verify_uid_mutex; ///< Mutex for verify_uid
@@ -294,9 +295,18 @@ void Room::RoomImpl::StartLoop() {
 }
 
 void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
+    u32 member_slots = 0;
+    std::string host_username;
+    std::string expected_password;
+    {
+        std::lock_guard lock(room_information_mutex);
+        member_slots = room_information.member_slots;
+        host_username = room_information.host_username;
+        expected_password = password;
+    }
     {
         std::lock_guard lock(member_mutex);
-        if (members.size() >= room_information.member_slots) {
+        if (members.size() >= member_slots) {
             SendRoomIsFull(event->peer);
             return;
         }
@@ -319,7 +329,7 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     std::string token;
     packet.Read(token);
 
-    if (pass != password) {
+    if (pass != expected_password) {
         SendWrongPassword(event->peer);
         return;
     }
@@ -360,9 +370,9 @@ void Room::RoomImpl::HandleJoinRequest(const ENetEvent* event) {
     if (verify_backend != nullptr)
      member.user_data = verify_backend->LoadUserData(uid, token);
 
-    if (nickname == room_information.host_username) {
+    if (nickname == host_username) {
         member.user_data.moderator = true;
-        LOG_INFO(Network, "User {} is a moderator", std::string(room_information.host_username));
+        LOG_INFO(Network, "User {} is a moderator", host_username);
     }
 
     std::string ip;
@@ -575,6 +585,11 @@ bool Room::RoomImpl::IsValidFakeIPAddress(const IPv4Address& address) const {
 }
 
 bool Room::RoomImpl::HasModPermission(const ENetPeer* client) const {
+    std::string host_username;
+    {
+        std::lock_guard lock(room_information_mutex);
+        host_username = room_information.host_username;
+    }
     std::lock_guard lock(member_mutex);
     const auto sending_member =
         std::find_if(members.begin(), members.end(),
@@ -586,8 +601,8 @@ bool Room::RoomImpl::HasModPermission(const ENetPeer* client) const {
 
         return true;
     }
-    if (!room_information.host_username.empty() &&
-        sending_member->user_data.username == room_information.host_username) { // Room host
+    if (!host_username.empty() &&
+        sending_member->user_data.username == host_username) { // Room host
 
         return true;
     }
@@ -777,18 +792,24 @@ void Room::RoomImpl::SendStatusMessage(StatusMessageTypes type, const std::strin
 }
 
 void Room::RoomImpl::BroadcastRoomInformation() {
+    RoomInformation info;
+    {
+        std::lock_guard lock(room_information_mutex);
+        info = room_information;
+    }
+
     Packet packet;
     packet.Write(static_cast<u8>(IdRoomInformation));
-    packet.Write(room_information.name);
-    packet.Write(room_information.description);
-    packet.Write(room_information.member_slots);
-    packet.Write(room_information.port);
-    packet.Write(room_information.preferred_game.name);
-    packet.Write(room_information.host_username);
+    packet.Write(info.name);
+    packet.Write(info.description);
+    packet.Write(info.member_slots);
+    packet.Write(info.port);
+    packet.Write(info.preferred_game.name);
+    packet.Write(info.host_username);
 
-    packet.Write(static_cast<u32>(members.size()));
     {
         std::lock_guard lock(member_mutex);
+        packet.Write(static_cast<u32>(members.size()));
         for (const auto& member : members) {
             packet.Write(member.nickname);
             packet.Write(member.fake_ip);
@@ -800,8 +821,8 @@ void Room::RoomImpl::BroadcastRoomInformation() {
             packet.Write(member.user_data.avatar_url);
         }
     }
-    WriteRoomModManifestTail(packet, room_information.preferred_game.id, room_information.mod_list,
-                             room_information.mod_list_truncated);
+    WriteRoomModManifestTail(packet, info.preferred_game.id, info.mod_list,
+                             info.mod_list_truncated, info.has_mod_manifest);
 
     ENetPacket* enet_packet =
         enet_packet_create(packet.GetData(), packet.GetDataSize(), ENET_PACKET_FLAG_RELIABLE);
@@ -1058,7 +1079,7 @@ bool Room::Create(const std::string& name, const std::string& description,
                   const GameInfo preferred_game,
                   std::unique_ptr<VerifyUser::Backend> verify_backend,
                   const Room::BanList& ban_list, const std::vector<std::string>& mod_list,
-                  bool mod_list_truncated) {
+                  bool mod_list_truncated, bool has_mod_manifest) {
     ENetAddress address;
     address.host = ENET_HOST_ANY;
     if (!server_address.empty()) {
@@ -1072,22 +1093,33 @@ bool Room::Create(const std::string& name, const std::string& description,
     if (!room_impl->server) {
         return false;
     }
-    room_impl->state = State::Open;
 
-    room_impl->room_information.name = name;
-    room_impl->room_information.description = description;
-    room_impl->room_information.member_slots = max_connections;
-    room_impl->room_information.port = server_port;
-    room_impl->room_information.preferred_game = preferred_game;
-    room_impl->room_information.host_username = host_username;
     bool sanitized_truncated = false;
-    room_impl->room_information.mod_list =
+    auto sanitized_mods =
         Common::RoomModManifest::SanitizeModList(mod_list, &sanitized_truncated);
-    room_impl->room_information.mod_list_truncated = mod_list_truncated || sanitized_truncated;
-    room_impl->password = password;
+    const bool effective_truncated = mod_list_truncated || sanitized_truncated;
+    const bool effective_has_manifest =
+        has_mod_manifest || effective_truncated || !sanitized_mods.empty();
+    {
+        std::lock_guard lock(room_impl->room_information_mutex);
+        room_impl->room_information.name = name;
+        room_impl->room_information.description = description;
+        room_impl->room_information.member_slots = max_connections;
+        room_impl->room_information.port = server_port;
+        room_impl->room_information.preferred_game = preferred_game;
+        room_impl->room_information.host_username = host_username;
+        room_impl->room_information.mod_list = std::move(sanitized_mods);
+        room_impl->room_information.mod_list_truncated = effective_truncated;
+        room_impl->room_information.has_mod_manifest = effective_has_manifest;
+        room_impl->password = password;
+    }
     room_impl->verify_backend = std::move(verify_backend);
-    room_impl->username_ban_list = ban_list.first;
-    room_impl->ip_ban_list = ban_list.second;
+    {
+        std::lock_guard lock(room_impl->ban_list_mutex);
+        room_impl->username_ban_list = ban_list.first;
+        room_impl->ip_ban_list = ban_list.second;
+    }
+    room_impl->state = State::Open;
 
     room_impl->StartLoop();
     return true;
@@ -1097,7 +1129,8 @@ Room::State Room::GetState() const {
     return room_impl->state;
 }
 
-const RoomInformation& Room::GetRoomInformation() const {
+RoomInformation Room::GetRoomInformation() const {
+    std::lock_guard lock(room_impl->room_information_mutex);
     return room_impl->room_information;
 }
 
@@ -1128,6 +1161,7 @@ std::vector<Member> Room::GetRoomMemberList() const {
 }
 
 bool Room::HasPassword() const {
+    std::lock_guard lock(room_impl->room_information_mutex);
     return !room_impl->password.empty();
 }
 
@@ -1143,14 +1177,16 @@ void Room::Destroy() {
     if (room_impl->server) {
         enet_host_destroy(room_impl->server);
     }
-    room_impl->room_information = {};
     room_impl->server = nullptr;
+    {
+        std::lock_guard lock(room_impl->room_information_mutex);
+        room_impl->room_information = {};
+        room_impl->password.clear();
+    }
     {
         std::lock_guard lock(room_impl->member_mutex);
         room_impl->members.clear();
     }
-    room_impl->room_information.member_slots = 0;
-    room_impl->room_information.name.clear();
 }
 
 } // namespace Network
