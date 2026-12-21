@@ -53,7 +53,7 @@ inline Compatibility MatchVersion(const QString& selected_title, const GameIdent
 }
 
 inline Compatibility MatchGitHubBuild(const GameIdentity& game, const GitHubBuild& build) {
-    if (!game.installed || !KnownBuild(game.build_id)) {
+    if (!game.installed || !KnownBuild(game.build_id) || build.id.isEmpty()) {
         return Compatibility::Unknown;
     }
     if (build.main) {
@@ -63,6 +63,14 @@ inline Compatibility MatchGitHubBuild(const GameIdentity& game, const GitHubBuil
     return build.id.size() == 64 && game.build_id.compare(build.id, Qt::CaseInsensitive) == 0
                ? Compatibility::Match
                : Compatibility::Unknown;
+}
+
+inline QStringList IdentityPrewarmTargets(
+    const QString& selected_title, [[maybe_unused]] const QList<LibraryGame>& library_games) {
+    if (selected_title.isEmpty()) {
+        return {};
+    }
+    return {selected_title};
 }
 
 inline Compatibility ModCompatibilityForTarget(const Mod& mod, const QString& selected_title,
