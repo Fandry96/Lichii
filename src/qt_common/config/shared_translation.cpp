@@ -549,6 +549,9 @@ std::unique_ptr<TranslationMap> InitializeTranslations(QObject* parent) {
               "their resolution, details and supported controllers and depending on this setting.\n"
               "Setting to Handheld can help improve performance for low end systems."));
     INSERT(Settings, current_user, QString(), QString());
+    INSERT(Settings, enable_save_vault, tr("Automatic save snapshots"),
+           tr("Automatically records compressed save snapshots in the background after save "
+              "commits (throttled to 30 seconds)."));
 
     // Controls
 

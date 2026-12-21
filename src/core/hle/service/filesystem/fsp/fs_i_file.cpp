@@ -61,6 +61,7 @@ Result IFile::Write(
 Result IFile::Flush() {
     LOG_DEBUG(Service_FS, "called");
 
+    const Common::SaveVault::ScopedWriteEpoch epoch_guard{write_epoch};
     R_RETURN(backend->Flush());
 }
 

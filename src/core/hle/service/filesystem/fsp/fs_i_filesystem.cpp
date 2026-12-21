@@ -3,6 +3,7 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <optional>
 #include <utility>
 
 #include "common/string_util.h"
@@ -114,8 +115,15 @@ Result IFileSystem::OpenFile(OutInterface<IFile> out_interface,
     LOG_DEBUG(Service_FS, "called. file={}, mode={}", path->str, mode);
 
     FileSys::VirtualFile vfs_file{};
-    R_TRY(backend->OpenFile(&vfs_file, FileSys::Path(path->str),
-                            static_cast<FileSys::OpenMode>(mode)));
+    {
+        const auto open_mode = static_cast<FileSys::OpenMode>(mode);
+        std::optional<Common::SaveVault::ScopedWriteEpoch> epoch_guard;
+        if ((mode & (static_cast<u32>(FileSys::OpenMode::Write) |
+                     static_cast<u32>(FileSys::OpenMode::AllowAppend))) != 0) {
+            epoch_guard.emplace(write_epoch);
+        }
+        R_TRY(backend->OpenFile(&vfs_file, FileSys::Path(path->str), open_mode));
+    }
 
     *out_interface = std::make_shared<IFile>(system, vfs_file, write_epoch);
     R_SUCCEED();

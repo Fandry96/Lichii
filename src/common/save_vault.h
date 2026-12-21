@@ -10,8 +10,10 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <shared_mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -41,6 +43,7 @@ struct SnapshotMetadata {
     u64 file_count = 0;
     std::string tree_hash;
     std::vector<FileEntry> files;
+    std::vector<std::string> empty_dirs;
 };
 
 struct SnapshotOptions {
@@ -55,6 +58,8 @@ struct DiffSummary {
     u64 modified = 0;
     u64 removed = 0;
     s64 bytes_delta = 0;
+    u64 bytes_delta_abs = 0;
+    bool bytes_delta_negative = false;
 };
 
 struct RestoreResult {
@@ -67,6 +72,8 @@ struct RestoreResult {
 };
 
 struct WriteEpoch {
+    std::shared_mutex live_mutex;
+    std::atomic<std::thread::id> writer_thread{};
     std::atomic<u64> generation{0};
     std::atomic<u32> active_writes{0};
 };
@@ -76,9 +83,16 @@ struct WriteEpoch {
 
 class ScopedWriteEpoch final {
 public:
-    explicit ScopedWriteEpoch(std::shared_ptr<WriteEpoch> epoch) noexcept
+    explicit ScopedWriteEpoch(std::shared_ptr<WriteEpoch> epoch)
         : epoch_{std::move(epoch)} {
         if (epoch_) {
+            const auto self = std::this_thread::get_id();
+            if (epoch_->writer_thread.load(std::memory_order_acquire) == self) {
+                reentrant_ = true;
+            } else {
+                epoch_->live_mutex.lock();
+                epoch_->writer_thread.store(self, std::memory_order_release);
+            }
             epoch_->active_writes.fetch_add(1, std::memory_order_acq_rel);
             epoch_->generation.fetch_add(1, std::memory_order_release);
         }
@@ -88,6 +102,10 @@ public:
         if (epoch_) {
             epoch_->generation.fetch_add(1, std::memory_order_release);
             epoch_->active_writes.fetch_sub(1, std::memory_order_acq_rel);
+            if (!reentrant_) {
+                epoch_->writer_thread.store(std::thread::id{}, std::memory_order_release);
+                epoch_->live_mutex.unlock();
+            }
         }
     }
 
@@ -98,6 +116,7 @@ public:
 
 private:
     std::shared_ptr<WriteEpoch> epoch_;
+    bool reentrant_ = false;
 };
 
 [[nodiscard]] std::filesystem::path DefaultVaultRoot();
@@ -141,6 +160,7 @@ bool DeleteSnapshot(const std::filesystem::path& vault_root, u64 title_id,
 
 namespace Detail {
 void SetWorkerPausedForTest(bool paused);
+void SetLiveReadHookForTest(std::function<void()> hook);
 void SetPreVerifyHookForTest(std::function<void()> hook);
 void SetPostSwapHookForTest(std::function<void()> hook);
 } // namespace Detail

@@ -13,6 +13,7 @@
 #include "core/file_sys/vfs/vfs_types.h"
 #include "lichii/spotlight/dialog.h"
 
+class QCheckBox;
 class QComboBox;
 class QLabel;
 class QVBoxLayout;
@@ -62,6 +63,7 @@ private:
     QComboBox* scope_combo = nullptr;
     QLabel* scope_label = nullptr;
     QLabel* live_summary = nullptr;
+    QCheckBox* auto_snapshot_check = nullptr;
     Spotlight::PillButton* snapshot_button = nullptr;
     Spotlight::Notice* notice = nullptr;
     QVBoxLayout* rows_layout = nullptr;

@@ -1094,7 +1094,10 @@ void ConfigureDialog::BuildSystem(int system_page) {
                             tr("Moving these does not move the files"),
                             {QStringLiteral("nand_directory_edit|%1").arg(tr("NAND")),
                              QStringLiteral("sdmc_directory_edit|%1").arg(tr("SD card")),
-                             QStringLiteral("save_directory_edit|%1").arg(tr("Save data"))},
+                             QStringLiteral("save_directory_edit|%1").arg(tr("Save data")),
+                             QStringLiteral("enable_save_vault|%1|%2")
+                                 .arg(tr("Automatic save snapshots"),
+                                      tr("Back up committed game saves in the background"))},
                             filesystem_tab_name},
             AdvancedSection{tr("Patch manager"),
                             {},
