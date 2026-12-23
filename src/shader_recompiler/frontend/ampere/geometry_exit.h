@@ -139,6 +139,17 @@ GeometryExitEnvelope AnalyzeGeometryExit(const Code& code) {
             if (opcode != 0x919) read_register(bits(index, 24, 8));
             write_register(bits(index, 16, 8));
         } else if (opcode == 0x805 || opcode == 0xab9 || opcode == 0x945) {
+        } else if (family == 0x010 && (form == 1 || form == 4 || form == 5 || form == 6)) {
+            // IADD3 (reg/imm/cbuf/ur): reads Ra, optional Rb/Rc, and both .X carry-in predicates;
+            // writes Rd and Pu/Pv carry-out predicates.
+            read_sources(true);
+            if (bits(index, 74, 1)) {
+                read_predicate(bits(index, 77, 3));
+                read_predicate(bits(index, 87, 3));
+            }
+            write_register(bits(index, 16, 8));
+            write_predicate(bits(index, 81, 3));
+            write_predicate(bits(index, 84, 3));
         } else if ((family == 0x020 || family == 0x021 || family == 0x023) && form != 0) {
             // FMUL, FADD, FFMA.
             read_sources(family == 0x023);

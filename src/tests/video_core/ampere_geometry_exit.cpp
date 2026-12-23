@@ -201,6 +201,69 @@ TEST_CASE("Ampere geometry exit setup results must be dead before the body reads
     RequireRejected(code, reads, 0x80);
 }
 
+TEST_CASE("Ampere geometry exit models IADD3 sources, carry-ins, and kills",
+          "[video_core][ampere]") {
+    constexpr std::string_view reads = "native body reads exit setup state";
+    // The Adventures of Elliot (0400B6302227E000) menu geometry shader:
+    // IADD3 R36, R8, 0x120, RZ (does not touch R0/R1/R3/P0).
+    constexpr Instruction elliot_iadd3{{0x08247810, 0x00000120, 0x07ffe0ff, 0x040fe400}};
+
+    auto code = Program;
+    code[6] = elliot_iadd3;
+    RequireAccepted(code);
+    const auto lowered = Shader::Ampere::LowerToMaxwell(code, true);
+    INFO(lowered.error << " at " << lowered.error_offset);
+    REQUIRE(static_cast<bool>(lowered));
+
+    // Immediate 0x03 on 0x810 must NOT be treated as reading setup register R3.
+    code = Program;
+    code[6] = elliot_iadd3;
+    code[6].words[1] = 0x00000003;
+    RequireAccepted(code);
+
+    // Register, immediate, cbuf, and uniform forms reading live R3 in Ra or Rc are rejected;
+    // Rb is only read as a register on 0x210.
+    for (const u32 opcode : {0x210U, 0x810U, 0xa10U, 0xc10U}) {
+        code = Program;
+        code[6] = Instruction{{0x08247000U | opcode, 0x00000004, 0x07ffe0ff, 0x000fe200}};
+        RequireAccepted(code);
+
+        code[6].words[0] = 0x03247000U | opcode; // Ra = R3
+        RequireRejected(code, reads, 0x60);
+
+        code[6].words[0] = 0x08247000U | opcode;
+        code[6].words[2] = 0x07ffe003U; // Rc = R3
+        RequireRejected(code, reads, 0x60);
+    }
+    code = Program;
+    code[6] = Instruction{{0x08247210, 0x00000003, 0x07ffe0ff, 0x000fe200}}; // Rb = R3
+    RequireRejected(code, reads, 0x60);
+
+    // IADD3.X reads both carry-in predicate slots (bits 87..89 and bits 77..79); PT in both is OK.
+    code = Program;
+    code[6] = Instruction{{0x08247210, 0x00000004, 0x07ffe4ff, 0x000fe200}};
+    RequireAccepted(code);
+    code[6].words[2] = 0x007fe4ffU; // bits 87..89 = P0
+    RequireRejected(code, reads, 0x60);
+    code[6].words[2] = 0x07fe04ffU; // bits 77..79 = P0
+    RequireRejected(code, reads, 0x60);
+
+    // Unconditional IADD3 writing R3 kills R3; predicated (guard = P1) does not.
+    code = Program;
+    code[9] = Instruction{{0x08037810, 0x00000001, 0x07ffe0ff, 0x000fe200}};
+    code[10] = Instruction{{0x03247810, 0x00000001, 0x07ffe0ff, 0x000fe200}}; // reads R3
+    RequireAccepted(code);
+    code[9].words[0] = 0x08031810; // guard = P1 (does not kill R3)
+    RequireRejected(code, reads, 0xa0);
+
+    // Unconditional IADD3 writing P0 via Pu (bits 81..83) or Pv (bits 84..86) kills P0.
+    code = Program;
+    code[8] = Instruction{{0x08247810, 0x00000001, 0x07f1e0ff, 0x000fe200}}; // Pu = P0
+    RequireAccepted(code);
+    code[8].words[2] = 0x078fe0ffU; // Pv = P0
+    RequireAccepted(code);
+}
+
 TEST_CASE("Ampere geometry exit tracks the reverse-encoded global load predicate",
           "[video_core][ampere]") {
     constexpr Instruction load{{0x04087381, 0, 0x001e8900, 0}};
