@@ -370,16 +370,16 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
     const auto case_cheats_dir = tmp.Path() / "01007EF00011E000" / "CasePack" / "cheats";
     std::filesystem::create_directories(case_cheats_dir);
     {
-        std::ofstream lower_out(case_cheats_dir / "fedcba9876543210.txt", std::ios::binary);
+        std::ofstream lower_out(case_cheats_dir / "aabbccddeeff0011.txt", std::ios::binary);
         lower_out << "[OldLower]\n04000000 00001234 00000001\n";
     }
     const auto found_existing = FindExistingCheatFilePath(
-        tmp.Path(), "01007EF00011E000", "FEDCBA9876543210", "CasePack");
+        tmp.Path(), "01007EF00011E000", "AABBCCDDEEFF0011", "CasePack");
     REQUIRE(found_existing.has_value());
     CHECK(std::filesystem::exists(*found_existing));
 
     const auto replaced_case_file = InstallSelectedCheats(
-        tmp.Path(), "01007EF00011E000", "FEDCBA9876543210", "CasePack", updated);
+        tmp.Path(), "01007EF00011E000", "AABBCCDDEEFF0011", "CasePack", updated);
     REQUIRE(replaced_case_file.ok);
     std::size_t file_count = 0;
     for (const auto& entry : std::filesystem::directory_iterator(case_cheats_dir)) {
@@ -388,7 +388,7 @@ TEST_CASE("CheatDb installs selected cheats atomically and round-trips via TextC
         }
     }
     CHECK(file_count == 1);
-    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), "01007EF00011E000", "fedcba9876543210",
+    CHECK(CountOtherEnabledPackOpcodes(tmp.Path(), "01007EF00011E000", "aabbccddeeff0011",
                                        "DifferentPack") == 3);
 }
 
@@ -477,7 +477,7 @@ TEST_CASE("CheatDb fails cleanly before replacing if cheats directory cannot be 
         },
     };
     const auto first_install = InstallSelectedCheats(
-        tmp.Path(), "01007EF00011E000", "FEDCBA9876543210", "ErrorPack", initial);
+        tmp.Path(), "01007EF00011E000", "AABBCCDDEEFF0011", "ErrorPack", initial);
     REQUIRE(first_install.ok);
 
     const std::filesystem::path cheats_dir = first_install.installed_file.parent_path();
@@ -496,7 +496,7 @@ TEST_CASE("CheatDb fails cleanly before replacing if cheats directory cannot be 
                 },
             };
             const auto failed = InstallSelectedCheats(
-                tmp.Path(), "01007EF00011E000", "FEDCBA9876543210", "ErrorPack", replacement);
+                tmp.Path(), "01007EF00011E000", "AABBCCDDEEFF0011", "ErrorPack", replacement);
             CHECK_FALSE(failed.ok);
             CHECK_FALSE(failed.error.empty());
 

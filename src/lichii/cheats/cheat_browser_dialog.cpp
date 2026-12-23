@@ -9,12 +9,14 @@
 
 #include <fmt/format.h>
 
+#include <QBoxLayout>
 #include <QComboBox>
+#include <QEvent>
 #include <QFile>
-#include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -24,6 +26,7 @@
 #include <QNetworkRequest>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QScreen>
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStandardPaths>
@@ -34,11 +37,29 @@
 #include "common/fs/path_util.h"
 #include "common/settings.h"
 #include "lichii/cheats/cheat_browser_dialog.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/settings_metrics.h"
+#include "lichii/spotlight/theme.h"
+#include "qt_common/abstract/frontend.h"
 
 namespace {
 
 constexpr int kFetchTimeoutMs = 15000;
 constexpr int kCheatIndexRole = Qt::UserRole;
+
+QRect HostWindowArea(const QWidget* dialog) {
+    const QWidget* host = dialog;
+    while (host != nullptr && host->parentWidget() != nullptr) {
+        host = host->parentWidget()->window();
+    }
+    if (host != nullptr && host != dialog && host->isVisible()) {
+        return host->geometry();
+    }
+    if (const QScreen* scr = dialog != nullptr ? dialog->screen() : nullptr) {
+        return scr->availableGeometry();
+    }
+    return QRect(0, 0, 1280, 720);
+}
 
 } // namespace
 
@@ -63,7 +84,23 @@ CheatBrowserDialog::CheatBrowserDialog(u64 title_id_, QString detected_build_id_
 
     BuildUi();
     setWindowTitle(tr("Online Cheat Browser"));
-    resize(780, 560);
+    if (Spotlight::IsBigPictureActive()) {
+        const QRect area = HostWindowArea(this);
+        const Spotlight::SettingsMetrics metrics(area.size());
+        if (metrics.Phone()) {
+            resize(area.size());
+        } else {
+            const int margin = metrics.Px(96, 40, 0);
+            const int target_w = std::min(metrics.Px(1160, 860, area.width()),
+                                          std::max(480, area.width() - margin));
+            const int target_h = std::min(metrics.Px(800, 620, area.height()),
+                                          std::max(360, area.height() - margin));
+            resize(target_w, target_h);
+        }
+        cheat_list->setFocus();
+    } else {
+        resize(780, 560);
+    }
 
     // Trigger an initial fetch once the dialog opens.
     QTimer::singleShot(0, this, &CheatBrowserDialog::FetchCatalog);
@@ -73,9 +110,33 @@ CheatBrowserDialog::~CheatBrowserDialog() {
     CancelActiveFetch();
 }
 
+bool CheatBrowserDialog::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == cheat_list && event->type() == QEvent::KeyPress) {
+        const auto* key_event = static_cast<const QKeyEvent*>(event);
+        if ((key_event->key() == Qt::Key_Return || key_event->key() == Qt::Key_Enter) &&
+            key_event->modifiers() == Qt::NoModifier) {
+            if (QListWidgetItem* item = cheat_list->currentItem();
+                item != nullptr && (item->flags() & Qt::ItemIsUserCheckable)) {
+                item->setCheckState(item->checkState() == Qt::Checked ? Qt::Unchecked
+                                                                      : Qt::Checked);
+                return true;
+            }
+        }
+    }
+    return QDialog::eventFilter(watched, event);
+}
+
 void CheatBrowserDialog::BuildUi() {
+    const bool bp = Spotlight::IsBigPictureActive();
+    const Spotlight::SettingsMetrics metrics(HostWindowArea(this).size());
+    const bool phone = bp && metrics.Phone();
+
     auto* root = new QVBoxLayout(this);
-    root->setSpacing(10);
+    root->setSpacing(bp ? metrics.Px(16, 11, 10) : 10);
+    if (bp) {
+        const int margin = metrics.Px(24, 16, 12);
+        root->setContentsMargins(margin, margin, margin, margin);
+    }
 
     const QString build_text = detected_build_id
                                    ? QString::fromStdString(*detected_build_id)
@@ -85,22 +146,32 @@ void CheatBrowserDialog::BuildUi() {
                        .arg(title_id_hex, build_text),
                    this);
     title_summary_label->setTextFormat(Qt::RichText);
+    title_summary_label->setWordWrap(true);
     title_summary_label->setTextInteractionFlags(Qt::TextSelectableByMouse);
     root->addWidget(title_summary_label);
 
-    auto* source_row = new QHBoxLayout;
-    source_row->addWidget(new QLabel(tr("Database URL:"), this));
+    auto* source_row = new QBoxLayout(phone ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    source_row->setSpacing(bp ? metrics.Px(12, 8, 8) : 6);
+    auto* source_label = new QLabel(tr("Database URL:"), this);
+    source_row->addWidget(source_label);
     source_url_edit = new QLineEdit(
         QString::fromUtf8(FrontendCommon::CheatDb::kDefaultDatabaseBaseUrl.data(),
                           static_cast<qsizetype>(
                               FrontendCommon::CheatDb::kDefaultDatabaseBaseUrl.size())),
         this);
     source_url_edit->setPlaceholderText(tr("https://.../cheats (expects <TitleID>.json)"));
-    source_row->addWidget(source_url_edit, 1);
+    source_row->addWidget(source_url_edit, phone ? 0 : 1);
 
+    auto* source_buttons = new QHBoxLayout;
+    source_buttons->setSpacing(bp ? metrics.Px(10, 8, 6) : 6);
     fetch_button = new QPushButton(tr("Fetch"), this);
     connect(fetch_button, &QPushButton::clicked, this, &CheatBrowserDialog::FetchCatalog);
-    source_row->addWidget(fetch_button);
+    connect(source_url_edit, &QLineEdit::returnPressed, this, [this] {
+        if (fetch_button->isEnabled()) {
+            FetchCatalog();
+        }
+    });
+    source_buttons->addWidget(fetch_button);
 
     reset_url_button = new QPushButton(tr("Reset"), this);
     connect(reset_url_button, &QPushButton::clicked, this, [this] {
@@ -108,17 +179,20 @@ void CheatBrowserDialog::BuildUi() {
             FrontendCommon::CheatDb::kDefaultDatabaseBaseUrl.data(),
             static_cast<qsizetype>(FrontendCommon::CheatDb::kDefaultDatabaseBaseUrl.size())));
     });
-    source_row->addWidget(reset_url_button);
+    source_buttons->addWidget(reset_url_button);
 
     import_json_button = new QPushButton(tr("Import JSON…"), this);
     connect(import_json_button, &QPushButton::clicked, this, &CheatBrowserDialog::ImportLocalJson);
-    source_row->addWidget(import_json_button);
+    source_buttons->addWidget(import_json_button);
+    source_row->addLayout(source_buttons);
     root->addLayout(source_row);
 
-    auto* build_row = new QHBoxLayout;
-    build_row->addWidget(new QLabel(tr("Build ID:"), this));
+    auto* build_row = new QBoxLayout(phone ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    build_row->setSpacing(bp ? metrics.Px(12, 8, 6) : 6);
+    auto* build_label = new QLabel(tr("Build ID:"), this);
+    build_row->addWidget(build_label);
     build_selector = new QComboBox(this);
-    build_selector->setMinimumWidth(200);
+    build_selector->setMinimumWidth(phone ? 0 : (bp ? metrics.Px(280, 200, 0) : 200));
     connect(build_selector, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         UpdateBuildMatchLabel();
         ResetBuildSelection();
@@ -128,31 +202,36 @@ void CheatBrowserDialog::BuildUi() {
 
     match_status_label = new QLabel(this);
     match_status_label->setWordWrap(true);
-    build_row->addWidget(match_status_label, 1);
+    build_row->addWidget(match_status_label, phone ? 0 : 1);
     root->addLayout(build_row);
 
-    auto* filter_row = new QHBoxLayout;
+    auto* filter_row = new QBoxLayout(phone ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    filter_row->setSpacing(bp ? metrics.Px(12, 8, 8) : 6);
     search_edit = new QLineEdit(this);
     search_edit->setPlaceholderText(tr("Filter cheats by name…"));
     search_edit->setClearButtonEnabled(true);
     connect(search_edit, &QLineEdit::textChanged, this, [this] { PopulateCheatList(); });
-    filter_row->addWidget(search_edit, 1);
+    filter_row->addWidget(search_edit, phone ? 0 : 1);
 
+    auto* filter_buttons = new QHBoxLayout;
+    filter_buttons->setSpacing(bp ? metrics.Px(10, 8, 6) : 6);
     select_all_button = new QPushButton(tr("Select All"), this);
     connect(select_all_button, &QPushButton::clicked, this,
             [this] { SetAllVisibleChecked(true); });
-    filter_row->addWidget(select_all_button);
+    filter_buttons->addWidget(select_all_button);
 
     select_none_button = new QPushButton(tr("Select None"), this);
     connect(select_none_button, &QPushButton::clicked, this,
             [this] { SetAllVisibleChecked(false); });
-    filter_row->addWidget(select_none_button);
+    filter_buttons->addWidget(select_none_button);
+    filter_row->addLayout(filter_buttons);
     root->addLayout(filter_row);
 
-    auto* splitter = new QSplitter(Qt::Horizontal, this);
+    auto* splitter = new QSplitter(phone ? Qt::Vertical : Qt::Horizontal, this);
     cheat_list = new QListWidget(splitter);
     cheat_list->setAlternatingRowColors(true);
     cheat_list->setUniformItemSizes(true);
+    cheat_list->installEventFilter(this);
     connect(cheat_list, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
         if (item) {
             const auto idx = static_cast<std::size_t>(item->data(kCheatIndexRole).toULongLong());
@@ -202,11 +281,13 @@ void CheatBrowserDialog::BuildUi() {
     splitter->setStretchFactor(1, 2);
     root->addWidget(splitter, 1);
 
-    auto* pack_row = new QHBoxLayout;
-    pack_row->addWidget(new QLabel(tr("Pack folder name:"), this));
+    auto* pack_row = new QBoxLayout(phone ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
+    pack_row->setSpacing(bp ? metrics.Px(12, 8, 6) : 6);
+    auto* pack_label = new QLabel(tr("Pack folder name:"), this);
+    pack_row->addWidget(pack_label);
     pack_name_edit = new QLineEdit(QStringLiteral("Online Cheats"), this);
     pack_name_edit->setMaxLength(static_cast<int>(FrontendCommon::CheatDb::kMaxPackNameLength));
-    pack_row->addWidget(pack_name_edit, 1);
+    pack_row->addWidget(pack_name_edit, phone ? 0 : 1);
     root->addLayout(pack_row);
 
     status_label = new QLabel(tr("Ready."), this);
@@ -215,7 +296,10 @@ void CheatBrowserDialog::BuildUi() {
     root->addWidget(status_label);
 
     auto* footer = new QHBoxLayout;
-    footer->addStretch();
+    footer->setSpacing(bp ? metrics.Px(12, 8, 8) : 6);
+    if (!phone) {
+        footer->addStretch();
+    }
     install_button = new QPushButton(tr("Install Selected"), this);
     install_button->setEnabled(false);
     connect(install_button, &QPushButton::clicked, this, &CheatBrowserDialog::InstallSelected);
@@ -225,6 +309,64 @@ void CheatBrowserDialog::BuildUi() {
     connect(close_button, &QPushButton::clicked, this, &QDialog::accept);
     footer->addWidget(close_button);
     root->addLayout(footer);
+
+    for (QPushButton* button : {fetch_button, reset_url_button, import_json_button,
+                                select_all_button, select_none_button, install_button,
+                                close_button}) {
+        button->setAutoDefault(false);
+        button->setDefault(false);
+    }
+
+    if (bp) {
+        const int text_px = metrics.Px(20, 14, 14);
+        const int field_h = metrics.Px(54, 38, 42);
+        const int button_h = metrics.Px(54, 38, 42);
+        const int button_pad = metrics.Px(22, 14, 12);
+        const QFont ui_font = Spotlight::Font(text_px, 500);
+        const QFont button_font = Spotlight::Font(text_px, 600);
+
+        for (QLabel* label : {title_summary_label, source_label, build_label, match_status_label,
+                              pack_label, status_label}) {
+            label->setFont(ui_font);
+        }
+
+        const QString field_style =
+            QStringLiteral("QLineEdit, QComboBox { font-size: %1px; min-height: %2px; "
+                           "max-height: %2px; }")
+                .arg(text_px)
+                .arg(field_h - 2);
+        for (QWidget* field :
+             {static_cast<QWidget*>(source_url_edit), static_cast<QWidget*>(build_selector),
+              static_cast<QWidget*>(search_edit), static_cast<QWidget*>(pack_name_edit)}) {
+            field->setFixedHeight(field_h);
+            field->setFont(ui_font);
+            field->setStyleSheet(field_style);
+        }
+
+        const QString button_style =
+            QStringLiteral("QPushButton { font-size: %1px; border-radius: %2px; "
+                           "min-height: %3px; max-height: %3px; padding: 0 %4px; }")
+                .arg(text_px)
+                .arg(button_h / 2)
+                .arg(button_h - 2)
+                .arg(button_pad);
+        for (QPushButton* button : {fetch_button, reset_url_button, import_json_button,
+                                    select_all_button, select_none_button, install_button,
+                                    close_button}) {
+            button->setFixedHeight(button_h);
+            button->setFont(button_font);
+            button->setFocusPolicy(Qt::StrongFocus);
+            button->setStyleSheet(button_style);
+        }
+
+        cheat_list->setFont(ui_font);
+        cheat_list->setSpacing(metrics.Px(4, 2, 2));
+
+        QFont fixed_font = QFontDatabase::systemFont(QFontDatabase::FixedFont);
+        fixed_font.setPixelSize(metrics.Px(18, 13, 12));
+        code_preview->setFont(fixed_font);
+        code_preview->setFocusPolicy(Qt::NoFocus);
+    }
 }
 
 void CheatBrowserDialog::CancelActiveFetch() {
@@ -393,8 +535,8 @@ bool CheatBrowserDialog::DrainActiveReply(QNetworkReply* reply) {
 }
 
 void CheatBrowserDialog::ImportLocalJson() {
-    const QString path = QFileDialog::getOpenFileName(
-        this, tr("Import Cheat Database JSON"),
+    const QString path = QtCommon::Frontend::GetOpenFileName(
+        tr("Import Cheat Database JSON"),
         QStandardPaths::writableLocation(QStandardPaths::DownloadLocation),
         tr("JSON Files (*.json);;All Files (*)"));
     if (path.isEmpty()) {
@@ -460,6 +602,10 @@ void CheatBrowserDialog::ApplyParsedCatalog(FrontendCommon::CheatDb::ParseResult
         summary += tr(" Attribution: %1").arg(QString::fromStdString(catalog.attribution));
     }
     SetStatus(summary, false);
+    if (Spotlight::IsBigPictureActive() && cheat_list->count() > 0 &&
+        qobject_cast<QLineEdit*>(focusWidget()) == nullptr) {
+        cheat_list->setFocus();
+    }
 }
 
 void CheatBrowserDialog::PopulateBuildSelector() {

@@ -15,6 +15,7 @@
 #include "frontend_common/cheat_db.h"
 
 class QComboBox;
+class QEvent;
 class QLabel;
 class QLineEdit;
 class QListWidget;
@@ -37,6 +38,9 @@ public:
     [[nodiscard]] bool InstalledCheats() const noexcept {
         return installed_any;
     }
+
+protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
 
 private:
     void BuildUi();
