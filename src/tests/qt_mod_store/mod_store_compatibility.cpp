@@ -192,6 +192,51 @@ private slots:
         QCOMPARE(BuildOrdinal(u"build-0"_s), std::nullopt);
         QCOMPARE(BuildOrdinal(u"v1"_s), std::nullopt);
     }
+
+    void detailCacheLruEviction() {
+        DetailCache cache(3);
+        const auto make_mod = [](const QString& id, const QString& name) {
+            Mod mod;
+            mod.id = id;
+            mod.name = name;
+            return mod;
+        };
+
+        cache.insert(QString{}, make_mod(QString{}, u"Ignored"_s));
+        QCOMPARE(cache.size(), 0);
+
+        cache.insert(u"m1"_s, make_mod(u"m1"_s, u"One"_s));
+        cache.insert(u"m2"_s, make_mod(u"m2"_s, u"Two"_s));
+        cache.insert(u"m3"_s, make_mod(u"m3"_s, u"Three"_s));
+        QCOMPARE(cache.size(), 3);
+
+        // Accessing m1 promotes it to MRU so inserting m4 evicts m2 (the oldest unaccessed entry).
+        const auto* hit = cache.find(u"m1"_s);
+        QVERIFY(hit != nullptr);
+        QCOMPARE(hit->name, u"One"_s);
+
+        cache.insert(u"m4"_s, make_mod(u"m4"_s, u"Four"_s));
+        QCOMPARE(cache.size(), 3);
+        QVERIFY(cache.contains(u"m1"_s));
+        QVERIFY(!cache.contains(u"m2"_s));
+        QCOMPARE(cache.find(u"m2"_s), nullptr);
+        QVERIFY(cache.contains(u"m3"_s));
+        QVERIFY(cache.contains(u"m4"_s));
+
+        // Updating an existing entry refreshes its payload and promotes it to MRU without growing.
+        cache.insert(u"m3"_s, make_mod(u"m3"_s, u"Three Updated"_s));
+        cache.insert(u"m5"_s, make_mod(u"m5"_s, u"Five"_s));
+        QCOMPARE(cache.size(), 3);
+        QVERIFY(!cache.contains(u"m1"_s));
+        QVERIFY(cache.contains(u"m3"_s));
+        QVERIFY(cache.contains(u"m4"_s));
+        QVERIFY(cache.contains(u"m5"_s));
+        QCOMPARE(cache.find(u"m3"_s)->name, u"Three Updated"_s);
+
+        cache.clear();
+        QCOMPARE(cache.size(), 0);
+        QVERIFY(!cache.contains(u"m3"_s));
+    }
 };
 
 QTEST_GUILESS_MAIN(ModStoreCompatibilityTest)

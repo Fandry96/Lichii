@@ -2030,8 +2030,7 @@ private:
                     if (mod.preview_url.isValid() && !mod.preview_url.isEmpty()) {
                         thumbnail_queue.append(id);
                     }
-                    if (const auto cached = detail_cache.constFind(id);
-                        cached != detail_cache.cend()) {
+                    if (const auto* cached = detail_cache.find(id)) {
                         ApplyCardCompatibility(card, *cached);
                     } else if (mod.source != Source::GameBanana) {
                         detail_queue.append(id);
@@ -3359,7 +3358,7 @@ private:
     QHash<QString, QList<InstalledMod>> installed_by_title;
     QList<QString> thumbnail_queue;
     QHash<QString, QPointer<Request>> thumbnail_requests;
-    QHash<QString, Mod> detail_cache;
+    DetailCache detail_cache;
     QList<QString> detail_queue;
     QHash<QString, QPointer<Request>> detail_requests;
     QHash<QString, quint64> detail_generations;
