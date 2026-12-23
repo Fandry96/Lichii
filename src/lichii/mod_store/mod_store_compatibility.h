@@ -5,7 +5,11 @@
 
 #include <algorithm>
 #include <functional>
+#include <iterator>
+#include <list>
 #include <optional>
+#include <utility>
+#include <QHash>
 #include <QRegularExpression>
 #include <QString>
 #include <QStringList>
@@ -171,5 +175,65 @@ inline QStringList ModTargetGameVersions(const Mod& mod, const QString& selected
     }
     return versions;
 }
+
+inline constexpr qsizetype MaxCachedModDetails = 256;
+
+class DetailCache final {
+public:
+    explicit DetailCache(qsizetype capacity = MaxCachedModDetails)
+        : max_entries(std::max<qsizetype>(1, capacity)) {}
+
+    DetailCache(const DetailCache&) = delete;
+    DetailCache& operator=(const DetailCache&) = delete;
+
+    void clear() {
+        entries.clear();
+        lru_order.clear();
+    }
+
+    [[nodiscard]] qsizetype size() const noexcept {
+        return entries.size();
+    }
+
+    [[nodiscard]] bool contains(const QString& id) const {
+        return entries.contains(id);
+    }
+
+    [[nodiscard]] const Mod* find(const QString& id) {
+        const auto it = entries.find(id);
+        if (it == entries.end()) {
+            return nullptr;
+        }
+        lru_order.splice(lru_order.end(), lru_order, it->order_it);
+        return &it->mod;
+    }
+
+    void insert(const QString& id, Mod mod) {
+        if (id.isEmpty()) {
+            return;
+        }
+        if (const auto it = entries.find(id); it != entries.end()) {
+            it->mod = std::move(mod);
+            lru_order.splice(lru_order.end(), lru_order, it->order_it);
+            return;
+        }
+        while (entries.size() >= max_entries && !lru_order.empty()) {
+            entries.remove(lru_order.front());
+            lru_order.pop_front();
+        }
+        lru_order.push_back(id);
+        entries.insert(id, Entry{.mod = std::move(mod), .order_it = std::prev(lru_order.end())});
+    }
+
+private:
+    struct Entry {
+        Mod mod;
+        std::list<QString>::iterator order_it;
+    };
+
+    qsizetype max_entries;
+    QHash<QString, Entry> entries;
+    std::list<QString> lru_order;
+};
 
 } // namespace ModStore
