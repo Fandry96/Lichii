@@ -23,6 +23,7 @@
 #include <QLineEdit>
 #include <QLocale>
 #include <QPainter>
+#include <QPushButton>
 #include <QScrollArea>
 #include <QVBoxLayout>
 
@@ -38,6 +39,7 @@
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/loader/loader.h"
 #include "frontend_common/data_manager.h"
+#include "lichii/game_dialog_layout.h"
 #include "lichii/spotlight/confirm.h"
 #include "lichii/spotlight/notice.h"
 #include "lichii/spotlight/theme.h"
@@ -250,16 +252,17 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
                     ? QString::fromStdString(fmt::format("{:016X}", title_id))
                     : game_title);
     setModal(true);
-    SetCardWidth(680);
+    const Spotlight::GameDialogLayout metrics(this);
+    metrics.Apply(this, 680);
 
     ResolveScopes(game_file);
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(14);
+    layout->setSpacing(metrics.active ? metrics.Gap() : 14);
 
     auto* top_row = new QHBoxLayout;
-    top_row->setSpacing(10);
+    top_row->setSpacing(metrics.active ? metrics.Gap() : 10);
 
     if (scopes.size() > 1) {
         scope_combo = new QComboBox(this);
@@ -267,17 +270,19 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
             scope_combo->addItem(scope.display_name);
         }
         scope_combo->setCurrentIndex(current_scope_index);
+        metrics.StyleField(scope_combo);
         connect(scope_combo, &QComboBox::currentIndexChanged, this, [this](int idx) {
             current_scope_index = idx;
             RefreshSnapshots();
         });
         top_row->addWidget(scope_combo);
     } else if (!scopes.empty()) {
-        scope_label = MakeText(scopes.front().display_name, 13, 600, Color::TextSecondary());
+        scope_label = MakeText(scopes.front().display_name, metrics.active ? metrics.Text() : 13,
+                               600, Color::TextSecondary());
         top_row->addWidget(scope_label);
     }
 
-    live_summary = MakeText({}, 12, 500, Color::TextMuted());
+    live_summary = MakeText({}, metrics.active ? metrics.Text() : 12, 500, Color::TextMuted());
     top_row->addWidget(live_summary, 1);
 
     snapshot_button = new Spotlight::PillButton(
@@ -287,6 +292,7 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
         snapshot_button->setToolTip(
             tr("Manual snapshots from settings are unavailable while emulation is running."));
     }
+    metrics.StyleButton(snapshot_button, false);
     connect(snapshot_button, &QAbstractButton::clicked, this,
             &SaveVaultDialog::CreateManualSnapshot);
     top_row->addWidget(snapshot_button);
@@ -294,9 +300,13 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
 
     auto_snapshot_check = new QCheckBox(tr("Automatic snapshots on save"), this);
     auto_snapshot_check->setChecked(Settings::values.enable_save_vault.GetValue());
+    auto_snapshot_check->setFocusPolicy(Qt::StrongFocus);
     auto_snapshot_check->setToolTip(
         tr("Automatically record compressed save snapshots in the background when games commit "
            "saves (throttled to 30 seconds)."));
+    if (metrics.active) {
+        metrics.WrapCheck(auto_snapshot_check);
+    }
     connect(auto_snapshot_check, &QCheckBox::toggled, this, [](bool checked) {
         Settings::values.enable_save_vault.SetValue(checked);
         UISettings::values.configuration_applied = true;
@@ -306,11 +316,14 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
     auto* info_label = MakeText(
         tr("Auto-snapshots record newly committed saves in the background (when enabled, throttled "
            "to 30 s). Manual snapshots capture the current live save anytime emulation is stopped."),
-        12, 400, Color::TextMuted());
+        metrics.active ? metrics.Text() : 12, 400, Color::TextMuted());
     info_label->setWordWrap(true);
     layout->addWidget(info_label);
 
     notice = new Spotlight::Notice(this);
+    if (metrics.active) {
+        notice->setFont(Spotlight::Font(metrics.Text(), 400));
+    }
     notice->hide();
     layout->addWidget(notice);
 
@@ -334,7 +347,9 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    scroll->setFixedHeight(340);
+    scroll->setFocusPolicy(Qt::NoFocus);
+    scroll->setFixedHeight(
+        metrics.active ? qBound(180, metrics.body_height - metrics.Px(150, 105), 520) : 340);
     scroll->setWidget(rows_container);
     panel_layout->addWidget(scroll);
     layout->addWidget(panel);
@@ -343,11 +358,18 @@ SaveVaultDialog::SaveVaultDialog(Core::System& system_, u64 title_id_, const QSt
     footer->addStretch();
     auto* close_btn = new Spotlight::PillButton(
         tr("Close"), {}, Spotlight::PillButton::Kind::Control, 38, this);
+    metrics.StyleButton(close_btn, true);
     connect(close_btn, &QAbstractButton::clicked, this, &QDialog::accept);
     footer->addWidget(close_btn);
     layout->addLayout(footer);
 
     RefreshSnapshots();
+    if (metrics.active) {
+        QWidget* initial_focus = snapshot_button->isEnabled()
+                                     ? static_cast<QWidget*>(snapshot_button)
+                                     : static_cast<QWidget*>(close_btn);
+        initial_focus->setFocus(Qt::TabFocusReason);
+    }
 }
 
 SaveVaultDialog::~SaveVaultDialog() = default;
@@ -527,6 +549,7 @@ void SaveVaultDialog::RefreshSnapshots(bool reuse_cached_live) {
         }
     }
 
+    const Spotlight::GameDialogLayout metrics(this);
     const auto snapshots =
         SaveVault::ListSnapshots(vault_root, scope->vault_title_id, scope->scope_id);
     if (snapshots.empty()) {
@@ -535,8 +558,8 @@ void SaveVaultDialog::RefreshSnapshots(bool reuse_cached_live) {
         auto* empty_layout = new QVBoxLayout(empty_wrap);
         empty_layout->setContentsMargins(16, 48, 16, 48);
         auto* empty_label = MakeText(
-            tr("No snapshots yet. Click Snapshot now to create a manual backup."), 13, 500,
-            Color::TextMuted());
+            tr("No snapshots yet. Click Snapshot now to create a manual backup."),
+            metrics.active ? metrics.Text() : 13, 500, Color::TextMuted());
         empty_label->setWordWrap(true);
         empty_label->setAlignment(Qt::AlignCenter);
         empty_layout->addWidget(empty_label);
@@ -545,6 +568,7 @@ void SaveVaultDialog::RefreshSnapshots(bool reuse_cached_live) {
         return;
     }
 
+    const int circle_diameter = metrics.active ? metrics.Px(46, metrics.phone ? 38 : 34) : 32;
     for (std::size_t i = 0; i < snapshots.size(); ++i) {
         if (i > 0) {
             rows_layout->addWidget(RowDivider());
@@ -565,11 +589,13 @@ void SaveVaultDialog::RefreshSnapshots(bool reuse_cached_live) {
         const QString ts_text = FormatTimestamp(snap.timestamp_ms);
         const QString display_name =
             snap.label.empty() ? ts_text : QString::fromStdString(snap.label);
-        auto* title_lbl = MakeText(display_name, 14, 600, Color::Text());
+        auto* title_lbl =
+            MakeText(display_name, metrics.active ? metrics.ButtonText() : 14, 600, Color::Text());
         title_line->addWidget(title_lbl);
 
         if (!snap.label.empty()) {
-            title_line->addWidget(MakeText(ts_text, 12, 400, Color::TextMuted()));
+            title_line->addWidget(
+                MakeText(ts_text, metrics.active ? metrics.Text() : 12, 400, Color::TextMuted()));
         }
 
         switch (snap.trigger) {
@@ -604,14 +630,18 @@ void SaveVaultDialog::RefreshSnapshots(bool reuse_cached_live) {
         const QString diff_text = FormatDiffSummary(diff);
         const QString detail_text =
             diff_text.isEmpty() ? size_line : (size_line + QStringLiteral(" · ") + diff_text);
-        auto* detail_lbl = MakeText(detail_text, 12, 400, Color::TextSecondary());
+        auto* detail_lbl = MakeText(detail_text, metrics.active ? metrics.Text() : 12, 400,
+                                    Color::TextSecondary());
         detail_lbl->setWordWrap(true);
         info_col->addWidget(detail_lbl);
 
         row_layout->addLayout(info_col, 1);
 
-        auto* pin_btn = new Spotlight::CircleButton(QStringLiteral("push-pin"), 32, row);
-        pin_btn->setToolTip(snap.pinned ? tr("Unpin snapshot") : tr("Pin snapshot"));
+        auto* pin_btn = new Spotlight::CircleButton(QStringLiteral("push-pin"), circle_diameter, row);
+        const QString pin_tip = snap.pinned ? tr("Unpin snapshot") : tr("Pin snapshot");
+        pin_btn->setToolTip(pin_tip);
+        pin_btn->setAccessibleName(pin_tip);
+        pin_btn->setFocusPolicy(Qt::StrongFocus);
         if (snap.pinned) {
             pin_btn->SetTint(Color::Accent());
         }
@@ -621,8 +651,12 @@ void SaveVaultDialog::RefreshSnapshots(bool reuse_cached_live) {
                 });
         row_layout->addWidget(pin_btn);
 
-        auto* label_btn = new Spotlight::CircleButton(QStringLiteral("pencil-simple"), 32, row);
-        label_btn->setToolTip(tr("Pin or rename label"));
+        auto* label_btn =
+            new Spotlight::CircleButton(QStringLiteral("pencil-simple"), circle_diameter, row);
+        const QString label_tip = tr("Pin or rename label");
+        label_btn->setToolTip(label_tip);
+        label_btn->setAccessibleName(label_tip);
+        label_btn->setFocusPolicy(Qt::StrongFocus);
         connect(label_btn, &QAbstractButton::clicked, this,
                 [this, id = snap.id, pinned = snap.pinned, label = snap.label] {
                     EditSnapshotLabel(id, pinned, label);
@@ -636,13 +670,18 @@ void SaveVaultDialog::RefreshSnapshots(bool reuse_cached_live) {
         if (powered_on) {
             restore_btn->setToolTip(tr("Restore is unavailable while emulation is running."));
         }
+        metrics.StyleButton(restore_btn, false);
         connect(restore_btn, &QAbstractButton::clicked, this,
                 [this, id = snap.id, display_name] { RestoreSnapshotById(id, display_name); });
         row_layout->addWidget(restore_btn);
 
-        auto* delete_btn = new Spotlight::CircleButton(QStringLiteral("trash"), 32, row);
+        auto* delete_btn =
+            new Spotlight::CircleButton(QStringLiteral("trash"), circle_diameter, row);
         delete_btn->SetTint(Color::Destructive());
-        delete_btn->setToolTip(tr("Delete snapshot"));
+        const QString delete_tip = tr("Delete snapshot");
+        delete_btn->setToolTip(delete_tip);
+        delete_btn->setAccessibleName(delete_tip);
+        delete_btn->setFocusPolicy(Qt::StrongFocus);
         connect(delete_btn, &QAbstractButton::clicked, this,
                 [this, id = snap.id, display_name] { DeleteSnapshotById(id, display_name); });
         row_layout->addWidget(delete_btn);
@@ -697,23 +736,37 @@ void SaveVaultDialog::EditSnapshotLabel(const std::string& snapshot_id, bool cur
     Spotlight::Dialog editor(this);
     editor.setWindowTitle(tr("Snapshot label"));
     editor.SetIcon(u"pencil-simple", Color::Info());
-    editor.SetCardWidth(420);
+    const Spotlight::GameDialogLayout editor_metrics(&editor);
+    editor_metrics.Apply(&editor, 420);
 
     auto* layout = new QVBoxLayout(&editor);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(12);
+    layout->setSpacing(editor_metrics.active ? editor_metrics.Gap() : 12);
 
     auto* input = new QLineEdit(QString::fromStdString(current_label), &editor);
     input->setPlaceholderText(tr("Optional label (e.g. Before final boss)"));
     input->setMaxLength(120);
+    if (editor_metrics.active) {
+        input->setFont(Spotlight::Font(editor_metrics.Text(), 500));
+        editor_metrics.StyleField(input);
+    }
     layout->addWidget(input);
 
     auto* pin_check = new QCheckBox(
         tr("Pin snapshot (exempt from automatic pruning)"), &editor);
     pin_check->setChecked(currently_pinned);
+    pin_check->setFocusPolicy(Qt::StrongFocus);
+    if (editor_metrics.active) {
+        editor_metrics.WrapCheck(pin_check);
+    }
     layout->addWidget(pin_check);
 
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &editor);
+    if (editor_metrics.active) {
+        for (auto* button : buttons->buttons()) {
+            editor_metrics.StyleButton(button, true);
+        }
+    }
     connect(buttons, &QDialogButtonBox::accepted, &editor, &QDialog::accept);
     connect(buttons, &QDialogButtonBox::rejected, &editor, &QDialog::reject);
     layout->addWidget(buttons);
