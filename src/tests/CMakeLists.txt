@@ -480,6 +480,7 @@ add_executable(tests
     common/utf_convert.cpp
     common/zstd_compression.cpp
     core/cert_store.cpp
+    core/content_provider_locks_sdmc.cpp
     core/core_timing.cpp
     core/host_wait_margin.cpp
     core/local_redirect.cpp
