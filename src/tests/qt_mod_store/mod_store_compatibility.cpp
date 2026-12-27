@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: Copyright 2026 Lichii Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
+
+#include <QCoreApplication>
 #include <QTest>
+#include <QThread>
 
 #include "lichii/mod_store/mod_store_compatibility.h"
 
@@ -233,9 +240,283 @@ private slots:
         QVERIFY(cache.contains(u"m5"_s));
         QCOMPARE(cache.find(u"m3"_s)->name, u"Three Updated"_s);
 
+        // peek() reads without promoting the entry in LRU order.
+        const auto* peeked = cache.peek(u"m3"_s);
+        QVERIFY(peeked != nullptr);
+        QCOMPARE(peeked->name, u"Three Updated"_s);
+        cache.insert(u"m6"_s, make_mod(u"m6"_s, u"Six"_s));
+        QCOMPARE(cache.size(), 3);
+        QVERIFY(!cache.contains(u"m4"_s));
+        QVERIFY(cache.contains(u"m3"_s));
+        QVERIFY(cache.contains(u"m5"_s));
+        QVERIFY(cache.contains(u"m6"_s));
+
         cache.clear();
         QCOMPARE(cache.size(), 0);
         QVERIFY(!cache.contains(u"m3"_s));
+    }
+
+    void tryModCompatibilityPendingAndResolved() {
+        QHash<QString, GameIdentity> resolved;
+        const auto cached_lookup = [&](const QString& title) -> std::optional<GameIdentity> {
+            const auto it = resolved.constFind(title);
+            return it == resolved.cend() ? std::nullopt : std::optional<GameIdentity>{it.value()};
+        };
+
+        Mod sub_mod;
+        sub_mod.id = u"mod-async"_s;
+        sub_mod.source = Source::Submission;
+        sub_mod.title_ids = {TitleA, TitleB};
+        sub_mod.versions = {
+            MakeVersion(TitleA, u"1.2.0"_s, BuildA),
+            MakeVersion(TitleB, u"2.0.0"_s, BuildA),
+        };
+
+        // Pending single-game lookup returns std::nullopt without blocking.
+        QCOMPARE(CompatibilityIdentityTargets(sub_mod, TitleA), QStringList{TitleA});
+        QCOMPARE(TryModCompatibility(sub_mod, TitleA, cached_lookup, RunningBuild), std::nullopt);
+
+        // External / GameBanana mods never require local game identity lookups.
+        Mod gb_mod;
+        gb_mod.id = u"gb-async"_s;
+        gb_mod.source = Source::GameBanana;
+        gb_mod.title_ids = {TitleA};
+        QVERIFY(CompatibilityIdentityTargets(gb_mod, TitleA).isEmpty());
+        QVERIFY(CompatibilityIdentityTargets(gb_mod, QString{}).isEmpty());
+        QCOMPARE(TryModCompatibility(gb_mod, QString{}, cached_lookup, RunningBuild),
+                 std::optional{Compatibility::Unknown});
+
+        // All-games mode stays pending until needed identities arrive, or short-circuits on Match.
+        QCOMPARE(CompatibilityIdentityTargets(sub_mod, QString{}), (QStringList{TitleA, TitleB}));
+        QCOMPARE(TryModCompatibility(sub_mod, QString{}, cached_lookup, RunningBuild),
+                 std::nullopt);
+
+        resolved.insert(TitleB, {.installed = true, .display_version = u"1.0.0"_s, .build_id = BuildB});
+        QCOMPARE(TryModCompatibility(sub_mod, QString{}, cached_lookup, RunningBuild),
+                 std::nullopt);
+        QCOMPARE(TryModCompatibility(sub_mod, TitleB, cached_lookup, RunningBuild),
+                 std::optional{Compatibility::Mismatch});
+
+        resolved.insert(TitleA, {.installed = true, .display_version = u"1.2.0"_s, .build_id = BuildA});
+        QCOMPARE(TryModCompatibility(sub_mod, TitleA, cached_lookup, RunningBuild),
+                 std::optional{Compatibility::Match});
+        QCOMPARE(TryModCompatibility(sub_mod, QString{}, cached_lookup, RunningBuild),
+                 std::optional{Compatibility::Match});
+
+        // Short-circuit Match even if another title is still pending.
+        resolved.remove(TitleB);
+        QCOMPARE(TryModCompatibility(sub_mod, QString{}, cached_lookup, RunningBuild),
+                 std::optional{Compatibility::Match});
+    }
+
+    void asyncIdentityResolverNonBlockingAndUpdates() {
+        const auto* ui_thread = QThread::currentThread();
+        std::mutex gate_mutex;
+        std::condition_variable gate_cv;
+        bool release_lookup = false;
+        bool lookup_started = false;
+        QStringList lookup_order;
+        std::atomic<int> lookup_calls{0};
+        std::atomic<bool> ran_on_background_thread{true};
+        QHash<QString, GameIdentity> delivered;
+        QStringList delivered_order;
+
+        const QString TitleC = u"0100C1D2E3F40000"_s;
+
+        AsyncIdentityResolver resolver(
+            [&](const QString& title) -> GameIdentity {
+                if (QThread::currentThread() == ui_thread) {
+                    ran_on_background_thread.store(false);
+                }
+                lookup_calls.fetch_add(1);
+                {
+                    std::unique_lock lock{gate_mutex};
+                    lookup_order.append(title);
+                    lookup_started = true;
+                    gate_cv.notify_all();
+                    gate_cv.wait(lock, [&] { return release_lookup; });
+                }
+                if (title == TitleA) {
+                    return {.installed = true, .display_version = u"1.2.0"_s, .build_id = BuildA};
+                }
+                if (title == TitleC) {
+                    return {.installed = true, .display_version = u"3.0.0"_s, .build_id = BuildB};
+                }
+                return {.installed = false};
+            },
+            [&](const QString& title, const GameIdentity& identity) {
+                QCOMPARE(QThread::currentThread(), ui_thread);
+                delivered.insert(title, identity);
+                delivered_order.append(title);
+            });
+
+        // Request returns immediately without blocking the UI thread even while lookup is gated.
+        QVERIFY(!resolver.Cached(TitleA).has_value());
+        QVERIFY(resolver.Request(TitleA));
+        QVERIFY(resolver.Request(TitleA)); // Deduplicated while in-flight / queued.
+        QVERIFY(!resolver.Cached(TitleA).has_value());
+
+        {
+            std::unique_lock lock{gate_mutex};
+            QVERIFY(gate_cv.wait_for(lock, std::chrono::seconds(5), [&] { return lookup_started; }));
+        }
+
+        // Enqueue TitleB normally, then prioritize TitleC ahead of TitleB while TitleA is in flight.
+        QVERIFY(resolver.Request(TitleB));
+        QVERIFY(resolver.Request(TitleC, true));
+
+        {
+            std::scoped_lock lock{gate_mutex};
+            release_lookup = true;
+        }
+        gate_cv.notify_all();
+
+        QTRY_COMPARE(delivered.size(), 3);
+        QVERIFY(ran_on_background_thread.load());
+        QCOMPARE(lookup_calls.load(), 3);
+        QCOMPARE(lookup_order, (QStringList{TitleA, TitleC, TitleB}));
+        QCOMPARE(delivered_order, (QStringList{TitleA, TitleC, TitleB}));
+
+        const auto cached_a = resolver.Cached(TitleA);
+        QVERIFY(cached_a.has_value());
+        QVERIFY(cached_a->installed);
+        QCOMPARE(cached_a->display_version, u"1.2.0"_s);
+        QCOMPARE(cached_a->build_id, BuildA);
+
+        // Already cached titles return false and do not trigger another background lookup.
+        QVERIFY(!resolver.Request(TitleA));
+        QCOMPARE(lookup_calls.load(), 3);
+
+        // Compatibility updates from pending to Match once resolved.
+        Mod mod;
+        mod.id = u"mod-resolved"_s;
+        mod.source = Source::Submission;
+        mod.title_ids = {TitleA};
+        mod.versions = {MakeVersion(TitleA, u"1.2.0"_s, BuildA)};
+        QCOMPARE(TryModCompatibility(
+                     mod, TitleA, [&](const QString& id) { return resolver.Cached(id); },
+                     RunningBuild),
+                 std::optional{Compatibility::Match});
+    }
+
+    void asyncIdentityResolverResetCancelAndDestroySafety() {
+        std::mutex gate_mutex;
+        std::condition_variable gate_cv;
+        bool allow_first = false;
+        bool first_started = false;
+        std::atomic<int> calls{0};
+        QStringList delivered_versions;
+        QStringList looked_up;
+
+        // 1. Reset() invalidates an in-flight stale result and forces a fresh lookup.
+        {
+            AsyncIdentityResolver resolver(
+                [&](const QString& title) -> GameIdentity {
+                    const int call = calls.fetch_add(1) + 1;
+                    {
+                        std::unique_lock lock{gate_mutex};
+                        looked_up.append(title);
+                        if (call == 1) {
+                            first_started = true;
+                            gate_cv.notify_all();
+                            gate_cv.wait(lock, [&] { return allow_first; });
+                            return {.installed = true, .display_version = u"1.0.0"_s, .build_id = BuildB};
+                        }
+                    }
+                    return {.installed = true, .display_version = u"1.2.0"_s, .build_id = BuildA};
+                },
+                [&](const QString&, const GameIdentity& identity) {
+                    delivered_versions.append(identity.display_version);
+                });
+
+            QVERIFY(resolver.Request(TitleA));
+            QVERIFY(resolver.Request(TitleB)); // Queued behind TitleA.
+            {
+                std::unique_lock lock{gate_mutex};
+                QVERIFY(gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                         [&] { return first_started; }));
+            }
+
+            // CancelPending drops TitleB before it starts; Reset invalidates in-flight TitleA.
+            resolver.CancelPending();
+            resolver.Reset();
+            QVERIFY(resolver.Request(TitleA));
+
+            {
+                std::scoped_lock lock{gate_mutex};
+                allow_first = true;
+            }
+            gate_cv.notify_all();
+
+            QTRY_COMPARE(delivered_versions.size(), 1);
+            QCoreApplication::processEvents();
+            QCOMPARE(delivered_versions, QStringList{u"1.2.0"_s});
+            QCOMPARE(looked_up, (QStringList{TitleA, TitleA}));
+            QVERIFY(!resolver.Cached(TitleB).has_value());
+            QCOMPARE(resolver.Cached(TitleA)->display_version, u"1.2.0"_s);
+        }
+
+        // 2. Destroying the resolver while lookups are queued/in-flight drops pending work and
+        //    never invokes callbacks after destruction.
+        std::atomic<int> callback_after_destroy{0};
+        std::atomic<int> destroy_lookup_calls{0};
+        bool destroy_started = false;
+        {
+            AsyncIdentityResolver resolver(
+                [&](const QString&) -> GameIdentity {
+                    const int call = destroy_lookup_calls.fetch_add(1) + 1;
+                    std::unique_lock lock{gate_mutex};
+                    if (call == 1) {
+                        destroy_started = true;
+                        gate_cv.notify_all();
+                        gate_cv.wait_for(lock, std::chrono::milliseconds(30), [] { return false; });
+                    }
+                    return {.installed = true, .display_version = u"2.0.0"_s, .build_id = BuildA};
+                },
+                [&](const QString&, const GameIdentity&) {
+                    callback_after_destroy.fetch_add(1);
+                });
+
+            QVERIFY(resolver.Request(TitleA));
+            QVERIFY(resolver.Request(TitleB));
+            {
+                std::unique_lock lock{gate_mutex};
+                QVERIFY(gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                         [&] { return destroy_started; }));
+            }
+            // Scope exit destroys resolver while TitleA is in flight and TitleB is queued.
+        }
+        QCoreApplication::processEvents();
+        QCOMPARE(callback_after_destroy.load(), 0);
+        QCOMPARE(destroy_lookup_calls.load(), 1);
+
+        // 3. Destroying the resolver after a worker has already posted a queued UI callback
+        //    safely drops that queued event when the event loop later drains.
+        std::atomic<int> post_destroy_callbacks{0};
+        bool posted_done = false;
+        {
+            AsyncIdentityResolver resolver(
+                [&](const QString&) -> GameIdentity {
+                    std::scoped_lock lock{gate_mutex};
+                    posted_done = true;
+                    gate_cv.notify_all();
+                    return {.installed = true, .display_version = u"4.0.0"_s, .build_id = BuildA};
+                },
+                [&](const QString&, const GameIdentity&) {
+                    post_destroy_callbacks.fetch_add(1);
+                });
+            QVERIFY(resolver.Request(TitleA));
+            {
+                std::unique_lock lock{gate_mutex};
+                QVERIFY(gate_cv.wait_for(lock, std::chrono::seconds(5),
+                                         [&] { return posted_done; }));
+            }
+            // Give the worker a brief moment to post the queued event before destroying without
+            // running processEvents().
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        }
+        QCoreApplication::processEvents();
+        QCOMPARE(post_destroy_callbacks.load(), 0);
     }
 };
 

@@ -28,6 +28,7 @@ struct DialogContext {
     QString base_url;
     QString initial_title_id;
     QString mods_root;
+    // Invoked serially on a background worker thread while ShowDialog is open.
     std::function<GameIdentity(const QString&)> game_identity;
     std::function<bool(const QString&, const QString&)> is_enabled;
     std::function<bool(const QString&, const QString&, bool)> set_enabled;

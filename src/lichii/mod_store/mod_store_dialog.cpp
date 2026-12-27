@@ -637,7 +637,11 @@ class Dialog final : public QWidget {
 
 public:
     Dialog(QWidget* host, DialogContext ctx)
-        : QWidget(host), context(std::move(ctx)), client(context.base_url, this) {
+        : QWidget(host), context(std::move(ctx)), client(context.base_url, this),
+          identity_resolver(context.game_identity,
+                            [this](const QString& resolved_title, const GameIdentity& identity) {
+                                OnIdentityResolved(resolved_title, identity);
+                            }) {
         setObjectName(QStringLiteral("spotlightModStore"));
         if (big_picture) {
             setProperty("spotlightBreadcrumb", tr("Mod Store"));
@@ -816,7 +820,7 @@ public:
         connect(type, &SegmentedControl::CurrentChanged, this, filters_changed);
         connect(sort, &QComboBox::currentIndexChanged, this, filters_changed);
         connect(refresh, &QAction::triggered, this, [this] {
-            identities.clear();
+            identity_resolver.Reset();
             detail_cache.clear();
             UpdateGamePicker();
             if (!installed_mode->isChecked()) {
@@ -854,8 +858,7 @@ public:
     }
 
     ~Dialog() override {
-        ++identity_prewarm_epoch;
-        identity_prewarm_queue.clear();
+        identity_resolver.Shutdown();
         CancelInstalledUpdates();
     }
 
@@ -1554,9 +1557,15 @@ private:
         detail_page = ScrollPage(contents);
         pages->addWidget(detail_page);
 
-        connect(release, &QComboBox::currentIndexChanged, this, [this] { UpdateOffer(); });
+        connect(release, &QComboBox::currentIndexChanged, this, [this] {
+            release_user_selected = true;
+            UpdateOffer();
+        });
         connect(target_picker, &QComboBox::currentIndexChanged, this, [this] {
+            local_title_auto_selected = false;
+            release_user_selected = false;
             local_title = target_picker->currentData().toString();
+            RequestIdentity(local_title, true);
             ReadLocal();
             BuildOffers();
         });
@@ -1608,51 +1617,83 @@ private:
     }
 
     void StartIdentityPrewarm() {
-        ++identity_prewarm_epoch;
-        identity_prewarm_queue.clear();
-        if (!context.game_identity) {
-            return;
-        }
         for (const auto& target_id : IdentityPrewarmTargets(title, context.library_games)) {
-            if (!target_id.isEmpty() && !identities.contains(target_id) &&
-                !identity_prewarm_queue.contains(target_id)) {
-                identity_prewarm_queue.append(target_id);
-            }
-        }
-        if (!identity_prewarm_queue.isEmpty()) {
-            const auto epoch = identity_prewarm_epoch;
-            QTimer::singleShot(0, this, [this, epoch] { PrewarmNextIdentity(epoch); });
+            RequestIdentity(target_id, true);
         }
     }
 
-    void PrewarmNextIdentity(int epoch) {
-        if (epoch != identity_prewarm_epoch || !context.game_identity) {
+    std::optional<GameIdentity> CachedIdentity(const QString& title_id) const {
+        return identity_resolver.Cached(title_id);
+    }
+
+    void RequestIdentity(const QString& title_id, bool prioritize = false) {
+        identity_resolver.Request(title_id, prioritize);
+    }
+
+    void OnIdentityResolved(const QString& resolved_title, const GameIdentity& identity) {
+        if (title == resolved_title) {
+            UpdateGamePicker();
+        }
+        for (auto it = cards.cbegin(); it != cards.cend(); ++it) {
+            if (const auto* detailed = detail_cache.peek(it.key());
+                detailed && detailed->title_ids.contains(resolved_title)) {
+                ApplyCardCompatibility(it.value(), *detailed);
+            }
+        }
+        if (selected && !busy &&
+            (local_title == resolved_title || selected->title_ids.contains(resolved_title))) {
+            if (local_title_auto_selected && resolved_title != local_title && identity.installed) {
+                const auto current_identity = CachedIdentity(local_title);
+                if (!current_identity || !current_identity->installed) {
+                    local_title = resolved_title;
+                    local_title_auto_selected = false;
+                    release_user_selected = false;
+                    const QSignalBlocker block(target_picker);
+                    target_picker->setCurrentIndex(target_picker->findData(local_title));
+                    ReadLocal();
+                }
+            }
+            BuildOffers(true);
+        }
+        ProcessPendingUpdateChecks(resolved_title);
+    }
+
+    void ProcessPendingUpdateChecks(const QString& resolved_title) {
+        if (pending_update_checks.isEmpty()) {
             return;
         }
-        while (!identity_prewarm_queue.isEmpty()) {
-            const auto id = identity_prewarm_queue.takeFirst();
-            if (!identities.contains(id)) {
-                Identity(id);
-                break;
+        QList<PendingUpdateCheck> remaining;
+        QList<PendingUpdateCheck> ready;
+        for (auto& entry : pending_update_checks) {
+            if (entry.target == resolved_title) {
+                ready.append(std::move(entry));
+            } else {
+                remaining.append(std::move(entry));
             }
         }
-        if (!identity_prewarm_queue.isEmpty()) {
-            QTimer::singleShot(0, this, [this, epoch] { PrewarmNextIdentity(epoch); });
+        pending_update_checks = std::move(remaining);
+        if (ready.isEmpty()) {
+            return;
         }
-    }
-
-    GameIdentity Identity(const QString& title_id) {
-        if (title_id.isEmpty()) {
-            return {};
+        for (const auto& entry : ready) {
+            const auto key = entry.target + u'/' + entry.id;
+            update_in_flight.remove(key);
+            update_checked.insert(key);
+            const auto installed = ReadInstalledMods(context.mods_root, entry.target);
+            const auto it = std::ranges::find(installed, entry.id, &InstalledMod::id);
+            if (it != installed.cend()) {
+                const bool update = HasUpdate(entry.mod, entry.target, *it);
+                RecordUpdateCheck(context.mods_root, entry.target, entry.id, it->version, update);
+                update_changed |= it->update_available.value_or(false) != update;
+            }
         }
-        const auto found = identities.constFind(title_id);
-        if (found != identities.cend()) {
-            return found.value();
+        if (update_requests.empty() && update_queue.isEmpty() && pending_update_checks.isEmpty() &&
+            update_changed) {
+            update_changed = false;
+            if (installed_mode->isChecked()) {
+                ShowInstalled();
+            }
         }
-        const auto identity =
-            context.game_identity ? context.game_identity(title_id) : GameIdentity{};
-        identities.insert(title_id, identity);
-        return identity;
     }
 
     QString GameName(const QString& id) const {
@@ -1699,30 +1740,36 @@ private:
         if (title.isEmpty()) {
             game_version_chip->hide();
         } else {
-            const auto identity = Identity(title);
-            if (identity.installed && !identity.display_version.isEmpty()) {
-                const auto version_text = tr("Version %1").arg(identity.display_version);
-                game_version_chip->SetAppearance(version_text, Color::Control(), Color::Text());
-                game_version_chip->setToolTip(
-                    KnownBuild(identity.build_id)
-                        ? tr("Installed game version: %1\nBuild ID: %2")
-                              .arg(identity.display_version, identity.build_id)
-                        : tr("Installed game version: %1").arg(identity.display_version));
-                tip_parts.append(version_text);
-            } else if (identity.installed) {
-                game_version_chip->SetAppearance(tr("Version unknown"), Color::Control(),
-                                                 Color::TextSecondary());
-                game_version_chip->setToolTip(
-                    KnownBuild(identity.build_id)
-                        ? tr("Build ID: %1").arg(identity.build_id)
-                        : tr("Installed game version unknown"));
+            const auto cached = CachedIdentity(title);
+            if (!cached) {
+                game_version_chip->hide();
+                RequestIdentity(title, true);
             } else {
-                game_version_chip->SetAppearance(tr("Not in library"), Color::Control(),
-                                                 Color::TextSecondary());
-                game_version_chip->setToolTip(
-                    tr("Install or add this game to check mod version compatibility."));
+                const auto& identity = *cached;
+                if (identity.installed && !identity.display_version.isEmpty()) {
+                    const auto version_text = tr("Version %1").arg(identity.display_version);
+                    game_version_chip->SetAppearance(version_text, Color::Control(), Color::Text());
+                    game_version_chip->setToolTip(
+                        KnownBuild(identity.build_id)
+                            ? tr("Installed game version: %1\nBuild ID: %2")
+                                  .arg(identity.display_version, identity.build_id)
+                            : tr("Installed game version: %1").arg(identity.display_version));
+                    tip_parts.append(version_text);
+                } else if (identity.installed) {
+                    game_version_chip->SetAppearance(tr("Version unknown"), Color::Control(),
+                                                     Color::TextSecondary());
+                    game_version_chip->setToolTip(
+                        KnownBuild(identity.build_id)
+                            ? tr("Build ID: %1").arg(identity.build_id)
+                            : tr("Installed game version unknown"));
+                } else {
+                    game_version_chip->SetAppearance(tr("Not in library"), Color::Control(),
+                                                     Color::TextSecondary());
+                    game_version_chip->setToolTip(
+                        tr("Install or add this game to check mod version compatibility."));
+                }
+                game_version_chip->show();
             }
-            game_version_chip->show();
         }
         if (!mods.isEmpty()) {
             tip_parts.append(mods);
@@ -1763,13 +1810,13 @@ private:
         if (title == id) {
             return;
         }
-        ++identity_prewarm_epoch;
-        identity_prewarm_queue.clear();
+        identity_resolver.CancelPending();
         title = id;
         backdrop = {};
         update();
         UpdateGamePicker();
         ReloadMods();
+        StartIdentityPrewarm();
     }
 
     void RestoreListPage() {
@@ -1867,10 +1914,6 @@ private:
     }
 
     void ApplyCardCompatibility(ModCard* card, const Mod& mod) {
-        const auto compat = ModCompatibility(
-            mod, title, [this](const QString& target) { return Identity(target); },
-            QString::fromLatin1(Common::g_build_release_tag));
-        card->SetCompatibility(compat, CompatibilityName(compat));
         const auto target_versions = ModTargetGameVersions(mod, title);
         QString tooltip = mod.summary;
         if (!target_versions.isEmpty()) {
@@ -1881,6 +1924,18 @@ private:
             tooltip = tooltip.isEmpty() ? version_line : tooltip + QLatin1Char('\n') + version_line;
         }
         card->setToolTip(tooltip);
+
+        const auto compat = TryModCompatibility(
+            mod, title, [this](const QString& target) { return CachedIdentity(target); },
+            QString::fromLatin1(Common::g_build_release_tag));
+        if (compat) {
+            card->SetCompatibility(*compat, CompatibilityName(*compat));
+            return;
+        }
+        card->SetCompatibility(std::nullopt, {});
+        for (const auto& target : CompatibilityIdentityTargets(mod, title)) {
+            RequestIdentity(target);
+        }
     }
 
     void PauseCardDetails() {
@@ -2264,6 +2319,7 @@ private:
         update_requests.clear();
         update_queue.clear();
         update_in_flight.clear();
+        pending_update_checks.clear();
         update_changed = false;
     }
 
@@ -2285,8 +2341,14 @@ private:
                 std::erase_if(update_requests, [&slot](const QPointer<Request>& entry) {
                     return !entry || entry == *slot;
                 });
-                update_in_flight.remove(key);
                 if (const auto* mod = std::get_if<Mod>(&response)) {
+                    if (!CachedIdentity(target).has_value()) {
+                        pending_update_checks.append({target, id, *mod});
+                        RequestIdentity(target);
+                        CheckInstalledUpdates();
+                        return;
+                    }
+                    update_in_flight.remove(key);
                     update_checked.insert(key);
                     const auto installed = ReadInstalledMods(context.mods_root, target);
                     const auto it = std::ranges::find(installed, id, &InstalledMod::id);
@@ -2295,11 +2357,15 @@ private:
                         RecordUpdateCheck(context.mods_root, target, id, it->version, update);
                         update_changed |= it->update_available.value_or(false) != update;
                     }
-                } else if (const auto code = std::get<Error>(response).code;
-                           code != ErrorCode::Cancelled && code != ErrorCode::Busy) {
-                    update_checked.insert(key);
+                } else {
+                    update_in_flight.remove(key);
+                    if (const auto code = std::get<Error>(response).code;
+                        code != ErrorCode::Cancelled && code != ErrorCode::Busy) {
+                        update_checked.insert(key);
+                    }
                 }
-                if (update_requests.empty() && update_queue.isEmpty() && update_changed) {
+                if (update_requests.empty() && update_queue.isEmpty() &&
+                    pending_update_checks.isEmpty() && update_changed) {
                     update_changed = false;
                     if (installed_mode->isChecked()) {
                         ShowInstalled();
@@ -2348,6 +2414,8 @@ private:
         local.reset();
         local_id.clear();
         local_title.clear();
+        local_title_auto_selected = false;
+        release_user_selected = false;
         name->clear();
         byline->clear();
         source_info_row->hide();
@@ -2424,14 +2492,33 @@ private:
             if (local_title.isEmpty()) {
                 local_title = title;
                 if (local_title.isEmpty()) {
-                    const auto found =
+                    const auto cached_installed =
                         std::ranges::find_if(selected->title_ids, [this](const QString& id) {
-                            return Identity(id).installed;
+                            const auto cached = CachedIdentity(id);
+                            return cached && cached->installed;
                         });
-                    local_title =
-                        found == selected->title_ids.cend() ? selected->title_ids.value(0) : *found;
+                    if (cached_installed != selected->title_ids.cend()) {
+                        local_title = *cached_installed;
+                    } else {
+                        const auto in_library =
+                            std::ranges::find_if(selected->title_ids, [this](const QString& id) {
+                                return std::ranges::find(context.library_games, id,
+                                                         &LibraryGame::title_id) !=
+                                       context.library_games.end();
+                            });
+                        local_title = in_library != selected->title_ids.cend()
+                                          ? *in_library
+                                          : selected->title_ids.value(0);
+                        local_title_auto_selected = true;
+                    }
                 }
             }
+            for (const auto& id : selected->title_ids) {
+                if (id != local_title) {
+                    RequestIdentity(id);
+                }
+            }
+            RequestIdentity(local_title, true);
             {
                 const QSignalBlocker block(target_picker);
                 target_picker->clear();
@@ -2570,7 +2657,11 @@ private:
     };
 
     OfferSet OffersFor(const Mod& mod, const QString& target) {
-        const auto identity = mod.title_ids.contains(target) ? Identity(target) : GameIdentity{};
+        const auto cached_identity =
+            mod.title_ids.contains(target) ? CachedIdentity(target)
+                                           : std::optional<GameIdentity>{GameIdentity{}};
+        const bool identity_pending = !cached_identity.has_value();
+        const auto identity = cached_identity.value_or(GameIdentity{});
         OfferSet set;
         auto& offers = set.offers;
         int first_match = -1;
@@ -2598,7 +2689,10 @@ private:
                                          : QStringLiteral("%1…%2").arg(build.id.left(12),
                                                                       build.id.right(8));
                 offers.append({build, version, match, build.download.has_value(),
-                               tr("%1 · %2").arg(display, CompatibilityName(match)), build.id});
+                               tr("%1 · %2")
+                                   .arg(display, identity_pending ? tr("Checking…")
+                                                                  : CompatibilityName(match)),
+                               build.id});
                 const auto index = static_cast<int>(offers.size()) - 1;
                 if (first_match < 0 && match == Compatibility::Match && build.download) {
                     first_match = index;
@@ -2633,7 +2727,9 @@ private:
                 const auto match = MatchVersion(target, identity, version, running_build);
                 offers.append({version, version.id, match, true,
                                tr("%1 · %2 · %3")
-                                   .arg(version.id, version.game_version, CompatibilityName(match)),
+                                   .arg(version.id, version.game_version,
+                                        identity_pending ? tr("Checking…")
+                                                         : CompatibilityName(match)),
                                {}});
                 if (first_match < 0 && match == Compatibility::Match) {
                     first_match = static_cast<int>(offers.size()) - 1;
@@ -2644,8 +2740,9 @@ private:
         return set;
     }
 
-    void BuildOffers() {
+    void BuildOffers(bool preserve_selection = false) {
         failed_offer = nullptr;
+        const int previous_index = release->currentIndex();
         const QSignalBlocker block(release);
         auto set = OffersFor(*selected, local_title);
         offer_list = std::move(set.offers);
@@ -2656,10 +2753,17 @@ private:
                 release->setItemData(release->count() - 1, offer.tooltip, Qt::ToolTipRole);
             }
         }
-        release->setCurrentIndex(set.preferred);
+        const int chosen_index =
+            preserve_selection && release_user_selected && previous_index >= 0 &&
+                    previous_index < release->count()
+                ? previous_index
+                : set.preferred;
+        release->setCurrentIndex(chosen_index);
         release->setVisible(release->count() > 1);
         UpdateOffer();
-        RecordLocalUpdate();
+        if (CachedIdentity(local_title).has_value()) {
+            RecordLocalUpdate();
+        }
     }
 
     void RecordLocalUpdate() {
@@ -2708,8 +2812,9 @@ private:
     }
 
     bool CanInstall(const Mod& mod, const QString& target, const Offer& offer) {
-        if (mod.demo || !mod.title_ids.contains(target) || !offer.supported ||
-            !Identity(target).installed || offer.compatibility == Compatibility::Mismatch) {
+        const auto identity = CachedIdentity(target);
+        if (mod.demo || !mod.title_ids.contains(target) || !offer.supported || !identity ||
+            !identity->installed || offer.compatibility == Compatibility::Mismatch) {
             return false;
         }
         if (const auto* file = std::get_if<ExternalFile>(&offer.file)) {
@@ -2726,8 +2831,11 @@ private:
         if (!selected) {
             return;
         }
-        const auto identity =
-            selected->title_ids.contains(local_title) ? Identity(local_title) : GameIdentity{};
+        const auto cached_identity =
+            selected->title_ids.contains(local_title) ? CachedIdentity(local_title)
+                                                      : std::optional<GameIdentity>{GameIdentity{}};
+        const bool identity_pending = !cached_identity.has_value();
+        const auto identity = cached_identity.value_or(GameIdentity{});
         const auto* offer = CurrentOffer();
         const auto unknown = tr("Unknown");
         const auto short_build = [](const QString& build) {
@@ -2796,19 +2904,26 @@ private:
         }
         if (version || selected->github) {
             add_row(tr("Installed version"),
-                    identity.display_version.isEmpty()
+                    identity_pending ? tr("Checking…")
+                    : identity.display_version.isEmpty()
                         ? (identity.installed ? unknown : tr("Not in your library"))
                         : identity.display_version);
             add_row(tr("Installed build ID"),
-                    KnownBuild(identity.build_id) ? short_build(identity.build_id) : unknown,
-                    KnownBuild(identity.build_id) ? identity.build_id : QString{});
+                    identity_pending              ? tr("Checking…")
+                    : KnownBuild(identity.build_id) ? short_build(identity.build_id)
+                                                    : unknown,
+                    !identity_pending && KnownBuild(identity.build_id) ? identity.build_id
+                                                                       : QString{});
             add_row(tr("Running Lichii"),
                     Common::g_build_release_tag[0]
                         ? QString::fromLatin1(Common::g_build_release_tag)
                         : tr("Release number unavailable"));
         }
+        const bool compatibility_pending = identity_pending && (version || selected->github);
         add_row(tr("Compatibility"),
-                unverified_file ? tr("Not verified by the catalog") : CompatibilityName(match));
+                unverified_file         ? tr("Not verified by the catalog")
+                : compatibility_pending ? tr("Checking…")
+                                        : CompatibilityName(match));
         installed_row = rows;
         add_row(tr("Installed"), {});
         for (size_t i = rows; i < info_rows.size(); ++i) {
@@ -2816,7 +2931,7 @@ private:
             info_rows[i].second->hide();
         }
         verification->setText(CompatibilityName(match));
-        const bool show_state = offer || selected->github.has_value();
+        const bool show_state = (offer || selected->github.has_value()) && !compatibility_pending;
         verification->setVisible(show_state);
         verification_icon->setVisible(show_state);
         const auto color = match == Compatibility::Match      ? Color::Success()
@@ -2892,7 +3007,9 @@ private:
             } else if (!offer->supported) {
                 hint->setText(tr("The Mod Store installs ZIP, RAR and 7z archives up to 2 GiB. "
                                  "Choose another file."));
-            } else if (!Identity(local_title).installed) {
+            } else if (const auto identity = CachedIdentity(local_title); !identity) {
+                hint->setText(tr("Checking installed game version…"));
+            } else if (!identity->installed) {
                 hint->setText(tr("Add this game to your library to install its mods."));
             } else if (!CanInstall(*offer)) {
                 hint->setText(tr("The installed game or Lichii build could not be verified."));
@@ -3349,6 +3466,7 @@ private:
     int card_columns = CardColumns;
     DialogContext context;
     Client client;
+    AsyncIdentityResolver identity_resolver;
     QTimer debounce;
     QList<Game> games;
     QList<Game> incoming_games;
@@ -3364,9 +3482,12 @@ private:
     QHash<QString, quint64> detail_generations;
     QHash<QString, int> detail_retries;
     quint64 detail_serial{};
-    QHash<QString, GameIdentity> identities;
-    QList<QString> identity_prewarm_queue;
-    int identity_prewarm_epoch{};
+    struct PendingUpdateCheck {
+        QString target;
+        QString id;
+        Mod mod;
+    };
+    QList<PendingUpdateCheck> pending_update_checks;
     QList<Offer> offer_list;
     QList<std::pair<QString, QString>> update_queue;
     QSet<QString> update_checked;
@@ -3374,6 +3495,8 @@ private:
     std::vector<QPointer<Request>> update_requests;
     int update_epoch{};
     bool update_changed{};
+    bool local_title_auto_selected{};
+    bool release_user_selected{};
     ModFilter list_filter{};
     std::optional<int> next;
     std::optional<Mod> selected;
