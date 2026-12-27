@@ -23,6 +23,7 @@ public:
     VirtualDir GetSDMCContentDirectory() const;
 
     RegisteredCache* GetSDMCContents() const;
+    std::shared_ptr<RegisteredCache> GetSDMCContentsShared() const;
     PlaceholderCache* GetSDMCPlaceholder() const;
 
     VirtualDir GetImageDirectory() const;
@@ -34,7 +35,7 @@ private:
     VirtualDir sd_dir;
     VirtualDir sd_mod_dir;
 
-    std::unique_ptr<RegisteredCache> contents;
+    std::shared_ptr<RegisteredCache> contents;
     std::unique_ptr<PlaceholderCache> placeholder;
 };
 

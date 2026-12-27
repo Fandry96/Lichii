@@ -15,9 +15,9 @@ constexpr u64 NAND_TOTAL_SIZE = 0x747C00000; // 29820 MiB
 BISFactory::BISFactory(VirtualDir nand_root_, VirtualDir load_root_, VirtualDir dump_root_)
     : nand_root(std::move(nand_root_)), load_root(std::move(load_root_)),
       dump_root(std::move(dump_root_)),
-      sysnand_cache(std::make_unique<RegisteredCache>(
+      sysnand_cache(std::make_shared<RegisteredCache>(
           GetOrCreateDirectoryRelative(nand_root, "/system/Contents/registered"))),
-      usrnand_cache(std::make_unique<RegisteredCache>(
+      usrnand_cache(std::make_shared<RegisteredCache>(
           GetOrCreateDirectoryRelative(nand_root, "/user/Contents/registered"))),
       sysnand_placeholder(std::make_unique<PlaceholderCache>(
           GetOrCreateDirectoryRelative(nand_root, "/system/Contents/placehld"))),
@@ -40,6 +40,14 @@ RegisteredCache* BISFactory::GetSystemNANDContents() const {
 
 RegisteredCache* BISFactory::GetUserNANDContents() const {
     return usrnand_cache.get();
+}
+
+std::shared_ptr<RegisteredCache> BISFactory::GetSystemNANDContentsShared() const {
+    return sysnand_cache;
+}
+
+std::shared_ptr<RegisteredCache> BISFactory::GetUserNANDContentsShared() const {
+    return usrnand_cache;
 }
 
 PlaceholderCache* BISFactory::GetSystemNANDPlaceholder() const {

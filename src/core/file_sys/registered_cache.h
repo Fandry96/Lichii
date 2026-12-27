@@ -6,6 +6,7 @@
 #pragma once
 
 #include <array>
+#include <cstddef>
 #include <functional>
 #include <map>
 #include <memory>
@@ -251,13 +252,16 @@ enum class ContentProviderUnionSlot {
 // Combines multiple ContentProvider(s) (i.e. SysNAND, UserNAND, SDMC) into one interface.
 class ContentProviderUnion : public ContentProvider {
 public:
+    ContentProviderUnion();
     ~ContentProviderUnion() override;
 
     const ContentProviderUnion* AsUnion() const override {
         return this;
     }
 
+    void SetSlot(ContentProviderUnionSlot slot, std::shared_ptr<ContentProvider> provider);
     void SetSlot(ContentProviderUnionSlot slot, ContentProvider* provider);
+    void SetSlot(ContentProviderUnionSlot slot, std::nullptr_t);
     void Refresh() override;
     bool HasEntry(u64 title_id, ContentRecordType type) const override;
     std::optional<u32> GetEntryVersion(u64 title_id) const override;
@@ -268,8 +272,9 @@ public:
         std::optional<TitleType> title_type, std::optional<ContentRecordType> record_type,
         std::optional<u64> title_id) const override;
 
-    const ExternalContentProvider* GetExternalProvider() const;
-    [[nodiscard]] const ContentProvider* GetSlotProvider(ContentProviderUnionSlot slot) const;
+    std::shared_ptr<const ExternalContentProvider> GetExternalProvider() const;
+    [[nodiscard]] std::shared_ptr<const ContentProvider> GetSlotProvider(
+        ContentProviderUnionSlot slot) const;
 
     std::vector<std::pair<ContentProviderUnionSlot, ContentProviderEntry>> ListEntriesFilterOrigin(
         std::optional<ContentProviderUnionSlot> origin = {},
@@ -279,7 +284,8 @@ public:
     std::optional<ContentProviderUnionSlot> GetSlotForEntry(u64 title_id, ContentRecordType type) const;
 private:
     mutable std::shared_mutex mutex;
-    std::array<ContentProvider*, size_t(ContentProviderUnionSlot::Count)> providers{};
+    std::array<std::shared_ptr<ContentProvider>, size_t(ContentProviderUnionSlot::Count)>
+        providers{};
 };
 
 class ManualContentProvider : public ContentProvider {

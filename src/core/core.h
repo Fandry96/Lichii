@@ -437,6 +437,9 @@ public:
     [[nodiscard]] const Service::FileSystem::FileSystemController& GetFileSystemController() const;
 
     void RegisterContentProvider(FileSys::ContentProviderUnionSlot slot, FileSys::ContentProvider* provider);
+    void RegisterContentProvider(FileSys::ContentProviderUnionSlot slot,
+                                 std::shared_ptr<FileSys::ContentProvider> provider);
+    void RegisterContentProvider(FileSys::ContentProviderUnionSlot slot, std::nullptr_t);
 
     [[nodiscard]] const Reporter& GetReporter() const;
 

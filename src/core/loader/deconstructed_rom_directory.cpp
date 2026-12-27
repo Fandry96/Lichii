@@ -761,10 +761,10 @@ AppLoader_DeconstructedRomDirectory::LoadResult AppLoader_DeconstructedRomDirect
             std::make_shared<FileSys::RomFSFactory>(*this, system.GetContentProvider(),
                                                     system.GetFileSystemController()));
         // The frontend owns this provider, as for a NUP.
-        if (const auto* slot = system.GetContentProviderUnion().GetSlotProvider(
+        if (const auto slot = system.GetContentProviderUnion().GetSlotProvider(
                 FileSys::ContentProviderUnionSlot::FrontendManual)) {
             RegisterContent(*const_cast<FileSys::ManualContentProvider*>(
-                static_cast<const FileSys::ManualContentProvider*>(slot)));
+                static_cast<const FileSys::ManualContentProvider*>(slot.get())));
         }
     }
 

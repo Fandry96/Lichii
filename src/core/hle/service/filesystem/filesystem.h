@@ -169,7 +169,7 @@ private:
     std::unique_ptr<FileSys::SDMCFactory> sdmc_factory;
     std::unique_ptr<FileSys::BISFactory> bis_factory;
 
-    std::unique_ptr<FileSys::ExternalContentProvider> external_provider;
+    std::shared_ptr<FileSys::ExternalContentProvider> external_provider;
 
     std::unique_ptr<FileSys::XCI> gamecard;
     std::unique_ptr<FileSys::RegisteredCache> gamecard_registered;

@@ -42,6 +42,8 @@ public:
 
     RegisteredCache* GetSystemNANDContents() const;
     RegisteredCache* GetUserNANDContents() const;
+    std::shared_ptr<RegisteredCache> GetSystemNANDContentsShared() const;
+    std::shared_ptr<RegisteredCache> GetUserNANDContentsShared() const;
 
     PlaceholderCache* GetSystemNANDPlaceholder() const;
     PlaceholderCache* GetUserNANDPlaceholder() const;
@@ -67,8 +69,8 @@ private:
     VirtualDir load_root;
     VirtualDir dump_root;
 
-    std::unique_ptr<RegisteredCache> sysnand_cache;
-    std::unique_ptr<RegisteredCache> usrnand_cache;
+    std::shared_ptr<RegisteredCache> sysnand_cache;
+    std::shared_ptr<RegisteredCache> usrnand_cache;
 
     std::unique_ptr<PlaceholderCache> sysnand_placeholder;
     std::unique_ptr<PlaceholderCache> usrnand_placeholder;

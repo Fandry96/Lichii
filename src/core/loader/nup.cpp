@@ -328,10 +328,10 @@ AppLoader::LoadResult AppLoader_NUP::Load(Kernel::KProcess& process, Core::Syste
 
     // The frontend owns this provider, as for NX archives; aoc lists its add-ons and fsp opens
     // them from it.
-    if (const auto* slot = system.GetContentProviderUnion().GetSlotProvider(
+    if (const auto slot = system.GetContentProviderUnion().GetSlotProvider(
             FileSys::ContentProviderUnionSlot::FrontendManual)) {
         RegisterContent(*const_cast<FileSys::ManualContentProvider*>(
-            static_cast<const FileSys::ManualContentProvider*>(slot)));
+            static_cast<const FileSys::ManualContentProvider*>(slot.get())));
     }
 
     is_loaded = true;

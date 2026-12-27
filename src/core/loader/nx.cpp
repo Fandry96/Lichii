@@ -845,10 +845,10 @@ bool AppLoader_NX::RegisterContent(FileSys::ManualContentProvider& provider) con
 // The frontend owns this provider; the game list fills it the same way. Adding an entry again
 // replaces it, so the build ID read before Load sees the same update.
 void AppLoader_NX::RegisterFrontendContent(Core::System& system) const {
-    if (const auto* slot = system.GetContentProviderUnion().GetSlotProvider(
+    if (const auto slot = system.GetContentProviderUnion().GetSlotProvider(
             FileSys::ContentProviderUnionSlot::FrontendManual)) {
         RegisterContent(*const_cast<FileSys::ManualContentProvider*>(
-            static_cast<const FileSys::ManualContentProvider*>(slot)));
+            static_cast<const FileSys::ManualContentProvider*>(slot.get())));
     }
 }
 
@@ -924,10 +924,10 @@ ResultStatus AppLoader_NX::ReadPatchedRomFS(FileSys::VirtualFile& out_file) {
     }
     // The updates of the archive are found through the frontend provider, as when it runs.
     auto& system = *impl->system;
-    if (const auto* slot = system.GetContentProviderUnion().GetSlotProvider(
+    if (const auto slot = system.GetContentProviderUnion().GetSlotProvider(
             FileSys::ContentProviderUnionSlot::FrontendManual)) {
         RegisterContent(*const_cast<FileSys::ManualContentProvider*>(
-            static_cast<const FileSys::ManualContentProvider*>(slot)));
+            static_cast<const FileSys::ManualContentProvider*>(slot.get())));
     }
     const FileSys::PatchManager pm{impl->program_id, system.GetFileSystemController(),
                                    system.GetContentProvider()};

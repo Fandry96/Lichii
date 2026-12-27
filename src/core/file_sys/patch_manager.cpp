@@ -1325,7 +1325,7 @@ std::vector<std::string> PatchManager::GetDisabledAddons() const {
 }
 
 struct PatchManager::SelectedUpdate {
-    const ContentProvider* provider{};
+    std::shared_ptr<const ContentProvider> provider{};
     u64 title_id{};
     std::optional<ExternalUpdateEntry> entry;
 
@@ -1348,16 +1348,18 @@ std::optional<PatchManager::SelectedUpdate> PatchManager::SelectUpdate(
     const auto* content_union = content_provider.AsUnion();
     if (!content_union) {
         if (content_provider.HasEntry(update_tid, ContentRecordType::Program)) {
-            return SelectedUpdate{&content_provider, update_tid, std::nullopt};
+            return SelectedUpdate{
+                std::shared_ptr<const ContentProvider>{std::shared_ptr<void>{}, &content_provider},
+                update_tid, std::nullopt};
         }
         return std::nullopt;
     }
 
     std::vector<ExternalUpdateEntry> versions;
-    if (const auto* external = content_union->GetExternalProvider()) {
+    if (const auto external = content_union->GetExternalProvider()) {
         versions = external->ListUpdateVersions(update_tid);
     }
-    const auto* manual = static_cast<const ManualContentProvider*>(
+    const auto manual = std::static_pointer_cast<const ManualContentProvider>(
         content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
     if (versions.empty() && manual) {
         versions = manual->ListUpdateVersions(update_tid);
@@ -1371,11 +1373,11 @@ std::optional<PatchManager::SelectedUpdate> PatchManager::SelectUpdate(
 
     for (auto slot : {ContentProviderUnionSlot::SysNAND, ContentProviderUnionSlot::UserNAND,
                       ContentProviderUnionSlot::SDMC}) {
-        const auto* provider = content_union->GetSlotProvider(slot);
+        auto provider = content_union->GetSlotProvider(slot);
         const auto name = slot == ContentProviderUnionSlot::SDMC ? "Update (SDMC)" : "Update (NAND)";
         if (provider && std::ranges::find(disabled, name) == disabled.end() &&
             provider->HasEntry(update_tid, ContentRecordType::Program)) {
-            return SelectedUpdate{provider, update_tid, std::nullopt};
+            return SelectedUpdate{std::move(provider), update_tid, std::nullopt};
         }
     }
     // Old frontend scans may have registered an update without a CNMT version.
@@ -2022,7 +2024,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw, UpdateView u
 
     if (content_union) {
         // First, check ExternalContentProvider for updates
-        const auto* external_provider = content_union->GetExternalProvider();
+        const auto external_provider = content_union->GetExternalProvider();
         if (external_provider) {
             const auto update_versions = external_provider->ListUpdateVersions(update_tid);
 
@@ -2047,7 +2049,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw, UpdateView u
             }
         }
 
-        const auto* manual_provider = static_cast<const ManualContentProvider*>(
+        const auto manual_provider = std::static_pointer_cast<const ManualContentProvider>(
             content_union->GetSlotProvider(ContentProviderUnionSlot::FrontendManual));
         if (manual_provider && external_update_patches.empty()) {
             const auto manual_update_versions = manual_provider->ListUpdateVersions(update_tid);
@@ -2127,8 +2129,8 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw, UpdateView u
 
             std::string version_str;
             u32 numeric_ver = 0;
-            const auto* slot_provider = content_union->GetSlotProvider(slot);
-            version_str = GetUpdateVersionStringFromSlot(slot_provider, update_tid);
+            const auto slot_provider = content_union->GetSlotProvider(slot);
+            version_str = GetUpdateVersionStringFromSlot(slot_provider.get(), update_tid);
 
             if (slot_provider != nullptr) {
                 const auto slot_ver = slot_provider->GetEntryVersion(update_tid);
@@ -2341,7 +2343,7 @@ std::vector<Patch> PatchManager::GetPatches(VirtualFile update_raw, UpdateView u
             continue;
         }
 
-        const auto* slot_provider = content_union->GetSlotProvider(slot);
+        const auto slot_provider = content_union->GetSlotProvider(slot);
         if (slot_provider == nullptr) {
             continue;
         }

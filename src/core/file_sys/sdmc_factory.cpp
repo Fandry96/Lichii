@@ -15,7 +15,7 @@ namespace FileSys {
 
 SDMCFactory::SDMCFactory(VirtualDir sd_dir_, VirtualDir sd_mod_dir_)
     : sd_dir(std::move(sd_dir_)), sd_mod_dir(std::move(sd_mod_dir_)),
-      contents(std::make_unique<RegisteredCache>(
+      contents(std::make_shared<RegisteredCache>(
           GetOrCreateDirectoryRelative(sd_dir, "/Nintendo/Contents/registered"),
           [](const VirtualFile& file, const NcaID& id) {
               return NAX{file, id}.GetDecrypted();
@@ -46,6 +46,10 @@ VirtualDir SDMCFactory::GetSDMCContentDirectory() const {
 
 RegisteredCache* SDMCFactory::GetSDMCContents() const {
     return contents.get();
+}
+
+std::shared_ptr<RegisteredCache> SDMCFactory::GetSDMCContentsShared() const {
+    return contents;
 }
 
 PlaceholderCache* SDMCFactory::GetSDMCPlaceholder() const {

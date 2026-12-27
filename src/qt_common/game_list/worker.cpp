@@ -421,7 +421,7 @@ QMap<quint64, QByteArray> InstalledDependencies(const FileSys::ContentProviderUn
     };
     for (const auto slot : {ContentProviderUnionSlot::UserNAND, ContentProviderUnionSlot::SDMC,
                             ContentProviderUnionSlot::External}) {
-        const auto* provider = content.GetSlotProvider(slot);
+        const auto provider = content.GetSlotProvider(slot);
         if (!provider || stop_requested) {
             continue;
         }
@@ -443,8 +443,9 @@ QMap<quint64, QByteArray> InstalledDependencies(const FileSys::ContentProviderUn
                 if (title_type == TitleType::Update && slot == ContentProviderUnionSlot::External &&
                     previous_update != entry.title_id) {
                     previous_update = entry.title_id;
-                    const auto versions = content.GetExternalProvider()->ListUpdateVersions(
-                        entry.title_id);
+                    const auto versions =
+                        std::static_pointer_cast<const ExternalContentProvider>(provider)
+                            ->ListUpdateVersions(entry.title_id);
                     for (const auto& version : versions) {
                         out << version.version << QString::fromStdString(version.version_string);
                         for (const auto& file : version.files) {
@@ -698,7 +699,7 @@ QList<Scan::Row> GameListWorker::ScanInstalledTitles(GameListItemType type) {
                       : type == GameListItemType::UserNandDir ? ContentProviderUnionSlot::UserNAND
                                                              : ContentProviderUnionSlot::SysNAND;
     const auto& content = system.GetContentProviderUnion();
-    const auto* installed = content.GetSlotProvider(slot);
+    const auto installed = content.GetSlotProvider(slot);
     if (!installed) {
         return {};
     }

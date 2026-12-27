@@ -49,6 +49,9 @@ TEST_CASE("ContentProvider: concurrent ManualContentProvider, ExternalContentPro
     FileSys::ContentProviderUnion provider_union;
     provider_union.SetSlot(FileSys::ContentProviderUnionSlot::FrontendManual, &manual);
     provider_union.SetSlot(FileSys::ContentProviderUnionSlot::External, &external);
+    CHECK(provider_union.GetSlotProvider(FileSys::ContentProviderUnionSlot::FrontendManual).get() ==
+          &manual);
+    CHECK(provider_union.GetExternalProvider().get() == &external);
 
     constexpr u64 kBaseTitle = 0x01007EF00011E000ULL;
     const auto dummy_file = MakeVectorFile("program.nca", "nca_bytes");
@@ -61,7 +64,7 @@ TEST_CASE("ContentProvider: concurrent ManualContentProvider, ExternalContentPro
     std::atomic<u64> reader_ops{0};
 
     auto reader_fn = [&] {
-        readers_ready.fetch_add(1, std::memory_order_release);
+        bool signaled = false;
         while (!stop.load(std::memory_order_acquire)) {
             (void)provider_union.HasEntry(kBaseTitle, FileSys::ContentRecordType::Program);
             (void)provider_union.GetEntryRaw(kBaseTitle, FileSys::ContentRecordType::Program);
@@ -82,6 +85,10 @@ TEST_CASE("ContentProvider: concurrent ManualContentProvider, ExternalContentPro
             (void)external.GetEntryVersion(kBaseTitle);
             (void)external.ListEntriesFilter(std::nullopt, std::nullopt, std::nullopt);
             reader_ops.fetch_add(1, std::memory_order_relaxed);
+            if (!signaled) {
+                signaled = true;
+                readers_ready.fetch_add(1, std::memory_order_release);
+            }
         }
     };
 
@@ -184,8 +191,9 @@ TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactor
     // BIS/SDMC/External factories must never dereference a destroyed RegisteredCache.
     std::atomic<bool> stop{false};
     std::atomic<bool> reader_started{false};
+    std::atomic<u64> union_reader_ops{0};
     std::thread union_reader{[&] {
-        reader_started.store(true, std::memory_order_release);
+        bool signaled = false;
         while (!stop.load(std::memory_order_acquire)) {
             (void)system.GetContentProvider().ListEntriesFilter(std::nullopt, std::nullopt,
                                                                 std::nullopt);
@@ -193,6 +201,18 @@ TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactor
                                                        FileSys::ContentRecordType::Program);
             if (const auto* as_union = system.GetContentProvider().AsUnion()) {
                 (void)as_union->GetSlotForEntry(kTitleId, FileSys::ContentRecordType::Program);
+                if (const auto sdmc =
+                        as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SDMC)) {
+                    (void)sdmc->ListEntriesFilter(std::nullopt, std::nullopt, std::nullopt);
+                }
+                if (const auto ext = as_union->GetExternalProvider()) {
+                    (void)ext->ListUpdateVersions(FileSys::GetUpdateTitleID(kTitleId));
+                }
+            }
+            union_reader_ops.fetch_add(1, std::memory_order_relaxed);
+            if (!signaled) {
+                signaled = true;
+                reader_started.store(true, std::memory_order_release);
             }
         }
     }};
@@ -204,4 +224,118 @@ TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactor
     }
     stop.store(true, std::memory_order_release);
     union_reader.join();
+
+    CHECK(union_reader_ops.load(std::memory_order_relaxed) > 0);
+}
+
+TEST_CASE("ContentProviderUnion::GetSlotProvider and GetExternalProvider extend provider lifetime "
+          "across CreateFactories overwrite",
+          "[core][file_sys]") {
+    ScopedSystemTestContext env;
+    const auto prev_load = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir);
+    const auto prev_dump = Common::FS::GetEdenPath(Common::FS::EdenPath::DumpDir);
+    const auto prev_ext_dirs = Settings::values.external_content_dirs;
+
+    SCOPE_EXIT {
+        Common::FS::SetEdenPath(Common::FS::EdenPath::LoadDir, prev_load);
+        Common::FS::SetEdenPath(Common::FS::EdenPath::DumpDir, prev_dump);
+        Settings::values.external_content_dirs = prev_ext_dirs;
+    };
+
+    const auto load_root = env.Directory() / "load_lifetime";
+    const auto dump_root = env.Directory() / "dump_lifetime";
+    std::filesystem::create_directories(load_root);
+    std::filesystem::create_directories(dump_root);
+    Common::FS::SetEdenPath(Common::FS::EdenPath::LoadDir, load_root);
+    Common::FS::SetEdenPath(Common::FS::EdenPath::DumpDir, dump_root);
+    Settings::values.external_content_dirs.clear();
+
+    Core::System system;
+    auto vfs = std::make_shared<FileSys::RealVfsFilesystem>();
+    auto& fs_controller = system.GetFileSystemController();
+    fs_controller.CreateFactories(*vfs, false);
+
+    const auto* as_union = system.GetContentProvider().AsUnion();
+    REQUIRE(as_union != nullptr);
+
+    constexpr u64 kTitleId = 0x01007EF00011E000ULL;
+    std::atomic<bool> handles_acquired{false};
+    std::atomic<bool> factories_overwritten{false};
+
+    const FileSys::ContentProvider* old_sysnand_ptr = nullptr;
+    const FileSys::ContentProvider* old_usrnand_ptr = nullptr;
+    const FileSys::ContentProvider* old_sdmc_ptr = nullptr;
+    const FileSys::ExternalContentProvider* old_external_ptr = nullptr;
+
+    long sysnand_refs_after_overwrite = 0;
+    long usrnand_refs_after_overwrite = 0;
+    long sdmc_refs_after_overwrite = 0;
+    long external_refs_after_overwrite = 0;
+    bool post_overwrite_queries_ran = false;
+
+    std::thread reader{[&] {
+        const auto sysnand =
+            as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SysNAND);
+        const auto usrnand =
+            as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::UserNAND);
+        const auto sdmc = as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SDMC);
+        const auto external_slot =
+            as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::External);
+        const auto external = as_union->GetExternalProvider();
+
+        old_sysnand_ptr = sysnand.get();
+        old_usrnand_ptr = usrnand.get();
+        old_sdmc_ptr = sdmc.get();
+        old_external_ptr = external.get();
+
+        handles_acquired.store(true, std::memory_order_release);
+        while (!factories_overwritten.load(std::memory_order_acquire)) {
+            std::this_thread::yield();
+        }
+
+        sysnand_refs_after_overwrite = sysnand.use_count();
+        usrnand_refs_after_overwrite = usrnand.use_count();
+        sdmc_refs_after_overwrite = sdmc.use_count();
+        external_refs_after_overwrite = external.use_count();
+
+        if (sysnand && usrnand && sdmc && external_slot && external &&
+            external_slot.get() == external.get()) {
+            (void)sysnand->ListEntriesFilter(std::nullopt, std::nullopt, std::nullopt);
+            (void)usrnand->HasEntry(kTitleId, FileSys::ContentRecordType::Program);
+            (void)sdmc->GetEntryUnparsed(kTitleId, FileSys::ContentRecordType::Program);
+            (void)external->ListEntriesFilter(std::nullopt, std::nullopt, std::nullopt);
+            (void)external->ListUpdateVersions(FileSys::GetUpdateTitleID(kTitleId));
+            post_overwrite_queries_ran = true;
+        }
+    }};
+
+    while (!handles_acquired.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+
+    REQUIRE(old_sysnand_ptr != nullptr);
+    REQUIRE(old_usrnand_ptr != nullptr);
+    REQUIRE(old_sdmc_ptr != nullptr);
+    REQUIRE(old_external_ptr != nullptr);
+
+    // Overwrite all factory-owned providers while the reader still holds the old handles.
+    fs_controller.CreateFactories(*vfs, true);
+    fs_controller.CreateFactories(*vfs, true);
+
+    CHECK(as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SysNAND).get() !=
+          old_sysnand_ptr);
+    CHECK(as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::UserNAND).get() !=
+          old_usrnand_ptr);
+    CHECK(as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SDMC).get() !=
+          old_sdmc_ptr);
+    CHECK(as_union->GetExternalProvider().get() != old_external_ptr);
+
+    factories_overwritten.store(true, std::memory_order_release);
+    reader.join();
+
+    CHECK(post_overwrite_queries_ran);
+    CHECK(sysnand_refs_after_overwrite == 1);
+    CHECK(usrnand_refs_after_overwrite == 1);
+    CHECK(sdmc_refs_after_overwrite == 1);
+    CHECK(external_refs_after_overwrite == 2);
 }

@@ -749,16 +749,16 @@ void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool ove
         bis_factory = std::make_unique<FileSys::BISFactory>(
             nand_directory, std::move(load_directory), std::move(dump_directory));
         system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::SysNAND,
-                                       bis_factory->GetSystemNANDContents());
+                                       bis_factory->GetSystemNANDContentsShared());
         system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::UserNAND,
-                                       bis_factory->GetUserNANDContents());
+                                       bis_factory->GetUserNANDContentsShared());
     }
 
     if (sdmc_factory == nullptr) {
         sdmc_factory = std::make_unique<FileSys::SDMCFactory>(std::move(sd_directory),
                                                               std::move(sd_load_directory));
         system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::SDMC,
-                                       sdmc_factory->GetSDMCContents());
+                                       sdmc_factory->GetSDMCContentsShared());
     }
 
     if (external_provider == nullptr) {
@@ -783,10 +783,10 @@ void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool ove
         LOG_DEBUG(Service_FS, "Creating ExternalContentProvider with {} opened directories",
                   external_dirs.size());
 
-        external_provider = std::make_unique<FileSys::ExternalContentProvider>(
+        external_provider = std::make_shared<FileSys::ExternalContentProvider>(
             std::move(external_dirs));
         system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::External,
-                                       external_provider.get());
+                                       external_provider);
 
         LOG_DEBUG(Service_FS, "ExternalContentProvider registered to content provider union");
     }

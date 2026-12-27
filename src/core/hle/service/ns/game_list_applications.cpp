@@ -15,8 +15,8 @@ namespace Service::NS {
 
 namespace {
 
-const FileSys::ManualContentProvider* GameListProvider(Core::System& system) {
-    return static_cast<const FileSys::ManualContentProvider*>(
+std::shared_ptr<const FileSys::ManualContentProvider> GameListProvider(Core::System& system) {
+    return std::static_pointer_cast<const FileSys::ManualContentProvider>(
         system.GetContentProviderUnion().GetSlotProvider(
             FileSys::ContentProviderUnionSlot::FrontendManual));
 }
@@ -24,7 +24,7 @@ const FileSys::ManualContentProvider* GameListProvider(Core::System& system) {
 } // namespace
 
 std::optional<std::string> GetGameListApplicationPath(Core::System& system, u64 application_id) {
-    const auto* const provider = GameListProvider(system);
+    const auto provider = GameListProvider(system);
     return provider != nullptr ? provider->GetApplicationPath(application_id) : std::nullopt;
 }
 
@@ -51,7 +51,7 @@ std::unique_ptr<Loader::AppLoader> OpenGameListApplication(Core::System& system,
 }
 
 std::vector<u64> ListGameListApplications(Core::System& system) {
-    const auto* const provider = GameListProvider(system);
+    const auto provider = GameListProvider(system);
     return provider != nullptr ? provider->ListApplicationFiles() : std::vector<u64>{};
 }
 
@@ -68,7 +68,7 @@ FileSys::PatchManager::Metadata GetApplicationControlMetadata(Core::System& syst
         return metadata;
     }
 
-    const auto* const provider = GameListProvider(system);
+    const auto provider = GameListProvider(system);
     if (provider == nullptr) {
         return metadata;
     }

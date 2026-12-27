@@ -1466,6 +1466,15 @@ void System::RegisterContentProvider(FileSys::ContentProviderUnionSlot slot,
     impl->content_provider->SetSlot(slot, provider);
 }
 
+void System::RegisterContentProvider(FileSys::ContentProviderUnionSlot slot,
+                                     std::shared_ptr<FileSys::ContentProvider> provider) {
+    impl->content_provider->SetSlot(slot, std::move(provider));
+}
+
+void System::RegisterContentProvider(FileSys::ContentProviderUnionSlot slot, std::nullptr_t) {
+    impl->content_provider->SetSlot(slot, nullptr);
+}
+
 const Reporter& System::GetReporter() const {
     return impl->reporter;
 }
