@@ -197,6 +197,20 @@ inline bool DeleteModSet(std::vector<ModSet>& sets, std::string_view name) {
     return out;
 }
 
+[[nodiscard]] inline bool IsUpdateAddonKey(std::string_view key) {
+    return key == "Update" || key == "Update (NAND)" || key == "Update (SDMC)" ||
+           key.starts_with("Update@");
+}
+
+[[nodiscard]] inline bool IsHiddenUpdateAddonKey(std::string_view key) {
+    return IsUpdateAddonKey(key);
+}
+
+[[nodiscard]] inline bool ModSetKnowsAnyUpdate(const ModSet& set) {
+    return std::any_of(set.known_addons.begin(), set.known_addons.end(), IsUpdateAddonKey) ||
+           std::any_of(set.disabled_addons.begin(), set.disabled_addons.end(), IsUpdateAddonKey);
+}
+
 [[nodiscard]] inline std::vector<std::string> FilterDisabledAddonsForKeys(
     std::span<const std::string> disabled_addons, std::span<const std::string> known_keys) {
     std::vector<std::string> filtered;
@@ -213,8 +227,9 @@ inline bool DeleteModSet(std::vector<ModSet>& sets, std::string_view name) {
     std::vector<std::string> effective =
         FilterDisabledAddonsForKeys(set.disabled_addons, known_keys);
     if (!set.known_addons.empty()) {
+        const bool knows_update = ModSetKnowsAnyUpdate(set);
         for (const auto& key : known_keys) {
-            if (!key.starts_with('+') &&
+            if (!key.starts_with('+') && (knows_update || !IsUpdateAddonKey(key)) &&
                 std::find(set.known_addons.begin(), set.known_addons.end(), key) ==
                     set.known_addons.end()) {
                 effective.push_back(key);
@@ -230,8 +245,18 @@ inline bool DeleteModSet(std::vector<ModSet>& sets, std::string_view name) {
     std::span<const std::string> known_keys) {
     const std::vector<std::string> normalized = NormalizeDisabledAddons(
         std::vector<std::string>{current_disabled.begin(), current_disabled.end()});
+    std::vector<std::string> normalized_non_update;
+    normalized_non_update.reserve(normalized.size());
+    for (const auto& key : normalized) {
+        if (!IsUpdateAddonKey(key)) {
+            normalized_non_update.push_back(key);
+        }
+    }
     for (std::size_t i = 0; i < sets.size(); ++i) {
-        if (EffectiveDisabledAddonsForKeys(sets[i], known_keys) == normalized) {
+        const bool preserve_updates =
+            !sets[i].known_addons.empty() && !ModSetKnowsAnyUpdate(sets[i]);
+        const auto& target = preserve_updates ? normalized_non_update : normalized;
+        if (EffectiveDisabledAddonsForKeys(sets[i], known_keys) == target) {
             return i;
         }
     }
@@ -269,9 +294,25 @@ struct ModSetAddon {
     std::string enabled_key{};
 };
 
-[[nodiscard]] inline bool IsHiddenUpdateAddonKey(std::string_view key) {
-    return key == "Update" || key == "Update (NAND)" || key == "Update (SDMC)" ||
-           key.starts_with("Update@");
+[[nodiscard]] inline bool IsUpdateAddon(const ModSetAddon& addon) {
+    return addon.is_update || IsUpdateAddonKey(addon.key);
+}
+
+[[nodiscard]] inline bool ModSetKnowsAnyUpdate(const ModSet& set,
+                                               std::span<const ModSetAddon> addons) {
+    if (ModSetKnowsAnyUpdate(set)) {
+        return true;
+    }
+    for (const auto& addon : addons) {
+        if (addon.is_update &&
+            (std::find(set.known_addons.begin(), set.known_addons.end(), addon.key) !=
+                 set.known_addons.end() ||
+             std::find(set.disabled_addons.begin(), set.disabled_addons.end(), addon.key) !=
+                 set.disabled_addons.end())) {
+            return true;
+        }
+    }
+    return false;
 }
 
 [[nodiscard]] inline std::vector<std::string> CollectKnownAddons(
@@ -320,13 +361,18 @@ inline bool CaptureModSet(std::vector<ModSet>& sets, std::string_view raw_name,
 
 [[nodiscard]] inline std::vector<bool> ResolveModSetAddonStates(
     std::span<const ModSetAddon> addons, const ModSet& set) {
+    const bool preserve_current_updates =
+        !set.known_addons.empty() && !ModSetKnowsAnyUpdate(set, addons);
     std::vector<bool> states;
     states.reserve(addons.size());
     bool has_enabled_update = false;
     for (const auto& addon : addons) {
+        const bool is_update = IsUpdateAddon(addon);
         bool should_enable =
-            IsAddonEnabledInSet(set, addon.key, addon.off_by_default, addon.enabled_key);
-        if (addon.is_update && should_enable) {
+            (is_update && preserve_current_updates)
+                ? addon.enabled
+                : IsAddonEnabledInSet(set, addon.key, addon.off_by_default, addon.enabled_key);
+        if (is_update && should_enable) {
             if (has_enabled_update) {
                 should_enable = false;
             } else {
@@ -344,9 +390,10 @@ inline bool CaptureModSet(std::vector<ModSet>& sets, std::string_view raw_name,
     states.reserve(addons.size());
     bool has_enabled_update = false;
     for (const auto& addon : addons) {
+        const bool is_update = IsUpdateAddon(addon);
         bool should_enable =
             IsAddonEnabledInSet(set_disabled, addon.key, addon.off_by_default, addon.enabled_key);
-        if (addon.is_update && should_enable) {
+        if (is_update && should_enable) {
             if (has_enabled_update) {
                 should_enable = false;
             } else {
@@ -360,7 +407,20 @@ inline bool CaptureModSet(std::vector<ModSet>& sets, std::string_view raw_name,
 
 [[nodiscard]] inline bool DoesModSetMatchAddons(const ModSet& set,
                                                 std::span<const ModSetAddon> addons) {
+    const bool preserve_current_updates =
+        !set.known_addons.empty() && !ModSetKnowsAnyUpdate(set, addons);
+    bool has_enabled_update = false;
     for (const auto& addon : addons) {
+        const bool is_update = IsUpdateAddon(addon);
+        if (is_update && preserve_current_updates) {
+            if (addon.enabled) {
+                if (has_enabled_update) {
+                    return false;
+                }
+                has_enabled_update = true;
+            }
+            continue;
+        }
         if (addon.enabled !=
             IsAddonEnabledInSet(set, addon.key, addon.off_by_default, addon.enabled_key)) {
             return false;

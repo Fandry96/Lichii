@@ -425,6 +425,22 @@ TEST_CASE("Applying add-ons preserves hidden updates only when installed updates
     const std::vector<std::string> updates_visible{"+OptionalPatch", DynamicFps};
     CHECK(Common::MergeAppliedDisabledAddons(visible_addons, previous_disabled, true) ==
           updates_visible);
+
+    // Checkable container update rows own their Update@<version> keys when installed updates are hidden.
+    const std::vector<u32> container_versions{131072, 65536};
+    const std::vector<Common::ModSetAddon> container_rows_one_on{
+        {.key = "Update@131072", .enabled = true, .is_update = true},
+        {.key = "Update@65536", .enabled = false, .is_update = true},
+        {.key = DynamicFps, .enabled = false},
+    };
+    const std::vector<std::string> prev_with_umbrella{
+        "Update", "Update (NAND)", "Update@131072", "Update@196608",
+    };
+    const std::vector<std::string> expected_one_container_on{
+        DynamicFps, "Update (NAND)", "Update@196608", "Update@65536",
+    };
+    CHECK(Common::MergeAppliedDisabledAddons(container_rows_one_on, prev_with_umbrella, false,
+                                             container_versions) == expected_one_container_on);
 }
 
 TEST_CASE("Saved Mod Sets disable newly installed mods while legacy empty-known_addons stay compatible",
@@ -530,4 +546,142 @@ TEST_CASE("Saved Mod Sets disable newly installed mods while legacy empty-known_
     CHECK(raw_legacy[0].known_addons.empty());
     CHECK(Common::IsAddonEnabledInSet(raw_legacy[0], "ExtraCheatPack_1024Opcodes"));
     CHECK_FALSE(Common::IsAddonEnabledInSet(raw_legacy[0], MaxResolution));
+}
+
+TEST_CASE("Mod Sets saved without updates preserve current update selection while honoring explicit version choices",
+          "[addon_config]") {
+    AddonSettingsScope scope;
+    AddonConfig config;
+
+    // 1. Capture a set with one enabled mod when no updates are installed.
+    auto& sets = Settings::values.mod_sets[OcarinaTitleId];
+    const std::vector<Common::ModSetAddon> no_update_snapshot{
+        {.key = DynamicFps, .enabled = true},
+    };
+    REQUIRE(Common::CaptureModSet(sets, "FPS Only", no_update_snapshot));
+
+    // Round-trip through INI persistence to verify loaded known_addons behavior.
+    config.SaveModSetValues();
+    const auto saved_ini = config.Serialize();
+    Settings::values.mod_sets.clear();
+    config.Load(saved_ini);
+
+    auto& loaded_sets = Settings::values.mod_sets.at(OcarinaTitleId);
+    REQUIRE(loaded_sets.size() == 1);
+    CHECK_FALSE(Common::ModSetKnowsAnyUpdate(loaded_sets[0]));
+
+    // Later an enabled Update@65536 is installed: reapplying "FPS Only" keeps both the mod and
+    // Update@65536 enabled (and still disables any newly installed non-update mod).
+    std::vector<Common::ModSetAddon> with_added_update{
+        {.key = "Update@65536", .enabled = true, .is_update = true},
+        {.key = DynamicFps, .enabled = true},
+        {.key = "NewlyInstalledMod", .enabled = true},
+    };
+    const auto preserved_enabled_states =
+        Common::ResolveModSetAddonStates(with_added_update, loaded_sets[0]);
+    REQUIRE(preserved_enabled_states == std::vector<bool>{true, true, false});
+    for (std::size_t i = 0; i < with_added_update.size(); ++i) {
+        with_added_update[i].enabled = preserved_enabled_states[i];
+    }
+    CHECK(Common::ResolveActiveModSet(loaded_sets, with_added_update, "FPS Only") ==
+          std::optional<std::size_t>{0});
+
+    // If the user currently selected a specific update among multiple (e.g. Update@65536 on,
+    // Update@131072 off) or unchecked updates for base game, reapplying "FPS Only" preserves that
+    // current update choice while still enforcing the single-update rule.
+    const std::vector<Common::ModSetAddon> older_update_active{
+        {.key = "Update@131072", .enabled = false, .is_update = true},
+        {.key = "Update@65536", .enabled = true, .is_update = true},
+        {.key = DynamicFps, .enabled = false},
+    };
+    CHECK(Common::ResolveModSetAddonStates(older_update_active, loaded_sets[0]) ==
+          std::vector<bool>{false, true, true});
+
+    const std::vector<Common::ModSetAddon> base_game_active{
+        {.key = "Update@65536", .enabled = false, .is_update = true},
+        {.key = DynamicFps, .enabled = false},
+    };
+    CHECK(Common::ResolveModSetAddonStates(base_game_active, loaded_sets[0]) ==
+          std::vector<bool>{false, true});
+
+    const std::vector<Common::ModSetAddon> duplicate_enabled_updates{
+        {.key = "Update@131072", .enabled = true, .is_update = true},
+        {.key = "Update@65536", .enabled = true, .is_update = true},
+        {.key = DynamicFps, .enabled = true},
+    };
+    CHECK(Common::ResolveModSetAddonStates(duplicate_enabled_updates, loaded_sets[0]) ==
+          std::vector<bool>{true, false, true});
+    CHECK_FALSE(
+        Common::ResolveActiveModSet(loaded_sets, duplicate_enabled_updates, "FPS Only").has_value());
+
+    // 2. Explicit version choices: sets captured when updates ARE present remember Base vs v1.1 vs
+    // v1.2 faithfully and enforce the single-update rule even if newer updates are added later.
+    REQUIRE(Common::CaptureModSet(
+        loaded_sets, "Explicit Base",
+        std::vector<Common::ModSetAddon>{
+            {.key = "Update@65536", .enabled = false, .is_update = true},
+            {.key = DynamicFps, .enabled = true},
+        }));
+    REQUIRE(Common::CaptureModSet(
+        loaded_sets, "Explicit v1.1",
+        std::vector<Common::ModSetAddon>{
+            {.key = "Update@131072", .enabled = false, .is_update = true},
+            {.key = "Update@65536", .enabled = true, .is_update = true},
+            {.key = DynamicFps, .enabled = true},
+        }));
+    REQUIRE(Common::CaptureModSet(
+        loaded_sets, "Explicit v1.2",
+        std::vector<Common::ModSetAddon>{
+            {.key = "Update@131072", .enabled = true, .is_update = true},
+            {.key = "Update@65536", .enabled = false, .is_update = true},
+            {.key = DynamicFps, .enabled = false},
+        }));
+
+    CHECK(Common::ModSetKnowsAnyUpdate(loaded_sets[1]));
+    CHECK(Common::ModSetKnowsAnyUpdate(loaded_sets[2]));
+    CHECK(Common::ModSetKnowsAnyUpdate(loaded_sets[3]));
+
+    // Suppose a newer Update@196608 is later installed and enabled alongside 131072 and 65536.
+    std::vector<Common::ModSetAddon> three_updates{
+        {.key = "Update@196608", .enabled = true, .is_update = true},
+        {.key = "Update@131072", .enabled = false, .is_update = true},
+        {.key = "Update@65536", .enabled = false, .is_update = true},
+        {.key = DynamicFps, .enabled = false},
+    };
+
+    // Applying "Explicit Base" disables all updates including the newly installed Update@196608.
+    const auto base_states = Common::ResolveModSetAddonStates(three_updates, loaded_sets[1]);
+    REQUIRE(base_states == std::vector<bool>{false, false, false, true});
+    for (std::size_t i = 0; i < three_updates.size(); ++i) {
+        three_updates[i].enabled = base_states[i];
+    }
+    CHECK(Common::ResolveActiveModSet(loaded_sets, three_updates, "Explicit Base") ==
+          std::optional<std::size_t>{1});
+
+    // Applying "Explicit v1.1" switches cleanly to Update@65536.
+    const auto v1_1_states = Common::ResolveModSetAddonStates(three_updates, loaded_sets[2]);
+    REQUIRE(v1_1_states == std::vector<bool>{false, false, true, true});
+    for (std::size_t i = 0; i < three_updates.size(); ++i) {
+        three_updates[i].enabled = v1_1_states[i];
+    }
+    CHECK(Common::ResolveActiveModSet(loaded_sets, three_updates, "Explicit v1.1") ==
+          std::optional<std::size_t>{2});
+
+    // Applying "Explicit v1.2" switches cleanly to Update@131072.
+    const auto v1_2_states = Common::ResolveModSetAddonStates(three_updates, loaded_sets[3]);
+    REQUIRE(v1_2_states == std::vector<bool>{false, true, false, false});
+    for (std::size_t i = 0; i < three_updates.size(); ++i) {
+        three_updates[i].enabled = v1_2_states[i];
+    }
+    CHECK(Common::ResolveActiveModSet(loaded_sets, three_updates, "Explicit v1.2") ==
+          std::optional<std::size_t>{3});
+
+    // Manual/INI set with multiple known updates left enabled still enforces single-update rule.
+    Common::ModSet both_known_enabled{
+        .name = "Manual Both Updates",
+        .disabled_addons = {},
+        .known_addons = {DynamicFps, "Update@131072", "Update@65536"},
+    };
+    CHECK(Common::ResolveModSetAddonStates(three_updates, both_known_enabled) ==
+          std::vector<bool>{false, true, false, true});
 }
