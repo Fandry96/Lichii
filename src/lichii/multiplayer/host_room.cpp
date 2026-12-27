@@ -5,7 +5,6 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <future>
-#include <span>
 #include <QColor>
 #include <QList>
 #include <QLocale>
@@ -13,18 +12,16 @@
 #include <QMetaType>
 #include <QTime>
 #include <QtConcurrentRun>
-#include "common/fs/path_util.h"
 #include "common/logging.h"
-#include "common/room_mod_manifest.h"
 #include "common/settings.h"
 #include "core/core.h"
-#include "core/file_sys/registered_cache.h"
 #include "core/internal_network/network_interface.h"
 #include "lichii/game/artwork_image.h"
 #include "lichii/game/common.h"
 #include "lichii/main_window.h"
 #include "lichii/multiplayer/host_room.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/mod_manifest.h"
 #include "lichii/multiplayer/room_layout.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
@@ -149,8 +146,9 @@ void HostRoomWindow::PrepareForShow() {
     visibility->addStretch();
     visibility->addWidget(room_form->Take(host_type));
     room_form->grid->addLayout(visibility, 3 + span, 0, 1, 2);
-    room_form->grid->addWidget(room_form->Take(ui->load_ban_list), 4 + span, 0, 1, 2);
-    room_form->grid->setRowStretch(5 + span, 1);
+    room_form->grid->addWidget(room_form->Take(ui->share_mod_list), 4 + span, 0, 1, 2);
+    room_form->grid->addWidget(room_form->Take(ui->load_ban_list), 5 + span, 0, 1, 2);
+    room_form->grid->setRowStretch(6 + span, 1);
     room_form->buttons->addWidget(room_form->Take(ui->host));
     room_form->Finish(metrics);
     ui->game_list->setFocus();
@@ -241,27 +239,10 @@ void HostRoomWindow::Host() {
         }
         std::vector<std::string> advertised_mods;
         bool advertised_mods_truncated = false;
-        if (ui->share_mod_list->isChecked() && game.id != 0) {
-            const auto parent_id = system.GetContentProvider().GetParentApplicationId(game.id);
-            std::vector<std::string> disabled;
-            if (const auto disabled_it = Settings::values.disabled_addons.find(game.id);
-                disabled_it != Settings::values.disabled_addons.end()) {
-                disabled.insert(disabled.end(), disabled_it->second.begin(),
-                                disabled_it->second.end());
-            }
-            if (parent_id.has_value() && *parent_id != game.id) {
-                if (const auto parent_it = Settings::values.disabled_addons.find(*parent_id);
-                    parent_it != Settings::values.disabled_addons.end()) {
-                    disabled.insert(disabled.end(), parent_it->second.begin(),
-                                    parent_it->second.end());
-                }
-            }
-            const auto sdmc_load_dir =
-                Common::FS::GetEdenPath(Common::FS::EdenPath::SDMCDir) / "atmosphere" / "contents";
-            advertised_mods = Common::RoomModManifest::CollectActiveGameMods(
-                Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game.id, disabled,
-                Settings::values.online_service_redirect.GetValue(), parent_id,
-                &advertised_mods_truncated, sdmc_load_dir, true);
+        const bool share_mod_manifest = ui->share_mod_list->isChecked() && game.id != 0;
+        if (share_mod_manifest) {
+            advertised_mods = MultiplayerModManifest::CollectLocalGameMods(
+                &system, game.id, &advertised_mods_truncated, true);
         }
         if (auto room = Network::GetRoom().lock()) {
             const bool created =
@@ -269,7 +250,7 @@ void HostRoomWindow::Host() {
                              ui->room_description->toPlainText().toStdString(), "", port, password,
                              ui->max_player->value(), Settings::values.eden_username.GetValue(),
                              game, CreateVerifyBackend(is_public), ban_list, advertised_mods,
-                             advertised_mods_truncated);
+                             advertised_mods_truncated, share_mod_manifest);
             if (!created) {
                 NetworkMessage::ErrorManager::ShowError(
                     NetworkMessage::ErrorManager::COULD_NOT_CREATE_ROOM);
@@ -293,6 +274,7 @@ void HostRoomWindow::Host() {
                             QString::fromStdString(result.result_string),
                         QMessageBox::Ok);
                     ui->host->setEnabled(true);
+                    session->Stop();
                     if (auto room = Network::GetRoom().lock()) {
                         room->Destroy();
                     }

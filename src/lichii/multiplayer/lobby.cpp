@@ -5,7 +5,9 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <span>
+#include <unordered_map>
 #include <QAction>
+#include <QBrush>
 #include <QFontDatabase>
 #include <QLabel>
 #include <QLineEdit>
@@ -15,12 +17,10 @@
 #include <QStyledItemDelegate>
 #include <QVBoxLayout>
 #include <QtConcurrentRun>
-#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/room_mod_manifest.h"
 #include "common/settings.h"
 #include "core/core.h"
-#include "core/file_sys/registered_cache.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "core/internal_network/network_interface.h"
 #include "lichii/game/artwork_image.h"
@@ -30,6 +30,7 @@
 #include "lichii/multiplayer/lobby.h"
 #include "lichii/multiplayer/lobby_p.h"
 #include "lichii/multiplayer/message.h"
+#include "lichii/multiplayer/mod_manifest.h"
 #include "lichii/multiplayer/room_layout.h"
 #include "lichii/multiplayer/state.h"
 #include "lichii/multiplayer/validation.h"
@@ -66,7 +67,18 @@ protected:
         if (Spotlight::IsBigPictureActive()) {
             const bool primary = !index.parent().isValid() && index.column() <= Column::ROOM_NAME;
             option->font.setWeight(primary ? QFont::DemiBold : QFont::Normal);
-            option->palette.setColor(QPalette::Text, primary ? Spotlight::Color::Text() : color);
+            if (index.parent().isValid()) {
+                const QVariant foreground = index.data(Qt::ForegroundRole);
+                if (foreground.canConvert<QBrush>()) {
+                    const QBrush brush = foreground.value<QBrush>();
+                    option->palette.setBrush(QPalette::Text, brush);
+                    option->palette.setBrush(QPalette::HighlightedText, brush);
+                } else {
+                    option->palette.setColor(QPalette::Text, color);
+                }
+            } else {
+                option->palette.setColor(QPalette::Text, primary ? Spotlight::Color::Text() : color);
+            }
             option->decorationPosition = QStyleOptionViewItem::Right;
             if (!index.parent().isValid() && index.column() == Column::GAME_NAME) {
                 option->icon = {};
@@ -84,8 +96,15 @@ protected:
         }
         if (index.parent().isValid()) {
             option->font = Spotlight::Font(13, 400);
-            option->palette.setColor(QPalette::Text, color);
-            option->palette.setColor(QPalette::HighlightedText, color);
+            const QVariant foreground = index.data(Qt::ForegroundRole);
+            if (foreground.canConvert<QBrush>()) {
+                const QBrush brush = foreground.value<QBrush>();
+                option->palette.setBrush(QPalette::Text, brush);
+                option->palette.setBrush(QPalette::HighlightedText, brush);
+            } else {
+                option->palette.setColor(QPalette::Text, color);
+                option->palette.setColor(QPalette::HighlightedText, color);
+            }
             return;
         }
         switch (index.column()) {
@@ -453,6 +472,7 @@ void Lobby::RefreshLobby() {
 
 void Lobby::OnRefreshLobby() {
     AnnounceMultiplayerRoom::RoomList new_room_list = room_list_watcher.result();
+    std::unordered_map<u64, std::vector<std::string>> local_mods_cache;
     for (auto room : new_room_list) {
         // find the icon for the game if this person owns that game.
         QIcon game_icon;
@@ -497,68 +517,61 @@ void Lobby::OnRefreshLobby() {
             first_item->appendRow(
                 new LobbyItemDescription(QString::fromStdString(room.information.description)));
         }
-        if (!room.information.mod_list.empty() || room.information.mod_list_truncated) {
+        if (room.information.has_mod_manifest || !room.information.mod_list.empty() ||
+            room.information.mod_list_truncated) {
             const u64 game_id = room.information.preferred_game.id;
-            const auto parent_id = system.GetContentProvider().GetParentApplicationId(game_id);
-            std::vector<std::string> disabled;
-            if (const auto disabled_it = Settings::values.disabled_addons.find(game_id);
-                disabled_it != Settings::values.disabled_addons.end()) {
-                disabled.insert(disabled.end(), disabled_it->second.begin(),
-                                disabled_it->second.end());
+            auto [cache_it, inserted] = local_mods_cache.try_emplace(game_id);
+            if (inserted) {
+                cache_it->second = MultiplayerModManifest::CollectLocalGameMods(&system, game_id);
             }
-            if (parent_id.has_value() && *parent_id != game_id) {
-                if (const auto parent_it = Settings::values.disabled_addons.find(*parent_id);
-                    parent_it != Settings::values.disabled_addons.end()) {
-                    disabled.insert(disabled.end(), parent_it->second.begin(),
-                                    parent_it->second.end());
-                }
-            }
-            const auto sdmc_load_dir =
-                Common::FS::GetEdenPath(Common::FS::EdenPath::SDMCDir) / "atmosphere" / "contents";
-            const auto local_mods = Common::RoomModManifest::CollectActiveGameMods(
-                Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir), game_id, disabled,
-                Settings::values.online_service_redirect.GetValue(), parent_id, nullptr,
-                sdmc_load_dir, false);
+            const auto& local_mods = cache_it->second;
             const auto diff = Common::RoomModManifest::CompareMods(
-                room.information.mod_list, local_mods, room.information.mod_list_truncated, false);
-
-            auto join_names = [](const std::vector<std::string>& items) {
-                QStringList list;
-                list.reserve(static_cast<qsizetype>(items.size()));
-                for (const auto& item : items) {
-                    list.append(QString::fromStdString(item));
-                }
-                return list.join(QStringLiteral(", "));
-            };
+                room.information.mod_list, local_mods, room.information.mod_list_truncated, false,
+                room.information.has_mod_manifest);
 
             const bool compatible =
                 diff.status == Common::RoomModManifest::CompatibilityStatus::Compatible;
             QString summary;
-            if (compatible) {
+            switch (diff.status) {
+            case Common::RoomModManifest::CompatibilityStatus::NoModsAdvertised:
+                break;
+            case Common::RoomModManifest::CompatibilityStatus::Compatible:
                 summary = tr("Mods: Compatible (%1 active)").arg(diff.matched.size());
-            } else if (diff.status == Common::RoomModManifest::CompatibilityStatus::Incomplete) {
+                break;
+            case Common::RoomModManifest::CompatibilityStatus::Incomplete:
                 summary = tr("Mods: Incomplete (>%1 mods, cannot verify full match)")
                               .arg(Common::RoomModManifest::kMaxRoomMods);
-            } else {
+                break;
+            case Common::RoomModManifest::CompatibilityStatus::Mismatch: {
                 QStringList parts;
                 if (!diff.missing.empty()) {
-                    parts << tr("Missing: %1").arg(join_names(diff.missing));
+                    parts << tr("Missing: %1")
+                                 .arg(MultiplayerModManifest::JoinModNames(diff.missing));
                 }
                 if (!diff.extra.empty()) {
-                    parts << tr("Extra local: %1").arg(join_names(diff.extra));
+                    parts << tr("Extra local: %1")
+                                 .arg(MultiplayerModManifest::JoinModNames(diff.extra));
                 }
                 if (diff.truncated) {
                     parts << tr("Truncated at %1 mods").arg(Common::RoomModManifest::kMaxRoomMods);
                 }
                 summary = tr("Mods differ — %1").arg(parts.join(QStringLiteral(" · ")));
+                break;
             }
-            const QString tooltip =
-                tr("Room mods (%1%2): %3\n%4")
-                    .arg(room.information.mod_list.size())
-                    .arg(room.information.mod_list_truncated ? QStringLiteral("+") : QString())
-                    .arg(join_names(room.information.mod_list), summary);
-            name_item->setToolTip(tooltip);
-            first_item->appendRow(new LobbyItemModCompatibility(summary, compatible, tooltip));
+            }
+            if (diff.status != Common::RoomModManifest::CompatibilityStatus::NoModsAdvertised) {
+                const QString room_mods_label =
+                    room.information.mod_list.empty()
+                        ? tr("None (vanilla)")
+                        : MultiplayerModManifest::JoinModNames(room.information.mod_list);
+                const QString tooltip =
+                    tr("Room mods (%1%2): %3\n%4")
+                        .arg(room.information.mod_list.size())
+                        .arg(room.information.mod_list_truncated ? QStringLiteral("+") : QString())
+                        .arg(room_mods_label, summary);
+                name_item->setToolTip(tooltip);
+                first_item->appendRow(new LobbyItemModCompatibility(summary, compatible, tooltip));
+            }
         }
         if (!room.members.empty()) {
             first_item->appendRow(new LobbyItemExpandedMemberList(members));

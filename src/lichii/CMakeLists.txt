@@ -255,6 +255,8 @@ add_executable(lichii
     multiplayer/lobby_room_view.h
     multiplayer/message.cpp
     multiplayer/message.h
+    multiplayer/mod_manifest.cpp
+    multiplayer/mod_manifest.h
     multiplayer/moderation_dialog.cpp
     multiplayer/moderation_dialog.h
     multiplayer/moderation_dialog.ui

@@ -368,7 +368,7 @@ void RoomMember::RoomMemberImpl::HandleRoomInformationPacket(const ENetEvent* ev
     }
     members_lock.unlock();
     ReadRoomModManifestTail(packet, info.preferred_game.id, info.mod_list,
-                            &info.mod_list_truncated);
+                            &info.mod_list_truncated, &info.has_mod_manifest);
     {
         std::lock_guard lock{member_information_mutex};
         room_information = info;
@@ -505,8 +505,7 @@ void RoomMember::RoomMemberImpl::Disconnect() {
     {
         std::lock_guard lock{member_information_mutex};
         member_information.clear();
-        room_information.member_slots = 0;
-        room_information.name.clear();
+        room_information = {};
     }
 
     if (!server) {

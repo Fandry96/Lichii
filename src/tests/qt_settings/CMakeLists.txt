@@ -25,6 +25,7 @@ add_executable(qt_settings_tests
     ../../lichii/libqt_common.cpp
     ../../lichii/multiplayer/host_room.cpp
     ../../lichii/multiplayer/message.cpp
+    ../../lichii/multiplayer/mod_manifest.cpp
     ../../lichii/sent_reports.cpp
     ../../lichii/spotlight/confirm.cpp
     ../../lichii/spotlight/dialog.cpp

@@ -80,6 +80,9 @@ inline constexpr std::string_view kHostRedirectModPrefix = "[Host redirect]";
 }
 
 [[nodiscard]] std::string SanitizeOneModName(std::string_view raw) {
+    if (raw.size() > kMaxRawModInputBytes) {
+        raw = raw.substr(0, kMaxRawModInputBytes);
+    }
     std::string cleaned;
     cleaned.reserve(std::min(raw.size(), kMaxModNameLength));
     bool prev_space = false;
@@ -139,7 +142,7 @@ inline constexpr std::string_view kHostRedirectModPrefix = "[Host redirect]";
         }
         const std::string sub = ToLowerAscii(Common::FS::PathToUTF8String(it->path().filename()));
         if (sub == "romfs" || sub == "romfslite" || sub == "romfs_ext" || sub == "exefs" ||
-            sub == "cheats") {
+            sub == "cheats" || sub == "manual_html") {
             std::error_code inner_ec;
             std::filesystem::directory_iterator inner(it->path(), inner_ec);
             if (!inner_ec && inner != end) {
@@ -181,7 +184,8 @@ void CollectFromTitleDir(const std::filesystem::path& title_dir,
     }
 }
 
-[[nodiscard]] bool HasSdmcModPayload(const std::filesystem::path& sdmc_title_dir) {
+[[nodiscard]] bool HasSdmcModPayload(const std::filesystem::path& sdmc_title_dir,
+                                     bool exefs_only = false) {
     std::error_code dir_ec;
     if (!std::filesystem::is_directory(sdmc_title_dir, dir_ec)) {
         return false;
@@ -195,7 +199,11 @@ void CollectFromTitleDir(const std::filesystem::path& title_dir,
             continue;
         }
         const std::string sub = ToLowerAscii(Common::FS::PathToUTF8String(it->path().filename()));
-        if (sub == "romfs" || sub == "romfslite" || sub == "romfs_ext" || sub == "exefs") {
+        const bool matches =
+            exefs_only ? (sub == "exefs")
+                       : (sub == "romfs" || sub == "romfslite" || sub == "romfs_ext" ||
+                          sub == "exefs" || sub == "manual_html");
+        if (matches) {
             std::error_code inner_ec;
             std::filesystem::directory_iterator inner(it->path(), inner_ec);
             if (!inner_ec && inner != end) {
@@ -270,14 +278,38 @@ std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load
                                 online_service_redirect_enabled, active);
         }
     }
-    if (!sdmc_load_dir.empty() && !disabled_set.contains("SDMC")) {
-        const auto has_sdmc = [&](u64 id) {
-            return id != 0 && (id & 0xFFFU) != 0x800U &&
-                   HasSdmcModPayload(sdmc_load_dir / fmt::format("{:016X}", id));
-        };
-        if (has_sdmc(title_id) ||
-            (parent_title_id && *parent_title_id != title_id && has_sdmc(*parent_title_id))) {
-            active.emplace_back("SDMC");
+    if (!sdmc_load_dir.empty()) {
+        const bool sdmc_disabled = disabled_set.contains("SDMC");
+        const auto is_valid_sdmc_id = [](u64 id) { return id != 0 && (id & 0xFFFU) != 0x800U; };
+        // On current nx2, disabling "SDMC" skips LayeredFS (romfs/romfslite/romfs_ext/manual_html),
+        // while PatchManager::PatchExeFS still applies SDMC exefs unless the effective SDMC root
+        // directory name (<16-hex-title-id>) itself is in disabled_addons.
+        std::string effective_root_name;
+        std::error_code dir_ec;
+        if (is_valid_sdmc_id(title_id)) {
+            const auto candidate = fmt::format("{:016X}", title_id);
+            if (std::filesystem::is_directory(sdmc_load_dir / candidate, dir_ec)) {
+                effective_root_name = candidate;
+            }
+        }
+        if (effective_root_name.empty() && parent_title_id && *parent_title_id != title_id &&
+            is_valid_sdmc_id(*parent_title_id)) {
+            const auto candidate = fmt::format("{:016X}", *parent_title_id);
+            if (std::filesystem::is_directory(sdmc_load_dir / candidate, dir_ec)) {
+                effective_root_name = candidate;
+            }
+        }
+        const bool exefs_disabled =
+            !effective_root_name.empty() && disabled_set.contains(effective_root_name);
+        if (!sdmc_disabled || !exefs_disabled) {
+            const auto has_sdmc = [&](u64 id) {
+                return is_valid_sdmc_id(id) &&
+                       HasSdmcModPayload(sdmc_load_dir / fmt::format("{:016X}", id), sdmc_disabled);
+            };
+            if (has_sdmc(title_id) ||
+                (parent_title_id && *parent_title_id != title_id && has_sdmc(*parent_title_id))) {
+                active.emplace_back("SDMC");
+            }
         }
     }
     return SanitizeModList(active, out_truncated, enforce_cap);
@@ -285,19 +317,21 @@ std::vector<std::string> CollectActiveGameMods(const std::filesystem::path& load
 
 CompatibilityDiff CompareMods(std::span<const std::string> room_mods,
                               std::span<const std::string> local_mods, bool room_truncated,
-                              bool local_truncated) {
+                              bool local_truncated, bool room_has_manifest) {
     CompatibilityDiff diff;
     bool room_overflow = false;
     const auto norm_room = SanitizeModList(room_mods, &room_overflow, true);
     const bool effective_room_truncated = room_truncated || room_overflow;
+    const bool effective_has_manifest =
+        room_has_manifest || effective_room_truncated || !norm_room.empty();
 
-    if (norm_room.empty()) {
-        if (effective_room_truncated) {
-            diff.truncated = true;
-            diff.status = CompatibilityStatus::Incomplete;
-        } else {
-            diff.status = CompatibilityStatus::NoModsAdvertised;
-        }
+    if (!effective_has_manifest) {
+        diff.status = CompatibilityStatus::NoModsAdvertised;
+        return diff;
+    }
+    if (norm_room.empty() && effective_room_truncated) {
+        diff.truncated = true;
+        diff.status = CompatibilityStatus::Incomplete;
         return diff;
     }
 
