@@ -8,6 +8,7 @@
 
 #include <QCloseEvent>
 #include <QDialogButtonBox>
+#include <QEvent>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QKeyEvent>
@@ -52,6 +53,8 @@ ConfigureMotionFromButtons::ConfigureMotionFromButtons(
     setWindowTitle(tr("Directional Motion Keys"));
     SetIcon(QStringLiteral("keyboard"), Spotlight::Color::Accent());
     SetSubtitle(tr("Simulate controller tilting with four keys"));
+    // Run ahead of Spotlight::Dialog's chrome event filter so desktop left-clicks reach capture.
+    installEventFilter(this);
 
     if (current_param.Get("engine", "") == "motion_from_button") {
         for (std::size_t i = 0; i < Count; ++i) {
@@ -209,6 +212,20 @@ Common::ParamPackage ConfigureMotionFromButtons::GetMotionParam() const {
         }
     }
     return param;
+}
+
+bool ConfigureMotionFromButtons::eventFilter(QObject* watched, QEvent* event) {
+    if (watched == this && active_direction != Count && event != nullptr) {
+        if (event->type() == QEvent::MouseButtonPress) {
+            mousePressEvent(static_cast<QMouseEvent*>(event));
+            return true;
+        }
+        if (event->type() == QEvent::MouseButtonRelease) {
+            mouseReleaseEvent(static_cast<QMouseEvent*>(event));
+            return true;
+        }
+    }
+    return Spotlight::Dialog::eventFilter(watched, event);
 }
 
 void ConfigureMotionFromButtons::closeEvent(QCloseEvent* event) {

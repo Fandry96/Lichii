@@ -1903,15 +1903,21 @@ void ConfigureInputPlayer::UpdateUI() {
                 }
                 return ButtonToText(dir_param);
             };
-            const float tilt_angle = std::clamp(
-                param.Get("tilt_angle", InputCommon::MotionFromButton::DefaultTiltAngleDegrees),
-                InputCommon::MotionFromButton::MinTiltAngleDegrees,
-                InputCommon::MotionFromButton::MaxTiltAngleDegrees);
-            const float tilt_speed = std::clamp(
-                param.Get("tilt_speed",
-                          InputCommon::MotionFromButton::DefaultTiltSpeedDegreesPerSec),
-                InputCommon::MotionFromButton::MinTiltSpeedDegreesPerSec,
-                InputCommon::MotionFromButton::MaxTiltSpeedDegreesPerSec);
+            const float raw_angle =
+                param.Get("tilt_angle", InputCommon::MotionFromButton::DefaultTiltAngleDegrees);
+            const float tilt_angle =
+                std::isfinite(raw_angle)
+                    ? std::clamp(raw_angle, InputCommon::MotionFromButton::MinTiltAngleDegrees,
+                                 InputCommon::MotionFromButton::MaxTiltAngleDegrees)
+                    : InputCommon::MotionFromButton::DefaultTiltAngleDegrees;
+            const float raw_speed = param.Get(
+                "tilt_speed", InputCommon::MotionFromButton::DefaultTiltSpeedDegreesPerSec);
+            const float tilt_speed =
+                std::isfinite(raw_speed)
+                    ? std::clamp(raw_speed,
+                                 InputCommon::MotionFromButton::MinTiltSpeedDegreesPerSec,
+                                 InputCommon::MotionFromButton::MaxTiltSpeedDegreesPerSec)
+                    : InputCommon::MotionFromButton::DefaultTiltSpeedDegreesPerSec;
             motion_map[motion_id]->setToolTip(
                 tr("Directional Motion Keys\nUp: %1\nDown: %2\nLeft: %3\nRight: %4\n"
                    "Tilt angle: %5\u00B0 | Speed: %6\u00B0/s")

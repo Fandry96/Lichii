@@ -14,6 +14,7 @@
 
 class InputBindingButton;
 class QCloseEvent;
+class QEvent;
 class QKeyEvent;
 class QMouseEvent;
 class QSpinBox;
@@ -36,6 +37,7 @@ public:
     [[nodiscard]] Common::ParamPackage GetMotionParam() const;
 
 protected:
+    bool eventFilter(QObject* watched, QEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
     void mouseReleaseEvent(QMouseEvent* event) override;
