@@ -236,15 +236,52 @@ TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactor
     while (!reader_started.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
-    for (int i = 0; i < 40; ++i) {
-        fs_controller.CreateFactories(*vfs, true);
-    }
+
+    // Two overlapping CreateFactories(..., overwrite=true) writers must serialize publication so
+    // FileSystemController and ContentProviderUnion always converge on the exact same generation.
+    auto writer_fn = [&] {
+        for (int i = 0; i < 20; ++i) {
+            fs_controller.CreateFactories(*vfs, true);
+        }
+    };
+    std::thread writer_a{writer_fn};
+    std::thread writer_b{writer_fn};
+    writer_a.join();
+    writer_b.join();
+
     stop.store(true, std::memory_order_release);
     union_reader.join();
 
     CHECK(union_reader_ops.load(std::memory_order_relaxed) > 0);
     CHECK_FALSE(observed_null_slot.load(std::memory_order_relaxed));
     CHECK_FALSE(observed_null_mod_root.load(std::memory_order_relaxed));
+
+    const auto* as_union = system.GetContentProvider().AsUnion();
+    REQUIRE(as_union != nullptr);
+    CHECK(as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SysNAND).get() ==
+          fs_controller.GetSystemNANDContents());
+    CHECK(as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::UserNAND).get() ==
+          fs_controller.GetUserNANDContents());
+    CHECK(as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SDMC).get() ==
+          fs_controller.GetSDMCContents());
+    CHECK(as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::External).get() ==
+          fs_controller.GetExternalContentProvider());
+    CHECK(as_union->GetExternalProvider().get() == fs_controller.GetExternalContentProvider());
+
+    // missing_system_data is cleared on overwrite=true and preserved on overwrite=false.
+    constexpr u64 kSystemDataIdA = 0x0100000000000809ULL;
+    constexpr u64 kSystemDataIdB = 0x010000000000080AULL;
+    fs_controller.NoteMissingSystemData(kTitleId, kSystemDataIdA);
+    CHECK(fs_controller.GetMissingSystemData(kTitleId) == std::optional<u64>{kSystemDataIdA});
+
+    fs_controller.CreateFactories(*vfs, true);
+    CHECK(fs_controller.GetMissingSystemData(kTitleId) == std::nullopt);
+
+    fs_controller.NoteMissingSystemData(kTitleId, kSystemDataIdB);
+    CHECK(fs_controller.GetMissingSystemData(kTitleId) == std::optional<u64>{kSystemDataIdB});
+
+    fs_controller.CreateFactories(*vfs, false);
+    CHECK(fs_controller.GetMissingSystemData(kTitleId) == std::optional<u64>{kSystemDataIdB});
 }
 
 TEST_CASE("ContentProviderUnion::GetSlotProvider and GetExternalProvider extend provider lifetime "

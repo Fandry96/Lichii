@@ -832,44 +832,52 @@ void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool ove
     std::shared_ptr<FileSys::BISFactory> old_bis_factory;
     std::shared_ptr<FileSys::SDMCFactory> old_sdmc_factory;
     std::shared_ptr<FileSys::ExternalContentProvider> old_external_provider;
-    std::array<FileSys::ContentProviderUnion::SlotProvider, 4> slot_updates;
-    std::size_t slot_update_count = 0;
 
     {
-        std::unique_lock lk{factories_lock};
-        if (new_bis_factory != nullptr && (overwrite || bis_factory == nullptr)) {
-            old_bis_factory = std::move(bis_factory);
-            bis_factory = std::move(new_bis_factory);
-            slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::SysNAND,
-                                                 bis_factory->GetSystemNANDContentsShared()};
-            slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::UserNAND,
-                                                 bis_factory->GetUserNANDContentsShared()};
-        }
-        if (new_sdmc_factory != nullptr && (overwrite || sdmc_factory == nullptr)) {
-            old_sdmc_factory = std::move(sdmc_factory);
-            sdmc_factory = std::move(new_sdmc_factory);
-            slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::SDMC,
-                                                 sdmc_factory->GetSDMCContentsShared()};
-        }
-        if (new_external_provider != nullptr && (overwrite || external_provider == nullptr)) {
-            old_external_provider = std::move(external_provider);
-            external_provider = std::move(new_external_provider);
-            slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::External,
-                                                 external_provider};
-        }
-    }
+        std::scoped_lock publish_lk{factories_publish_lock};
 
-    if (slot_update_count > 0) {
-        system.GetContentProviderUnion().SetSlots(
-            std::span{slot_updates.data(), slot_update_count});
-        if (need_external) {
-            LOG_DEBUG(Service_FS, "ExternalContentProvider registered to content provider union");
+        if (overwrite) {
+            std::scoped_lock missing_lk{missing_system_data_lock};
+            missing_system_data.clear();
         }
-    }
 
-    if (overwrite) {
-        std::scoped_lock lk{missing_system_data_lock};
-        missing_system_data.clear();
+        std::array<FileSys::ContentProviderUnion::SlotProvider, 4> slot_updates;
+        std::size_t slot_update_count = 0;
+        bool updated_external = false;
+
+        {
+            std::unique_lock lk{factories_lock};
+            if (new_bis_factory != nullptr && (overwrite || bis_factory == nullptr)) {
+                old_bis_factory = std::move(bis_factory);
+                bis_factory = std::move(new_bis_factory);
+                slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::SysNAND,
+                                                     bis_factory->GetSystemNANDContentsShared()};
+                slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::UserNAND,
+                                                     bis_factory->GetUserNANDContentsShared()};
+            }
+            if (new_sdmc_factory != nullptr && (overwrite || sdmc_factory == nullptr)) {
+                old_sdmc_factory = std::move(sdmc_factory);
+                sdmc_factory = std::move(new_sdmc_factory);
+                slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::SDMC,
+                                                     sdmc_factory->GetSDMCContentsShared()};
+            }
+            if (new_external_provider != nullptr && (overwrite || external_provider == nullptr)) {
+                old_external_provider = std::move(external_provider);
+                external_provider = std::move(new_external_provider);
+                slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::External,
+                                                     external_provider};
+                updated_external = true;
+            }
+        }
+
+        if (slot_update_count > 0) {
+            system.GetContentProviderUnion().SetSlots(
+                std::span{slot_updates.data(), slot_update_count});
+            if (updated_external) {
+                LOG_DEBUG(Service_FS,
+                          "ExternalContentProvider registered to content provider union");
+            }
+        }
     }
 }
 
