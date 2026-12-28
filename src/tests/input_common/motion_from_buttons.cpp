@@ -19,6 +19,8 @@
 #include "hid_core/frontend/motion_input.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/helpers/motion_from_buttons.h"
+#include "input_common/input_engine.h"
+#include "input_common/input_poller.h"
 #include "input_common/main.h"
 
 namespace {
@@ -643,4 +645,109 @@ TEST_CASE("MotionFromButton combined pitch and roll emit exact body-frame gyro r
     kb->ReleaseKey(kKeyRight);
     REQUIRE(saw_body_gyro_z);
     REQUIRE(motion_input.IsCalibrated(0.05f));
+}
+
+namespace {
+
+class TestInputEngine final : public InputCommon::InputEngine {
+public:
+    explicit TestInputEngine(std::string engine_name) : InputEngine(std::move(engine_name)) {
+        PreSetController(pad_id);
+    }
+
+    void SetTestAxis(int axis, f32 value) {
+        SetAxis(pad_id, axis, value);
+    }
+
+    void SetTestButton(int button, bool value) {
+        SetButton(pad_id, button, value);
+    }
+
+private:
+    static constexpr PadIdentifier pad_id{
+        .guid = Common::UUID{},
+        .port = 0,
+        .pad = 0,
+    };
+};
+
+} // namespace
+
+TEST_CASE("MotionFromButton initializes pre-held Analog and Trigger inputs and toggle is idempotent",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    auto engine = std::make_shared<TestInputEngine>("test_mfb_engine");
+    Common::Input::RegisterInputFactory("test_mfb_engine",
+                                        std::make_shared<InputCommon::InputFactory>(engine));
+    SCOPE_EXIT {
+        Common::Input::UnregisterInputFactory("test_mfb_engine");
+    };
+
+    // Pre-hold analog axis 0 (up) and trigger button 1 / axis 1 (right) before creating device.
+    engine->SetTestAxis(0, 0.9f);
+    engine->SetTestButton(1, true);
+    engine->SetTestAxis(1, 0.9f);
+
+    const Common::ParamPackage analog_up{
+        {"engine", "test_mfb_engine"},
+        {"axis", "0"},
+        {"threshold", "0.5"},
+    };
+    const Common::ParamPackage trigger_right{
+        {"engine", "test_mfb_engine"},
+        {"button", "1"},
+        {"axis", "1"},
+        {"threshold", "0.5"},
+    };
+    const Common::ParamPackage toggle_left{
+        {"engine", "test_mfb_engine"},
+        {"button", "2"},
+        {"toggle", "1"},
+    };
+
+    auto device = Common::Input::CreateInputDevice(Common::ParamPackage{
+        {"engine", "motion_from_button"},
+        {"up", analog_up.Serialize()},
+        {"right", trigger_right.Serialize()},
+        {"tilt_angle", "45"},
+        {"tilt_speed", "720"},
+    });
+
+    Common::Input::MotionStatus last{};
+    int count = 0;
+    device->SetCallback({
+        .on_change =
+            [&](const Common::Input::CallbackStatus& cb) {
+                last = cb.motion_status;
+                ++count;
+            },
+    });
+
+    // Both pre-held analog (up) and trigger (right) must take effect on the very first tick.
+    const auto first = Tick(scoped.input, last, count);
+    REQUIRE(first.accel.y.value > 0.0f);
+    REQUIRE(first.accel.x.value > 0.0f);
+    REQUIRE(AccelLength(first) == Catch::Approx(1.0f).margin(kTolerance));
+
+    // Repeated ForceUpdate() on a held toggle button must NOT double-toggle it off.
+    engine->SetTestButton(2, true);
+    auto toggle_device = Common::Input::CreateInputDevice(Common::ParamPackage{
+        {"engine", "motion_from_button"},
+        {"left", toggle_left.Serialize()},
+        {"tilt_angle", "45"},
+        {"tilt_speed", "720"},
+    });
+    Common::Input::MotionStatus tog_last{};
+    int tog_count = 0;
+    toggle_device->SetCallback({
+        .on_change =
+            [&](const Common::Input::CallbackStatus& cb) {
+                tog_last = cb.motion_status;
+                ++tog_count;
+            },
+    });
+    toggle_device->ForceUpdate();
+    toggle_device->ForceUpdate();
+    toggle_device->ForceUpdate();
+    REQUIRE(tog_last.accel.x.value < 0.0f);
 }

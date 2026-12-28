@@ -225,6 +225,9 @@ void ConfigureMotionFromButtons::mousePressEvent(QMouseEvent* event) {
     if (input_subsystem != nullptr && input_subsystem->GetMouse() != nullptr) {
         const auto button = GRenderWindow::QtButtonToMouseButton(event->button());
         if (button != InputCommon::MouseButton::Undefined) {
+            if (last_pressed_mouse_button.has_value() && *last_pressed_mouse_button != button) {
+                input_subsystem->GetMouse()->ReleaseButton(*last_pressed_mouse_button);
+            }
             last_pressed_mouse_button = button;
             input_subsystem->GetMouse()->PressButton(0, 0, button);
             input_subsystem->GetMouse()->NotifyChanged();

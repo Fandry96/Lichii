@@ -371,6 +371,17 @@ public:
         };
     }
 
+    void ForceUpdate() override {
+        const Common::Input::CallbackStatus status{
+            .type = Common::Input::InputType::Trigger,
+            .trigger_status = GetStatus(),
+        };
+
+        last_axis_value = status.trigger_status.analog.raw_value;
+        last_button_value = status.trigger_status.pressed.value;
+        TriggerOnChange(status);
+    }
+
     void OnChange() {
         const Common::Input::CallbackStatus status{
             .type = Common::Input::InputType::Trigger,
@@ -426,6 +437,16 @@ public:
             .raw_value = input_engine->GetAxis(identifier, axis),
             .properties = properties,
         };
+    }
+
+    void ForceUpdate() override {
+        const Common::Input::CallbackStatus status{
+            .type = Common::Input::InputType::Analog,
+            .analog_status = GetStatus(),
+        };
+
+        last_axis_value = status.analog_status.raw_value;
+        TriggerOnChange(status);
     }
 
     void OnChange() {
