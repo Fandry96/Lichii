@@ -16,6 +16,7 @@
 #include "input_common/drivers/udp_client.h"
 #include "input_common/drivers/virtual_amiibo.h"
 #include "input_common/drivers/virtual_gamepad.h"
+#include "input_common/helpers/motion_from_buttons.h"
 #include "input_common/helpers/stick_from_buttons.h"
 #include "input_common/helpers/touch_from_buttons.h"
 #include "input_common/input_engine.h"
@@ -56,7 +57,7 @@ private:
         .pad = 0,
     };
 
-    bool last_state{};
+    bool last_state{true};
 };
 
 struct InputSubsystem::Impl {
@@ -97,6 +98,8 @@ struct InputSubsystem::Impl {
         RegisterEngine("joycon", joycon);
 #endif
 
+        Common::Input::RegisterInputFactory("motion_from_button",
+                                            std::make_shared<MotionFromButton>());
         Common::Input::RegisterInputFactory("touch_from_button",
                                             std::make_shared<TouchFromButton>());
         Common::Input::RegisterInputFactory("analog_from_button",
@@ -132,6 +135,7 @@ struct InputSubsystem::Impl {
         UnregisterEngine(joycon);
 #endif
 
+        Common::Input::UnregisterInputFactory("motion_from_button");
         Common::Input::UnregisterInputFactory("touch_from_button");
         Common::Input::UnregisterInputFactory("analog_from_button");
     }
@@ -244,6 +248,9 @@ struct InputSubsystem::Impl {
     Common::Input::ButtonNames GetButtonName(const Common::ParamPackage& params) const {
         if (!params.Has("engine") || params.Get("engine", "") == "any") {
             return Common::Input::ButtonNames::Undefined;
+        }
+        if (params.Get("engine", "") == "motion_from_button") {
+            return Common::Input::ButtonNames::Engine;
         }
         const auto input_engine = GetInputEngine(params);
 

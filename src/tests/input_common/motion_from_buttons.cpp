@@ -1,0 +1,414 @@
+// SPDX-FileCopyrightText: Copyright 2026 Lichii Project
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+#include <chrono>
+#include <cmath>
+#include <numbers>
+#include <thread>
+
+#include <catch2/catch_approx.hpp>
+#include <catch2/catch_test_macros.hpp>
+
+#include "common/input.h"
+#include "common/param_package.h"
+#include "common/scope_exit.h"
+#include "common/settings.h"
+#include "hid_core/frontend/emulated_controller.h"
+#include "hid_core/frontend/motion_input.h"
+#include "input_common/drivers/keyboard.h"
+#include "input_common/helpers/motion_from_buttons.h"
+#include "input_common/main.h"
+
+namespace {
+
+constexpr float kDegToRad = std::numbers::pi_v<float> / 180.0f;
+constexpr float kTwoPi = 2.0f * std::numbers::pi_v<float>;
+constexpr float kTolerance = 1.0e-4f;
+
+constexpr int kKeyUp = 'W';
+constexpr int kKeyDown = 'S';
+constexpr int kKeyLeft = 'A';
+constexpr int kKeyRight = 'D';
+
+struct ScopedInput {
+    InputCommon::InputSubsystem input;
+    ScopedInput() {
+        input.Initialize();
+    }
+    ~ScopedInput() {
+        input.Shutdown();
+    }
+};
+
+Common::ParamPackage MakeMotionParam(float tilt_angle_deg = 45.0f,
+                                     float tilt_speed_deg_per_sec = 180.0f,
+                                     bool invert_up = false, bool toggle_up = false) {
+    Common::ParamPackage up_param{InputCommon::GenerateKeyboardParam(kKeyUp)};
+    up_param.Set("inverted", invert_up);
+    up_param.Set("toggle", toggle_up);
+
+    return Common::ParamPackage{
+        {"engine", "motion_from_button"},
+        {"up", up_param.Serialize()},
+        {"down", InputCommon::GenerateKeyboardParam(kKeyDown)},
+        {"left", InputCommon::GenerateKeyboardParam(kKeyLeft)},
+        {"right", InputCommon::GenerateKeyboardParam(kKeyRight)},
+        {"tilt_angle", std::to_string(tilt_angle_deg)},
+        {"tilt_speed", std::to_string(tilt_speed_deg_per_sec)},
+    };
+}
+
+float AccelLength(const Common::Input::MotionStatus& status) {
+    const float ax = status.accel.x.value;
+    const float ay = status.accel.y.value;
+    const float az = status.accel.z.value;
+    return std::sqrt(ax * ax + ay * ay + az * az);
+}
+
+Common::Input::MotionStatus Tick(InputCommon::InputSubsystem& input,
+                                 const Common::Input::MotionStatus& last_status, int& count,
+                                 std::chrono::milliseconds delay = std::chrono::milliseconds{20}) {
+    const int before = count;
+    std::this_thread::sleep_for(delay);
+    input.PumpEvents();
+    REQUIRE(count == before + 1);
+    return last_status;
+}
+
+} // namespace
+
+TEST_CASE("MotionFromButton rest state emits flat 1G gravity and zero gyro",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    auto device = Common::Input::CreateInputDevice(MakeMotionParam());
+    REQUIRE(device != nullptr);
+
+    Common::Input::MotionStatus last{};
+    int count = 0;
+    device->SetCallback({
+        .on_change =
+            [&](const Common::Input::CallbackStatus& cb) {
+                REQUIRE(cb.type == Common::Input::InputType::Motion);
+                last = cb.motion_status;
+                ++count;
+            },
+    });
+
+    const auto status = Tick(scoped.input, last, count);
+    REQUIRE(status.delta_timestamp >= 1000);
+    REQUIRE(status.delta_timestamp <= 50000);
+    REQUIRE(status.accel.x.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.accel.y.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.accel.z.value == Catch::Approx(-1.0f).margin(kTolerance));
+    REQUIRE(status.accel.z.raw_value == Catch::Approx(-1.0f).margin(kTolerance));
+    REQUIRE(status.gyro.x.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.gyro.y.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.gyro.z.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.gyro.x.properties.threshold == Catch::Approx(0.007f).margin(1.0e-6f));
+
+    Core::HID::MotionInput motion_input;
+    motion_input.SetAcceleration({status.accel.x.value, status.accel.y.value, status.accel.z.value});
+    motion_input.SetGyroscope({status.gyro.x.value, status.gyro.y.value, status.gyro.z.value});
+    motion_input.UpdateOrientation(status.delta_timestamp);
+    REQUIRE_FALSE(motion_input.IsMoving(Core::HID::MotionInput::IsAtRestStandard));
+}
+
+TEST_CASE("MotionFromButton forward and backward tilt ramp, settle, and return cleanly",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    constexpr float angle_deg = 45.0f;
+    constexpr float speed_deg_s = 720.0f;
+    constexpr float max_rad = angle_deg * kDegToRad;
+    constexpr float speed_rad = speed_deg_s * kDegToRad;
+    auto device = Common::Input::CreateInputDevice(MakeMotionParam(angle_deg, speed_deg_s));
+
+    Common::Input::MotionStatus last{};
+    int count = 0;
+    device->SetCallback({
+        .on_change =
+            [&](const Common::Input::CallbackStatus& cb) {
+                last = cb.motion_status;
+                ++count;
+            },
+    });
+
+    auto* kb = scoped.input.GetKeyboard();
+    REQUIRE(kb != nullptr);
+
+    // Ramp forward (up) until settled.
+    kb->PressKey(kKeyUp);
+    float expected_pitch = 0.0f;
+    bool saw_forward_gyro = false;
+    Common::Input::MotionStatus status{};
+    for (int i = 0; i < 6; ++i) {
+        status = Tick(scoped.input, last, count);
+        const float dt = static_cast<float>(status.delta_timestamp) / 1'000'000.0f;
+        const float next_pitch = std::min(expected_pitch + speed_rad * dt, max_rad);
+        const float d_pitch = (next_pitch - expected_pitch) / dt;
+        expected_pitch = next_pitch;
+
+        if (d_pitch > 0.1f) {
+            saw_forward_gyro = true;
+            REQUIRE(status.gyro.x.value < 0.0f);
+        }
+        REQUIRE(status.accel.x.value == Catch::Approx(0.0f).margin(kTolerance));
+        REQUIRE(status.accel.y.value == Catch::Approx(std::sin(expected_pitch)).margin(kTolerance));
+        REQUIRE(status.accel.z.value == Catch::Approx(-std::cos(expected_pitch)).margin(kTolerance));
+        REQUIRE(status.gyro.x.value == Catch::Approx(-d_pitch / kTwoPi).margin(kTolerance));
+        REQUIRE(status.gyro.y.value == Catch::Approx(0.0f).margin(kTolerance));
+        REQUIRE(status.gyro.z.value == Catch::Approx(0.0f).margin(kTolerance));
+    }
+    REQUIRE(saw_forward_gyro);
+    REQUIRE(expected_pitch == Catch::Approx(max_rad).margin(kTolerance));
+    REQUIRE(status.accel.y.value == Catch::Approx(std::sin(max_rad)).margin(kTolerance));
+    REQUIRE(status.accel.z.value == Catch::Approx(-std::cos(max_rad)).margin(kTolerance));
+    REQUIRE(status.gyro.x.value == Catch::Approx(0.0f).margin(kTolerance));
+
+    // Release and verify return to rest.
+    kb->ReleaseKey(kKeyUp);
+    bool saw_return_gyro = false;
+    for (int i = 0; i < 6; ++i) {
+        status = Tick(scoped.input, last, count);
+        if (status.gyro.x.value > 0.0f) {
+            saw_return_gyro = true;
+        }
+    }
+    REQUIRE(saw_return_gyro);
+    REQUIRE(status.accel.y.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.accel.z.value == Catch::Approx(-1.0f).margin(kTolerance));
+    REQUIRE(status.gyro.x.value == Catch::Approx(0.0f).margin(kTolerance));
+
+    // Tilt backward (down).
+    kb->PressKey(kKeyDown);
+    for (int i = 0; i < 6; ++i) {
+        status = Tick(scoped.input, last, count);
+    }
+    kb->ReleaseKey(kKeyDown);
+    REQUIRE(status.accel.y.value == Catch::Approx(-std::sin(max_rad)).margin(kTolerance));
+    REQUIRE(status.accel.z.value == Catch::Approx(-std::cos(max_rad)).margin(kTolerance));
+    REQUIRE(status.gyro.x.value == Catch::Approx(0.0f).margin(kTolerance));
+}
+
+TEST_CASE("MotionFromButton left and right tilt produce exact accel_x and gyro_y",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    constexpr float angle_deg = 30.0f;
+    constexpr float speed_deg_s = 720.0f;
+    constexpr float max_rad = angle_deg * kDegToRad;
+    auto device = Common::Input::CreateInputDevice(MakeMotionParam(angle_deg, speed_deg_s));
+
+    Common::Input::MotionStatus last{};
+    int count = 0;
+    device->SetCallback({
+        .on_change =
+            [&](const Common::Input::CallbackStatus& cb) {
+                last = cb.motion_status;
+                ++count;
+            },
+    });
+
+    auto* kb = scoped.input.GetKeyboard();
+    kb->PressKey(kKeyRight);
+    bool saw_right_gyro = false;
+    Common::Input::MotionStatus status{};
+    for (int i = 0; i < 6; ++i) {
+        status = Tick(scoped.input, last, count);
+        if (status.gyro.y.value > 0.0f) {
+            saw_right_gyro = true;
+        }
+    }
+    REQUIRE(saw_right_gyro);
+    REQUIRE(status.accel.x.value == Catch::Approx(std::sin(max_rad)).margin(kTolerance));
+    REQUIRE(status.accel.y.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.accel.z.value == Catch::Approx(-std::cos(max_rad)).margin(kTolerance));
+
+    kb->ReleaseKey(kKeyRight);
+    for (int i = 0; i < 6; ++i) {
+        status = Tick(scoped.input, last, count);
+    }
+    REQUIRE(status.accel.x.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.accel.z.value == Catch::Approx(-1.0f).margin(kTolerance));
+
+    kb->PressKey(kKeyLeft);
+    bool saw_left_gyro = false;
+    for (int i = 0; i < 6; ++i) {
+        status = Tick(scoped.input, last, count);
+        if (status.gyro.y.value < 0.0f) {
+            saw_left_gyro = true;
+        }
+    }
+    kb->ReleaseKey(kKeyLeft);
+    REQUIRE(saw_left_gyro);
+    REQUIRE(status.accel.x.value == Catch::Approx(-std::sin(max_rad)).margin(kTolerance));
+    REQUIRE(status.accel.z.value == Catch::Approx(-std::cos(max_rad)).margin(kTolerance));
+}
+
+TEST_CASE("MotionFromButton opposing keys cancel and diagonal preserves unit gravity",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    auto device = Common::Input::CreateInputDevice(MakeMotionParam(60.0f, 720.0f));
+
+    Common::Input::MotionStatus last{};
+    int count = 0;
+    device->SetCallback({
+        .on_change =
+            [&](const Common::Input::CallbackStatus& cb) {
+                last = cb.motion_status;
+                ++count;
+            },
+    });
+
+    auto* kb = scoped.input.GetKeyboard();
+    kb->PressKey(kKeyUp);
+    kb->PressKey(kKeyDown);
+    kb->PressKey(kKeyLeft);
+    kb->PressKey(kKeyRight);
+    auto status = Tick(scoped.input, last, count);
+    REQUIRE(status.accel.x.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.accel.y.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.accel.z.value == Catch::Approx(-1.0f).margin(kTolerance));
+    REQUIRE(status.gyro.x.value == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(status.gyro.y.value == Catch::Approx(0.0f).margin(kTolerance));
+
+    kb->ReleaseKey(kKeyDown);
+    kb->ReleaseKey(kKeyLeft);
+    for (int i = 0; i < 8; ++i) {
+        status = Tick(scoped.input, last, count);
+        REQUIRE(AccelLength(status) == Catch::Approx(1.0f).margin(kTolerance));
+    }
+    REQUIRE(status.accel.x.value > 0.5f);
+    REQUIRE(status.accel.y.value > 0.3f);
+    REQUIRE(status.accel.z.value < 0.0f);
+    REQUIRE(AccelLength(status) == Catch::Approx(1.0f).margin(kTolerance));
+
+    kb->ReleaseKey(kKeyUp);
+    kb->ReleaseKey(kKeyRight);
+}
+
+TEST_CASE("MotionFromButton clamps out-of-range params and respects inverted/toggle flags",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+
+    auto* kb = scoped.input.GetKeyboard();
+    REQUIRE(kb != nullptr);
+
+    // Clamping high tilt_angle (>85 -> 85) and low tilt_speed (<15 -> 15).
+    {
+        auto clamped_device = Common::Input::CreateInputDevice(MakeMotionParam(120.0f, 1.0f));
+        Common::Input::MotionStatus last{};
+        int count = 0;
+        clamped_device->SetCallback({
+            .on_change =
+                [&](const Common::Input::CallbackStatus& cb) {
+                    last = cb.motion_status;
+                    ++count;
+                },
+        });
+        kb->PressKey(kKeyUp);
+        const auto slow_status = Tick(scoped.input, last, count);
+        const float expected_min_gyro =
+            -(InputCommon::MotionFromButton::MinTiltSpeedDegreesPerSec * kDegToRad) / kTwoPi;
+        REQUIRE(slow_status.gyro.x.value == Catch::Approx(expected_min_gyro).margin(kTolerance));
+        kb->ReleaseKey(kKeyUp);
+    }
+
+    // Inverted up button tilts immediately without key held.
+    {
+        auto inverted_device =
+            Common::Input::CreateInputDevice(MakeMotionParam(85.0f, 720.0f, true, false));
+        Common::Input::MotionStatus last{};
+        int count = 0;
+        inverted_device->SetCallback({
+            .on_change =
+                [&](const Common::Input::CallbackStatus& cb) {
+                    last = cb.motion_status;
+                    ++count;
+                },
+        });
+        Common::Input::MotionStatus inv_status{};
+        for (int i = 0; i < 8; ++i) {
+            inv_status = Tick(scoped.input, last, count);
+        }
+        REQUIRE(inv_status.accel.y.value ==
+                Catch::Approx(std::sin(85.0f * kDegToRad)).margin(kTolerance));
+        REQUIRE(inv_status.accel.z.value ==
+                Catch::Approx(-std::cos(85.0f * kDegToRad)).margin(kTolerance));
+    }
+
+    // Toggle up button latches on press and releases on second press.
+    {
+        auto toggle_device =
+            Common::Input::CreateInputDevice(MakeMotionParam(45.0f, 720.0f, false, true));
+        Common::Input::MotionStatus last{};
+        int count = 0;
+        toggle_device->SetCallback({
+            .on_change =
+                [&](const Common::Input::CallbackStatus& cb) {
+                    last = cb.motion_status;
+                    ++count;
+                },
+        });
+        kb->PressKey(kKeyUp);
+        (void)Tick(scoped.input, last, count);
+        kb->ReleaseKey(kKeyUp);
+        Common::Input::MotionStatus tog_status{};
+        for (int i = 0; i < 6; ++i) {
+            tog_status = Tick(scoped.input, last, count);
+        }
+        REQUIRE(tog_status.accel.y.value ==
+                Catch::Approx(std::sin(45.0f * kDegToRad)).margin(kTolerance));
+
+        kb->PressKey(kKeyUp);
+        (void)Tick(scoped.input, last, count);
+        kb->ReleaseKey(kKeyUp);
+        for (int i = 0; i < 6; ++i) {
+            tog_status = Tick(scoped.input, last, count);
+        }
+        REQUIRE(tog_status.accel.y.value == Catch::Approx(0.0f).margin(kTolerance));
+        REQUIRE(tog_status.accel.z.value == Catch::Approx(-1.0f).margin(kTolerance));
+    }
+}
+
+TEST_CASE("MotionFromButton integrates end-to-end through EmulatedController",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    const auto saved_player = Settings::values.players.GetValue()[0];
+    SCOPE_EXIT {
+        Settings::values.players.GetValue()[0] = saved_player;
+    };
+
+    auto& player = Settings::values.players.GetValue()[0];
+    player.connected = true;
+    player.controller_type = Settings::ControllerType::ProController;
+    player.motions[Settings::NativeMotion::MotionLeft] = MakeMotionParam(45.0f, 720.0f).Serialize();
+
+    Core::HID::EmulatedController controller(Core::HID::NpadIdType::Player1);
+    controller.ReloadFromSettings();
+
+    auto* kb = scoped.input.GetKeyboard();
+    REQUIRE(kb != nullptr);
+    kb->PressKey(kKeyUp);
+    for (int i = 0; i < 8; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        scoped.input.PumpEvents();
+    }
+    const auto motion_left = controller.GetMotionValues()[Settings::NativeMotion::MotionLeft];
+    const auto tilted = motion_left.emulated.GetAcceleration();
+    INFO("motion param: " << controller.GetMotionParam(Settings::NativeMotion::MotionLeft).Serialize());
+    INFO("raw dt=" << motion_left.raw_status.delta_timestamp
+         << " accel=(" << motion_left.raw_status.accel.x.value << ","
+         << motion_left.raw_status.accel.y.value << ","
+         << motion_left.raw_status.accel.z.value << ")");
+    REQUIRE(tilted[1] == Catch::Approx(std::sin(45.0f * kDegToRad)).margin(kTolerance));
+    REQUIRE(tilted[2] == Catch::Approx(-std::cos(45.0f * kDegToRad)).margin(kTolerance));
+
+    kb->ReleaseKey(kKeyUp);
+    for (int i = 0; i < 8; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds{20});
+        scoped.input.PumpEvents();
+    }
+    const auto restored =
+        controller.GetMotionValues()[Settings::NativeMotion::MotionLeft].emulated.GetAcceleration();
+    REQUIRE(restored[1] == Catch::Approx(0.0f).margin(kTolerance));
+    REQUIRE(restored[2] == Catch::Approx(-1.0f).margin(kTolerance));
+}

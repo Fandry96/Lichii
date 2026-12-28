@@ -203,6 +203,9 @@ bool MappingFactory::IsDriverValid(const MappingData& data) const {
         return false;
     }
     // The following drivers don't need to be mapped
+    if (data.engine == "motion_from_button") {
+        return false;
+    }
     if (data.engine == "touch_from_button") {
         return false;
     }

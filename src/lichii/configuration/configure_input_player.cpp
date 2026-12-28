@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <utility>
 #include <QDialogButtonBox>
@@ -30,11 +31,13 @@
 #include "input_common/drivers/joycon2link.h"
 #include "input_common/drivers/keyboard.h"
 #include "input_common/drivers/mouse.h"
+#include "input_common/helpers/motion_from_buttons.h"
 #include "input_common/main.h"
 #include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_input_advanced.h"
 #include "lichii/configuration/configure_input_player.h"
 #include "lichii/configuration/configure_input_player_widget.h"
+#include "lichii/configuration/configure_motion_from_buttons.h"
 #include "lichii/configuration/configure_mouse_panning.h"
 #include "lichii/configuration/input_profiles.h"
 #include "lichii/spotlight/big_picture.h"
@@ -563,6 +566,21 @@ QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
     const QString turbo = QString::fromStdString(param.Get("turbo", false) ? "$" : "");
     const auto common_button_name = input_subsystem->GetButtonName(param);
 
+    if (param.Get("engine", "") == "motion_from_button") {
+        const auto dir_label = [this, &param](const char* key) {
+            const Common::ParamPackage dir_param{param.Get(key, "")};
+            if (!dir_param.Has("engine")) {
+                return QStringLiteral("-");
+            }
+            if (dir_param.Get("engine", "") == "motion_from_button") {
+                return QObject::tr("[invalid]");
+            }
+            return ButtonToText(dir_param);
+        };
+        return QObject::tr("Keys (%1/%2/%3/%4)")
+            .arg(dir_label("up"), dir_label("down"), dir_label("left"), dir_label("right"));
+    }
+
     // Retrieve the names from Qt
     if (param.Get("engine", "") == "keyboard") {
         const QString button_str = GetKeyName(param.Get("code", 0));
@@ -916,7 +934,19 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                     context_menu.addAction(MenuIcon("x"), tr("Clear"), [&] {
                         emulated_controller->SetMotionParam(motion_id, {});
                         motion_map[motion_id]->setText(tr("[not set]"));
+                        motion_map[motion_id]->setToolTip({});
                     });
+                    context_menu.addAction(
+                        MenuIcon("keyboard"), tr("Configure directional keys..."), [&] {
+                            ConfigureMotionFromButtons dialog(
+                                this, input_subsystem, param,
+                                [this](const Common::ParamPackage& p) { return ButtonToText(p); });
+                            if (dialog.exec() == QDialog::Accepted) {
+                                emulated_controller->SetMotionParam(motion_id,
+                                                                    dialog.GetMotionParam());
+                                UpdateUI();
+                            }
+                        });
                     if (param.Has("motion")) {
                         context_menu.addAction(MenuIcon("sliders-horizontal"), tr("Set gyro threshold"), [&] {
                             const int gyro_threshold =
@@ -1862,6 +1892,36 @@ void ConfigureInputPlayer::UpdateUI() {
     for (int motion_id = 0; motion_id < Settings::NativeMotion::NumMotions; ++motion_id) {
         const Common::ParamPackage param = emulated_controller->GetMotionParam(motion_id);
         motion_map[motion_id]->setText(ButtonToText(param));
+        if (param.Get("engine", "") == "motion_from_button") {
+            const auto dir_label = [this, &param](const char* key) {
+                const Common::ParamPackage dir_param{param.Get(key, "")};
+                if (!dir_param.Has("engine")) {
+                    return QObject::tr("[not set]");
+                }
+                if (dir_param.Get("engine", "") == "motion_from_button") {
+                    return QObject::tr("[invalid]");
+                }
+                return ButtonToText(dir_param);
+            };
+            const float tilt_angle = std::clamp(
+                param.Get("tilt_angle", InputCommon::MotionFromButton::DefaultTiltAngleDegrees),
+                InputCommon::MotionFromButton::MinTiltAngleDegrees,
+                InputCommon::MotionFromButton::MaxTiltAngleDegrees);
+            const float tilt_speed = std::clamp(
+                param.Get("tilt_speed",
+                          InputCommon::MotionFromButton::DefaultTiltSpeedDegreesPerSec),
+                InputCommon::MotionFromButton::MinTiltSpeedDegreesPerSec,
+                InputCommon::MotionFromButton::MaxTiltSpeedDegreesPerSec);
+            motion_map[motion_id]->setToolTip(
+                tr("Directional Motion Keys\nUp: %1\nDown: %2\nLeft: %3\nRight: %4\n"
+                   "Tilt angle: %5\u00B0 | Speed: %6\u00B0/s")
+                    .arg(dir_label("up"), dir_label("down"), dir_label("left"),
+                         dir_label("right"))
+                    .arg(static_cast<int>(std::lround(tilt_angle)))
+                    .arg(static_cast<int>(std::lround(tilt_speed))));
+        } else {
+            motion_map[motion_id]->setToolTip({});
+        }
     }
 
     for (int analog_id = 0; analog_id < Settings::NativeAnalog::NumAnalogs; ++analog_id) {

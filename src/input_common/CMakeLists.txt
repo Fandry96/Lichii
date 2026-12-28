@@ -23,6 +23,8 @@ add_library(input_common STATIC
     drivers/virtual_gamepad.cpp
     drivers/virtual_gamepad.h
     helpers/joycon2link_wire.h
+    helpers/motion_from_buttons.cpp
+    helpers/motion_from_buttons.h
     helpers/rumble_mapping.cpp
     helpers/rumble_mapping.h
     helpers/stick_from_buttons.cpp
