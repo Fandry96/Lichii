@@ -14,6 +14,7 @@
 #include "common/joycon2link_optical.h"
 #include "common/logging.h"
 #include "common/settings.h"
+#include "hid_core/frontend/button_bindings.h"
 #include "input_common/drivers/joycon2link.h"
 #include "input_common/helpers/joycon2link_wire.h"
 
@@ -107,35 +108,55 @@ void KeepCustomJoyCon2LinkBindings(JoyCon2LinkBindings& target, const JoyCon2Lin
             if (SameParams(param, base[i])) {
                 continue;
             }
-            // A second binding ("alt") may read the other hand, so each binding follows the hand
-            // it reads. A second binding from another engine stays with the first one.
-            Common::ParamPackage first = param;
-            first.Erase("alt");
-            const bool has_alt = param.Has("alt");
-            const auto alt = has_alt ? Common::ParamPackage{param.Get("alt", "")}
-                                     : Common::ParamPackage{};
-            const bool alt_direct = alt.Get("engine", "") == "joycon2link";
+            // Extra bindings ("alt", "alt2", ...) may read the other hand, so each binding
+            // follows the hand it reads. Extra bindings from another engine stay with the first.
+            const auto first = Core::HID::StripExtraButtonBindings(param);
+            const auto extras = Core::HID::GetExtraButtonBindings(param);
+            std::vector<Common::ParamPackage> kept_extras;
+            std::vector<Common::ParamPackage> non_direct_extras;
+            for (const auto& extra : extras) {
+                if (extra.Get("engine", "") != "joycon2link") {
+                    non_direct_extras.push_back(extra);
+                } else if (reads_hand(extra)) {
+                    kept_extras.push_back(extra);
+                }
+            }
             if (reads_hand(first)) {
-                if (!has_alt || !alt_direct || reads_hand(alt)) {
-                    to[i] = param;
-                } else if (!SameParams(first, base[i])) {
-                    to[i] = first;
+                Common::ParamPackage result = first;
+                kept_extras.insert(kept_extras.end(), non_direct_extras.begin(),
+                                   non_direct_extras.end());
+                Core::HID::SetExtraButtonBindings(result, kept_extras);
+                if (!SameParams(result, base[i])) {
+                    to[i] = std::move(result);
                 }
                 continue;
             }
-            if (!alt_direct || !reads_hand(alt)) {
+            if (kept_extras.empty()) {
                 continue;
             }
             if (!to[i].Has("engine")) {
-                to[i] = alt;
+                Common::ParamPackage result = kept_extras.front();
+                kept_extras.erase(kept_extras.begin());
+                Core::HID::SetExtraButtonBindings(result, kept_extras);
+                to[i] = std::move(result);
                 continue;
             }
-            Common::ParamPackage to_first = to[i];
-            to_first.Erase("alt");
-            if (!SameParams(to_first, alt)) {
-                to_first.Set("alt", alt.Serialize());
-                to[i] = to_first;
+            const auto to_first = Core::HID::StripExtraButtonBindings(to[i]);
+            auto to_extras = Core::HID::GetExtraButtonBindings(to[i]);
+            for (const auto& extra : kept_extras) {
+                if (SameParams(to_first, extra)) {
+                    continue;
+                }
+                if (std::ranges::any_of(to_extras, [&](const auto& existing) {
+                        return SameParams(existing, extra);
+                    })) {
+                    continue;
+                }
+                if (to_extras.size() < Core::HID::MaxExtraButtonBindings) {
+                    to_extras.push_back(extra);
+                }
             }
+            Core::HID::SetExtraButtonBindings(to[i], to_extras);
         }
     };
     keep(target.buttons, previous.buttons, defaults.buttons);

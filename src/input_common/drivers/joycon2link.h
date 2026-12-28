@@ -31,8 +31,9 @@ JoyCon2LinkBindings JoyCon2LinkBindingsFromMappings(const ButtonMapping& buttons
 
 // Copies into 'target' each binding of 'previous' that reads JoyCon2Link Direct hand 'hand'
 // (0 = left, 1 = right, -1 = either) and differs from 'defaults', the default mapping of the Direct
-// device 'previous' was set up from. Those are the bindings the user customized. A button's second
-// binding ("alt") is kept by the hand it reads, so a Split leaves it on the player with that hand.
+// device 'previous' was set up from. Those are the bindings the user customized. Extra button
+// bindings ("alt", "alt2", ...) are kept by the hand they read, so a Split leaves each on the
+// player with that hand.
 void KeepCustomJoyCon2LinkBindings(JoyCon2LinkBindings& target, const JoyCon2LinkBindings& previous,
                                    const JoyCon2LinkBindings& defaults, int hand);
 

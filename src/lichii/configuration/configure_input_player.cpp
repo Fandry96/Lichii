@@ -23,6 +23,7 @@
 #include "common/assert.h"
 #include "common/param_package.h"
 #include "common/settings.h"
+#include "hid_core/frontend/button_bindings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "hid_core/hid_types.h"
@@ -396,6 +397,11 @@ QIcon MenuIcon(const char* name) {
     return Spotlight::Icon(QString::fromLatin1(name), Spotlight::Color::MenuInk(), 16);
 }
 
+void SetButtonTextAndToolTip(QPushButton* button, const QString& text, bool has_extras) {
+    button->setText(text);
+    button->setToolTip(has_extras ? text : QString{});
+}
+
 void SetAnalogParam(const Common::ParamPackage& input_param, Common::ParamPackage& analog_param,
                     const std::string& button_name) {
     // The poller returned a complete axis, so set all the buttons
@@ -527,11 +533,13 @@ void InputBindingButton::paintEvent(QPaintEvent*) {
 }
 
 QString ConfigureInputPlayer::ButtonToText(const Common::ParamPackage& param) {
-    if (param.Has("alt")) {
-        Common::ParamPackage first = param;
-        first.Erase("alt");
-        return QStringLiteral("%1 / %2").arg(
-            ButtonToText(first), ButtonToText(Common::ParamPackage{param.Get("alt", "")}));
+    if (const auto extras = Core::HID::GetExtraButtonBindings(param); !extras.empty()) {
+        QString text = ButtonToText(Core::HID::StripExtraButtonBindings(param));
+        for (const auto& extra : extras) {
+            text += QStringLiteral(" / ");
+            text += ButtonToText(extra);
+        }
+        return text;
     }
     if (!param.Has("engine")) {
         return QObject::tr("[not set]");
@@ -760,12 +768,11 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
         }
 
         const auto bind = [=, this](const Common::ParamPackage& params) {
-            // Rebinding the button keeps its second binding.
+            // Rebinding the button keeps all existing extra bindings.
             const auto old_param = emulated_controller->GetButtonParam(button_id);
-            Common::ParamPackage new_param = params;
-            if (old_param.Has("alt")) {
-                new_param.Set("alt", old_param.Get("alt", ""));
-            }
+            Common::ParamPackage new_param = Core::HID::StripExtraButtonBindings(params);
+            const auto extras = Core::HID::GetExtraButtonBindings(old_param);
+            Core::HID::SetExtraButtonBindings(new_param, extras);
             emulated_controller->SetButtonParam(button_id, new_param);
         };
         connect(button, &QPushButton::clicked, [=, this] {
@@ -777,9 +784,15 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                 [=, this](const QPoint& menu_location) {
                     Spotlight::Menu context_menu;
                     Common::ParamPackage param = emulated_controller->GetButtonParam(button_id);
+                    const auto extras = Core::HID::GetExtraButtonBindings(param);
+                    const auto update_button = [=, this](const Common::ParamPackage& new_param) {
+                        SetButtonTextAndToolTip(button_map[button_id], ButtonToText(new_param),
+                                                Core::HID::HasExtraButtonBindings(new_param));
+                        emulated_controller->SetButtonParam(button_id, new_param);
+                    };
                     context_menu.addAction(MenuIcon("x"), tr("Clear"), [&] {
                         emulated_controller->SetButtonParam(button_id, {});
-                        button_map[button_id]->setText(tr("[not set]"));
+                        SetButtonTextAndToolTip(button_map[button_id], tr("[not set]"), false);
                     });
                     // Escape cancels a mapping, so it can't be chosen by pressing it.
                     const Common::ParamPackage escape{
@@ -790,57 +803,71 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                             UpdateUI();
                         });
                     }
-                    if (param.Has("engine")) {
-                        context_menu.addAction(tr("Set second binding"), [&] {
+                    if (param.Has("engine") &&
+                        extras.size() < Core::HID::MaxExtraButtonBindings) {
+                        context_menu.addAction(tr("Add extra binding"), [&] {
                             HandleClick(
                                 button_map[button_id], button_id,
                                 [=, this](const Common::ParamPackage& params) {
                                     auto new_param = emulated_controller->GetButtonParam(button_id);
-                                    new_param.Set("alt", params.Serialize());
+                                    Core::HID::AppendExtraButtonBinding(new_param, params);
                                     emulated_controller->SetButtonParam(button_id, new_param);
                                 },
                                 InputCommon::Polling::InputType::Button);
                         });
                     }
-                    if (param.Has("alt")) {
-                        context_menu.addAction(tr("Clear second binding"), [&] {
-                            param.Erase("alt");
-                            button_map[button_id]->setText(ButtonToText(param));
-                            emulated_controller->SetButtonParam(button_id, param);
+                    if (extras.size() == 1) {
+                        context_menu.addAction(
+                            tr("Remove extra binding (%1)").arg(ButtonToText(extras[0])), [&] {
+                                Core::HID::RemoveExtraButtonBinding(param, 0);
+                                update_button(param);
+                            });
+                    } else if (extras.size() >= 2) {
+                        auto* remove_menu =
+                            context_menu.AddSubmenu(MenuIcon("x"), tr("Remove extra binding"));
+                        for (std::size_t i = 0; i < extras.size(); ++i) {
+                            remove_menu->addAction(
+                                tr("Binding %1: %2")
+                                    .arg(static_cast<int>(i + 2))
+                                    .arg(ButtonToText(extras[i])),
+                                [&, i] {
+                                    Core::HID::RemoveExtraButtonBinding(param, i);
+                                    update_button(param);
+                                });
+                        }
+                        remove_menu->addSeparator();
+                        remove_menu->addAction(tr("Clear all extra bindings"), [&] {
+                            Core::HID::ClearExtraButtonBindings(param);
+                            update_button(param);
                         });
                     }
                     if (param.Has("code") || param.Has("button") || param.Has("hat")) {
                         context_menu.addAction(MenuIcon("arrows-down-up"), tr("Invert button"), [&] {
                             const bool invert_value = !param.Get("inverted", false);
                             param.Set("inverted", invert_value);
-                            button_map[button_id]->setText(ButtonToText(param));
-                            emulated_controller->SetButtonParam(button_id, param);
+                            update_button(param);
                         });
                         context_menu.addAction(MenuIcon("toggle-left"), tr("Toggle button"), [&] {
                             const bool toggle_value = !param.Get("toggle", false);
                             param.Set("toggle", toggle_value);
-                            button_map[button_id]->setText(ButtonToText(param));
-                            emulated_controller->SetButtonParam(button_id, param);
+                            update_button(param);
                         });
                         context_menu.addAction(MenuIcon("lightning"), tr("Turbo button"), [&] {
                             const bool turbo_value = !param.Get("turbo", false);
                             param.Set("turbo", turbo_value);
-                            button_map[button_id]->setText(ButtonToText(param));
-                            emulated_controller->SetButtonParam(button_id, param);
+                            update_button(param);
                         });
                     }
                     if (param.Has("axis")) {
                         context_menu.addAction(MenuIcon("arrows-left-right"), tr("Invert axis"), [&] {
                             const bool toggle_value = !(param.Get("invert", "+") == "-");
                             param.Set("invert", toggle_value ? "-" : "+");
-                            button_map[button_id]->setText(ButtonToText(param));
-                            emulated_controller->SetButtonParam(button_id, param);
+                            update_button(param);
                         });
                         context_menu.addAction(MenuIcon("arrows-down-up"), tr("Invert button"), [&] {
                             const bool invert_value = !param.Get("inverted", false);
                             param.Set("inverted", invert_value);
-                            button_map[button_id]->setText(ButtonToText(param));
-                            emulated_controller->SetButtonParam(button_id, param);
+                            update_button(param);
                         });
                         context_menu.addAction(MenuIcon("sliders-horizontal"), tr("Set threshold"), [&] {
                             const int button_threshold =
@@ -859,8 +886,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                         context_menu.addAction(MenuIcon("toggle-left"), tr("Toggle axis"), [&] {
                             const bool toggle_value = !param.Get("toggle", false);
                             param.Set("toggle", toggle_value);
-                            button_map[button_id]->setText(ButtonToText(param));
-                            emulated_controller->SetButtonParam(button_id, param);
+                            update_button(param);
                         });
                     }
                     context_menu.exec(button_map[button_id]->mapToGlobal(menu_location));
@@ -1743,7 +1769,8 @@ void ConfigureInputPlayer::ClearAll() {
 void ConfigureInputPlayer::UpdateUI() {
     for (int button = 0; button < Settings::NativeButton::NumButtons; ++button) {
         const Common::ParamPackage param = emulated_controller->GetButtonParam(button);
-        button_map[button]->setText(ButtonToText(param));
+        SetButtonTextAndToolTip(button_map[button], ButtonToText(param),
+                                Core::HID::HasExtraButtonBindings(param));
     }
 
     const Common::ParamPackage ZL_param =

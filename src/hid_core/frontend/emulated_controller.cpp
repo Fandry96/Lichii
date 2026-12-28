@@ -15,6 +15,7 @@
 #include "common/settings.h"
 #include "common/thread.h"
 #include "common/assert.h"
+#include "hid_core/frontend/button_bindings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/frontend/input_converter.h"
 #include "hid_core/hid_core.h"
@@ -41,23 +42,28 @@ bool TriggerHeld(const Common::Input::TriggerStatus& trigger) {
     return trigger.pressed.value || trigger.analog.value > ReleaseThreshold;
 }
 
-// A button with a second binding ("alt" in its params) is pressed while either binding is.
-class ButtonPairDevice final : public Common::Input::InputDevice {
+// A button with extra bindings ("alt", "alt2", ...) is pressed while any binding is.
+class MultiButtonDevice final : public Common::Input::InputDevice {
 public:
-    ButtonPairDevice(std::unique_ptr<Common::Input::InputDevice> first_,
-                     std::unique_ptr<Common::Input::InputDevice> second_)
-        : first(std::move(first_)), second(std::move(second_)) {
-        first->SetCallback({.on_change = [this](const Common::Input::CallbackStatus& status) {
-            Update(first_state, status);
-        }});
-        second->SetCallback({.on_change = [this](const Common::Input::CallbackStatus& status) {
-            Update(second_state, status);
-        }});
+    explicit MultiButtonDevice(std::vector<std::unique_ptr<Common::Input::InputDevice>> devices_)
+        : states(devices_.size()), devices(std::move(devices_)) {
+        for (std::size_t index = 0; index < devices.size(); ++index) {
+            if (!devices[index]) {
+                continue;
+            }
+            devices[index]->SetCallback(
+                {.on_change = [this, index](const Common::Input::CallbackStatus& status) {
+                    Update(index, status);
+                }});
+        }
     }
 
     void ForceUpdate() override {
-        first->ForceUpdate();
-        second->ForceUpdate();
+        for (const auto& device : devices) {
+            if (device) {
+                device->ForceUpdate();
+            }
+        }
     }
 
 private:
@@ -69,10 +75,11 @@ private:
         bool locked{};
     };
 
-    void Update(BindingState& binding, const Common::Input::CallbackStatus& status) {
+    void Update(std::size_t index, const Common::Input::CallbackStatus& status) {
         // Callbacks can come from different input threads.
         std::scoped_lock lock{update_mutex};
 
+        auto& binding = states[index];
         // TransformToButton applies each binding's own inversion.
         const auto button = TransformToButton(status);
         binding.turbo = button.turbo;
@@ -89,9 +96,15 @@ private:
         }
 
         // Turbo only while every pressed binding has it.
-        const bool pressed = first_state.pressed || second_state.pressed;
-        const bool turbo = pressed && (!first_state.pressed || first_state.turbo) &&
-                           (!second_state.pressed || second_state.turbo);
+        bool pressed = false;
+        bool turbo = true;
+        for (const auto& state : states) {
+            if (state.pressed) {
+                pressed = true;
+                turbo = turbo && state.turbo;
+            }
+        }
+        turbo = pressed && turbo;
         TriggerOnChange({
             .type = Common::Input::InputType::Button,
             .button_status = {.value = pressed, .turbo = turbo},
@@ -100,21 +113,23 @@ private:
 
     // Declared before the devices so they are destroyed after the devices' callbacks.
     std::mutex update_mutex;
-    BindingState first_state{};
-    BindingState second_state{};
-    std::unique_ptr<Common::Input::InputDevice> first;
-    std::unique_ptr<Common::Input::InputDevice> second;
+    std::vector<BindingState> states;
+    std::vector<std::unique_ptr<Common::Input::InputDevice>> devices;
 };
 
 std::unique_ptr<Common::Input::InputDevice> CreateButtonDevice(const Common::ParamPackage& params) {
-    if (!params.Has("alt")) {
-        return Common::Input::CreateInputDevice(params);
+    const auto extras = GetExtraButtonBindings(params);
+    const Common::ParamPackage primary = StripExtraButtonBindings(params);
+    if (extras.empty()) {
+        return Common::Input::CreateInputDevice(primary);
     }
-    Common::ParamPackage first = params;
-    first.Erase("alt");
-    const Common::ParamPackage second{params.Get("alt", "")};
-    return std::make_unique<ButtonPairDevice>(Common::Input::CreateInputDevice(first),
-                                              Common::Input::CreateInputDevice(second));
+    std::vector<std::unique_ptr<Common::Input::InputDevice>> devices;
+    devices.reserve(1 + extras.size());
+    devices.push_back(Common::Input::CreateInputDevice(primary));
+    for (const auto& extra : extras) {
+        devices.push_back(Common::Input::CreateInputDevice(extra));
+    }
+    return std::make_unique<MultiButtonDevice>(std::move(devices));
 }
 } // namespace
 
@@ -843,12 +858,13 @@ void EmulatedController::RestoreConfig() {
 
 std::vector<Common::ParamPackage> EmulatedController::GetMappedDevices() const {
     std::vector<Common::ParamPackage> devices;
-    // Second bindings can be on another device.
-    std::vector<Common::ParamPackage> all_button_params(button_params.begin(), button_params.end());
+    // Extra bindings can be on other devices.
+    std::vector<Common::ParamPackage> all_button_params;
+    all_button_params.reserve(button_params.size());
     for (const auto& param : button_params) {
-        if (param.Has("alt")) {
-            all_button_params.emplace_back(param.Get("alt", ""));
-        }
+        all_button_params.push_back(StripExtraButtonBindings(param));
+        const auto extras = GetExtraButtonBindings(param);
+        all_button_params.insert(all_button_params.end(), extras.begin(), extras.end());
     }
     for (const auto& param : all_button_params) {
         if (!param.Has("engine")) {

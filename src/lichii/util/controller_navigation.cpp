@@ -11,6 +11,7 @@
 
 #include "common/settings.h"
 #include "common/settings_input.h"
+#include "hid_core/frontend/button_bindings.h"
 #include "hid_core/frontend/emulated_controller.h"
 #include "hid_core/hid_core.h"
 #include "input_common/main.h"
@@ -45,7 +46,7 @@ public:
                 }
                 const auto binding = read_binding();
                 if (binding.Has("guid") && binding.Get("engine", "") != "sdl" &&
-                    !binding.Has("alt")) {
+                    !Core::HID::HasExtraButtonBindings(binding)) {
                     nav.gamepads->SelectGamepad(0);
                 }
             },

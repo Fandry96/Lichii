@@ -5,6 +5,7 @@
 
 add_library(hid_core STATIC
     resources/six_axis/sensor_info.h
+    frontend/button_bindings.h
     frontend/emulated_console.cpp
     frontend/emulated_console.h
     frontend/emulated_controller.cpp
