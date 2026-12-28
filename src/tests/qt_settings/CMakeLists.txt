@@ -15,6 +15,7 @@ add_executable(qt_settings_tests
     ../../lichii/configuration/configure_input_per_game.cpp
     ../../lichii/configuration/configure_input_player.cpp
     ../../lichii/configuration/configure_input_player_widget.cpp
+    ../../lichii/configuration/configure_motion_from_buttons.cpp
     ../../lichii/configuration/configure_mouse_panning.cpp
     ../../lichii/configuration/configure_touch_from_button.cpp
     ../../lichii/configuration/configure_touch_widget.h

@@ -12,15 +12,18 @@
 #include <QHBoxLayout>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QMouseEvent>
 #include <QPushButton>
 #include <QSpinBox>
 #include <QTimer>
 #include <QVBoxLayout>
 
 #include "input_common/drivers/keyboard.h"
+#include "input_common/drivers/mouse.h"
 #include "input_common/helpers/motion_from_buttons.h"
 #include "input_common/input_poller.h"
 #include "input_common/main.h"
+#include "lichii/bootmanager.h"
 #include "lichii/configuration/configure_input_player.h"
 #include "lichii/configuration/configure_motion_from_buttons.h"
 #include "lichii/spotlight/menu.h"
@@ -44,8 +47,8 @@ ConfigureMotionFromButtons::ConfigureMotionFromButtons(
     QWidget* parent, InputCommon::InputSubsystem* input_subsystem_,
     const Common::ParamPackage& current_param, ParamFormatter formatter_)
     : Spotlight::Dialog(parent), input_subsystem{input_subsystem_},
-      formatter{std::move(formatter_)}, timeout_timer{std::make_unique<QTimer>(this)},
-      poll_timer{std::make_unique<QTimer>(this)} {
+      formatter{std::move(formatter_)}, original_param{current_param},
+      timeout_timer{std::make_unique<QTimer>(this)}, poll_timer{std::make_unique<QTimer>(this)} {
     setWindowTitle(tr("Directional Motion Keys"));
     SetIcon(QStringLiteral("keyboard"), Spotlight::Color::Accent());
     SetSubtitle(tr("Simulate controller tilting with four keys"));
@@ -59,15 +62,20 @@ ConfigureMotionFromButtons::ConfigureMotionFromButtons(
         }
     }
 
-    const float initial_angle = std::clamp(
-        current_param.Get("tilt_angle", InputCommon::MotionFromButton::DefaultTiltAngleDegrees),
-        InputCommon::MotionFromButton::MinTiltAngleDegrees,
-        InputCommon::MotionFromButton::MaxTiltAngleDegrees);
-    const float initial_speed = std::clamp(
-        current_param.Get("tilt_speed",
-                          InputCommon::MotionFromButton::DefaultTiltSpeedDegreesPerSec),
-        InputCommon::MotionFromButton::MinTiltSpeedDegreesPerSec,
-        InputCommon::MotionFromButton::MaxTiltSpeedDegreesPerSec);
+    const float raw_angle =
+        current_param.Get("tilt_angle", InputCommon::MotionFromButton::DefaultTiltAngleDegrees);
+    const float initial_angle = std::isfinite(raw_angle)
+                                    ? std::clamp(raw_angle,
+                                                 InputCommon::MotionFromButton::MinTiltAngleDegrees,
+                                                 InputCommon::MotionFromButton::MaxTiltAngleDegrees)
+                                    : InputCommon::MotionFromButton::DefaultTiltAngleDegrees;
+    const float raw_speed = current_param.Get(
+        "tilt_speed", InputCommon::MotionFromButton::DefaultTiltSpeedDegreesPerSec);
+    const float initial_speed =
+        std::isfinite(raw_speed)
+            ? std::clamp(raw_speed, InputCommon::MotionFromButton::MinTiltSpeedDegreesPerSec,
+                         InputCommon::MotionFromButton::MaxTiltSpeedDegreesPerSec)
+            : InputCommon::MotionFromButton::DefaultTiltSpeedDegreesPerSec;
 
     auto* layout = new QVBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
@@ -184,6 +192,9 @@ Common::ParamPackage ConfigureMotionFromButtons::GetMotionParam() const {
         }
     }
     if (!any_bound) {
+        if (original_param.Get("engine", "") != "motion_from_button") {
+            return original_param;
+        }
         return {};
     }
 
@@ -203,6 +214,46 @@ Common::ParamPackage ConfigureMotionFromButtons::GetMotionParam() const {
 void ConfigureMotionFromButtons::closeEvent(QCloseEvent* event) {
     FinishCapture({}, true);
     event->accept();
+}
+
+void ConfigureMotionFromButtons::mousePressEvent(QMouseEvent* event) {
+    if (active_direction == Count || event == nullptr) {
+        Spotlight::Dialog::mousePressEvent(event);
+        return;
+    }
+    event->accept();
+    if (input_subsystem != nullptr && input_subsystem->GetMouse() != nullptr) {
+        const auto button = GRenderWindow::QtButtonToMouseButton(event->button());
+        if (button != InputCommon::MouseButton::Undefined) {
+            last_pressed_mouse_button = button;
+            input_subsystem->GetMouse()->PressButton(0, 0, button);
+            input_subsystem->GetMouse()->NotifyChanged();
+        }
+    }
+}
+
+void ConfigureMotionFromButtons::mouseReleaseEvent(QMouseEvent* event) {
+    if (active_direction == Count || event == nullptr) {
+        if (last_pressed_mouse_button.has_value() && input_subsystem != nullptr &&
+            input_subsystem->GetMouse() != nullptr) {
+            input_subsystem->GetMouse()->ReleaseButton(*last_pressed_mouse_button);
+            input_subsystem->GetMouse()->NotifyChanged();
+            last_pressed_mouse_button.reset();
+        }
+        Spotlight::Dialog::mouseReleaseEvent(event);
+        return;
+    }
+    event->accept();
+    if (input_subsystem != nullptr && input_subsystem->GetMouse() != nullptr) {
+        const auto button = GRenderWindow::QtButtonToMouseButton(event->button());
+        if (button != InputCommon::MouseButton::Undefined) {
+            input_subsystem->GetMouse()->ReleaseButton(button);
+            input_subsystem->GetMouse()->NotifyChanged();
+            if (last_pressed_mouse_button == button) {
+                last_pressed_mouse_button.reset();
+            }
+        }
+    }
 }
 
 void ConfigureMotionFromButtons::keyPressEvent(QKeyEvent* event) {
@@ -275,6 +326,12 @@ void ConfigureMotionFromButtons::FinishCapture(const Common::ParamPackage& param
         input_subsystem->GetKeyboard() != nullptr) {
         input_subsystem->GetKeyboard()->ReleaseKey(last_pressed_key);
         last_pressed_key = 0;
+    }
+    if (last_pressed_mouse_button.has_value() && input_subsystem != nullptr &&
+        input_subsystem->GetMouse() != nullptr) {
+        input_subsystem->GetMouse()->ReleaseButton(*last_pressed_mouse_button);
+        input_subsystem->GetMouse()->NotifyChanged();
+        last_pressed_mouse_button.reset();
     }
     if (input_subsystem != nullptr) {
         input_subsystem->StopMapping();

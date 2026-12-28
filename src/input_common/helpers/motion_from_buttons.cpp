@@ -39,19 +39,78 @@ Common::Input::AnalogStatus MakeAnalog(float value) {
     };
 }
 
+struct ExtractedButton {
+    bool valid{};
+    bool value{};
+    bool inverted{};
+    bool toggle{};
+};
+
+ExtractedButton ExtractButtonState(const Common::Input::CallbackStatus& callback) {
+    switch (callback.type) {
+    case Common::Input::InputType::Button:
+        return {
+            .valid = true,
+            .value = callback.button_status.value,
+            .inverted = callback.button_status.inverted,
+            .toggle = callback.button_status.toggle,
+        };
+    case Common::Input::InputType::Analog: {
+        const auto& properties = callback.analog_status.properties;
+        float value = (callback.analog_status.raw_value + properties.offset) * properties.range;
+        if (properties.inverted) {
+            value = -value;
+        }
+        return {
+            .valid = true,
+            .value = value > properties.threshold,
+            .inverted = properties.inverted_button,
+            .toggle = properties.toggle,
+        };
+    }
+    case Common::Input::InputType::Trigger:
+        return {
+            .valid = true,
+            .value = callback.trigger_status.pressed.value,
+            .inverted = callback.trigger_status.pressed.inverted,
+            .toggle = callback.trigger_status.pressed.toggle,
+        };
+    case Common::Input::InputType::Motion:
+        return {
+            .valid = true,
+            .value = std::abs(callback.motion_status.gyro.x.raw_value) > 1.0f,
+            .inverted = false,
+            .toggle = false,
+        };
+    default:
+        return {};
+    }
+}
+
+float SanitizeTiltAngle(float angle_deg) {
+    if (!std::isfinite(angle_deg)) {
+        return MotionFromButton::DefaultTiltAngleDegrees;
+    }
+    return std::clamp(angle_deg, MotionFromButton::MinTiltAngleDegrees,
+                      MotionFromButton::MaxTiltAngleDegrees);
+}
+
+float SanitizeTiltSpeed(float speed_deg_per_sec) {
+    if (!std::isfinite(speed_deg_per_sec)) {
+        return MotionFromButton::DefaultTiltSpeedDegreesPerSec;
+    }
+    return std::clamp(speed_deg_per_sec, MotionFromButton::MinTiltSpeedDegreesPerSec,
+                      MotionFromButton::MaxTiltSpeedDegreesPerSec);
+}
+
 class MotionFromButtonDevice final : public Common::Input::InputDevice {
 public:
     using Button = std::unique_ptr<Common::Input::InputDevice>;
 
     MotionFromButtonDevice(Button up_, Button down_, Button left_, Button right_, Button updater_,
                            float tilt_angle_deg, float tilt_speed_deg_per_sec)
-        : max_tilt_rad{std::clamp(tilt_angle_deg, MotionFromButton::MinTiltAngleDegrees,
-                                  MotionFromButton::MaxTiltAngleDegrees) *
-                       kDegToRad},
-          tilt_speed_rad{std::clamp(tilt_speed_deg_per_sec,
-                                    MotionFromButton::MinTiltSpeedDegreesPerSec,
-                                    MotionFromButton::MaxTiltSpeedDegreesPerSec) *
-                         kDegToRad},
+        : max_tilt_rad{SanitizeTiltAngle(tilt_angle_deg) * kDegToRad},
+          tilt_speed_rad{SanitizeTiltSpeed(tilt_speed_deg_per_sec) * kDegToRad},
           last_update{std::chrono::steady_clock::now()}, up{std::move(up_)},
           down{std::move(down_)}, left{std::move(left_)}, right{std::move(right_)},
           updater{std::move(updater_)} {
@@ -102,13 +161,13 @@ public:
 private:
     void UpdateDirection(const Common::Input::CallbackStatus& callback,
                          Common::Input::ButtonStatus& state) {
-        if (callback.type != Common::Input::InputType::Button) {
+        const ExtractedButton extracted = ExtractButtonState(callback);
+        if (!extracted.valid) {
             return;
         }
         std::scoped_lock lock{state_mutex};
-        const auto& new_status = callback.button_status;
-        const bool new_button_value = new_status.inverted ? !new_status.value : new_status.value;
-        state.toggle = new_status.toggle;
+        const bool new_button_value = extracted.inverted ? !extracted.value : extracted.value;
+        state.toggle = extracted.toggle;
 
         if (!state.toggle) {
             state.locked = false;
@@ -152,11 +211,16 @@ private:
             const float next_roll =
                 std::clamp(target_roll, current_roll - max_step, current_roll + max_step);
 
-            const float d_pitch = (next_pitch - current_pitch) / dt_seconds;
+            const float prev_pitch = current_pitch;
+            const float d_pitch = (next_pitch - prev_pitch) / dt_seconds;
             const float d_roll = (next_roll - current_roll) / dt_seconds;
 
             current_pitch = next_pitch;
             current_roll = next_roll;
+
+            const float mid_pitch = 0.5f * (prev_pitch + next_pitch);
+            const float sin_mid_pitch = std::sin(mid_pitch);
+            const float cos_mid_pitch = std::cos(mid_pitch);
 
             const float sin_pitch = std::sin(current_pitch);
             const float cos_pitch = std::cos(current_pitch);
@@ -169,10 +233,10 @@ private:
             const float accel_y = sin_pitch * cos_roll;
             const float accel_z = -cos_pitch * cos_roll;
 
-            // Angular velocity in turns/sec matching MotionInput::UpdateOrientation.
+            // Body-frame angular velocity in turns/sec matching MotionInput::UpdateOrientation.
             const float gyro_x = -d_pitch / kTwoPi;
-            const float gyro_y = d_roll / kTwoPi;
-            const float gyro_z = 0.0f;
+            const float gyro_y = (d_roll * cos_mid_pitch) / kTwoPi;
+            const float gyro_z = (d_roll * sin_mid_pitch) / kTwoPi;
 
             status.motion_status = {
                 .gyro =

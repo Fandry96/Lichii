@@ -204,6 +204,7 @@ struct SdlState {
     // Must outlive emu_window, which keeps a pointer to it.
     InputCommon::InputSubsystem input_subsystem{};
     std::unique_ptr<EmuWindow_SDL3> emu_window;
+    std::chrono::steady_clock::time_point last_input_pump{};
     bool network_initialized{};
 };
 
@@ -1027,6 +1028,12 @@ extern "C" SDL_AppResult SDL_AppIterate(void *appstate) {
     }
     RunKeyScript(state->input_subsystem);
     if (state->emu_window) {
+        const auto now = std::chrono::steady_clock::now();
+        if (state->last_input_pump == std::chrono::steady_clock::time_point{} ||
+            now - state->last_input_pump >= std::chrono::milliseconds{10}) {
+            state->last_input_pump = now;
+            state->input_subsystem.PumpEvents();
+        }
         state->emu_window->ApplyPendingTitle();
     }
     if (restart_requested) {

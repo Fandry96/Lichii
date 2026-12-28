@@ -6,13 +6,16 @@
 #include <array>
 #include <functional>
 #include <memory>
+#include <optional>
 
 #include "common/param_package.h"
+#include "input_common/drivers/mouse.h"
 #include "lichii/spotlight/dialog.h"
 
 class InputBindingButton;
 class QCloseEvent;
 class QKeyEvent;
+class QMouseEvent;
 class QSpinBox;
 class QTimer;
 
@@ -34,6 +37,8 @@ public:
 
 protected:
     void closeEvent(QCloseEvent* event) override;
+    void mousePressEvent(QMouseEvent* event) override;
+    void mouseReleaseEvent(QMouseEvent* event) override;
     void keyPressEvent(QKeyEvent* event) override;
     void keyReleaseEvent(QKeyEvent* event) override;
     bool focusNextPrevChild(bool next) override;
@@ -54,6 +59,7 @@ private:
 
     InputCommon::InputSubsystem* input_subsystem;
     ParamFormatter formatter;
+    Common::ParamPackage original_param;
     std::array<Common::ParamPackage, Count> direction_params{};
     std::array<InputBindingButton*, Count> direction_buttons{};
     QSpinBox* tilt_angle_spin{};
@@ -62,4 +68,5 @@ private:
     std::unique_ptr<QTimer> poll_timer;
     std::size_t active_direction{Count};
     int last_pressed_key{};
+    std::optional<InputCommon::MouseButton> last_pressed_mouse_button{};
 };

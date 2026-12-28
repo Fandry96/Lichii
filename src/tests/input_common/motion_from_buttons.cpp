@@ -3,7 +3,9 @@
 
 #include <chrono>
 #include <cmath>
+#include <memory>
 #include <numbers>
+#include <string>
 #include <thread>
 
 #include <catch2/catch_approx.hpp>
@@ -411,4 +413,234 @@ TEST_CASE("MotionFromButton integrates end-to-end through EmulatedController",
         controller.GetMotionValues()[Settings::NativeMotion::MotionLeft].emulated.GetAcceleration();
     REQUIRE(restored[1] == Catch::Approx(0.0f).margin(kTolerance));
     REQUIRE(restored[2] == Catch::Approx(-1.0f).margin(kTolerance));
+}
+
+namespace {
+
+class MockButtonDevice final : public Common::Input::InputDevice {
+public:
+    void Emit(const Common::Input::CallbackStatus& status) {
+        TriggerOnChange(status);
+    }
+};
+
+class MockButtonFactory final : public Common::Input::Factory<Common::Input::InputDevice> {
+public:
+    std::unique_ptr<Common::Input::InputDevice> Create(const Common::ParamPackage&) override {
+        auto dev = std::make_unique<MockButtonDevice>();
+        last_created = dev.get();
+        return dev;
+    }
+    MockButtonDevice* last_created{};
+};
+
+} // namespace
+
+TEST_CASE("MotionFromButton sanitizes NaN and Inf tilt parameters to defaults",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    const auto default_speed_gyro =
+        -(InputCommon::MotionFromButton::DefaultTiltSpeedDegreesPerSec * kDegToRad) / kTwoPi;
+    const auto default_max_rad =
+        InputCommon::MotionFromButton::DefaultTiltAngleDegrees * kDegToRad;
+
+    for (const char* bad_value : {"nan", "inf", "-inf"}) {
+        Common::ParamPackage param{
+            {"engine", "motion_from_button"},
+            {"up", InputCommon::GenerateKeyboardParam(kKeyUp)},
+            {"tilt_angle", bad_value},
+            {"tilt_speed", bad_value},
+        };
+        auto device = Common::Input::CreateInputDevice(param);
+        Common::Input::MotionStatus last{};
+        int count = 0;
+        device->SetCallback({
+            .on_change =
+                [&](const Common::Input::CallbackStatus& cb) {
+                    last = cb.motion_status;
+                    ++count;
+                },
+        });
+
+        auto* kb = scoped.input.GetKeyboard();
+        kb->PressKey(kKeyUp);
+        const auto ramp_status = Tick(scoped.input, last, count);
+        REQUIRE(std::isfinite(ramp_status.accel.x.value));
+        REQUIRE(std::isfinite(ramp_status.accel.y.value));
+        REQUIRE(std::isfinite(ramp_status.accel.z.value));
+        REQUIRE(std::isfinite(ramp_status.gyro.x.value));
+        REQUIRE(ramp_status.gyro.x.value == Catch::Approx(default_speed_gyro).margin(kTolerance));
+
+        Common::Input::MotionStatus settled = ramp_status;
+        for (int i = 0; i < 16; ++i) {
+            settled = Tick(scoped.input, last, count);
+        }
+        kb->ReleaseKey(kKeyUp);
+        REQUIRE(settled.accel.y.value == Catch::Approx(std::sin(default_max_rad)).margin(kTolerance));
+        REQUIRE(settled.accel.z.value == Catch::Approx(-std::cos(default_max_rad)).margin(kTolerance));
+        REQUIRE(settled.gyro.x.value == Catch::Approx(0.0f).margin(kTolerance));
+    }
+}
+
+TEST_CASE("MotionFromButton accepts Analog, Trigger, and Motion directional callbacks",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    auto up_factory = std::make_shared<MockButtonFactory>();
+    auto down_factory = std::make_shared<MockButtonFactory>();
+    auto left_factory = std::make_shared<MockButtonFactory>();
+    auto right_factory = std::make_shared<MockButtonFactory>();
+    Common::Input::RegisterInputFactory("mock_mfb_up", up_factory);
+    Common::Input::RegisterInputFactory("mock_mfb_down", down_factory);
+    Common::Input::RegisterInputFactory("mock_mfb_left", left_factory);
+    Common::Input::RegisterInputFactory("mock_mfb_right", right_factory);
+    SCOPE_EXIT {
+        Common::Input::UnregisterInputFactory("mock_mfb_up");
+        Common::Input::UnregisterInputFactory("mock_mfb_down");
+        Common::Input::UnregisterInputFactory("mock_mfb_left");
+        Common::Input::UnregisterInputFactory("mock_mfb_right");
+    };
+
+    auto mfb = Common::Input::CreateInputDevice(Common::ParamPackage{
+        {"engine", "motion_from_button"},
+        {"up", Common::ParamPackage{{"engine", "mock_mfb_up"}}.Serialize()},
+        {"down", Common::ParamPackage{{"engine", "mock_mfb_down"}}.Serialize()},
+        {"left", Common::ParamPackage{{"engine", "mock_mfb_left"}}.Serialize()},
+        {"right", Common::ParamPackage{{"engine", "mock_mfb_right"}}.Serialize()},
+        {"tilt_angle", "45"},
+        {"tilt_speed", "720"},
+    });
+    REQUIRE(up_factory->last_created != nullptr);
+    REQUIRE(down_factory->last_created != nullptr);
+    REQUIRE(left_factory->last_created != nullptr);
+    REQUIRE(right_factory->last_created != nullptr);
+
+    Common::Input::MotionStatus last{};
+    int count = 0;
+    mfb->SetCallback({
+        .on_change =
+            [&](const Common::Input::CallbackStatus& cb) {
+                last = cb.motion_status;
+                ++count;
+            },
+    });
+
+    // Analog below threshold stays at rest.
+    up_factory->last_created->Emit({
+        .type = Common::Input::InputType::Analog,
+        .analog_status =
+            {
+                .raw_value = 0.2f,
+                .properties = {.range = 1.0f, .threshold = 0.5f, .offset = 0.0f},
+            },
+    });
+    REQUIRE(Tick(scoped.input, last, count).accel.y.value == Catch::Approx(0.0f).margin(kTolerance));
+
+    // Analog above threshold drives up tilt.
+    up_factory->last_created->Emit({
+        .type = Common::Input::InputType::Analog,
+        .analog_status =
+            {
+                .raw_value = 0.8f,
+                .properties = {.range = 1.0f, .threshold = 0.5f, .offset = 0.0f},
+            },
+    });
+    REQUIRE(Tick(scoped.input, last, count).accel.y.value > 0.0f);
+
+    // Analog with inverted axis + inverted_button: raw -0.8 -> +0.8 > 0.5 (true) -> inverted_button (false).
+    up_factory->last_created->Emit({
+        .type = Common::Input::InputType::Analog,
+        .analog_status =
+            {
+                .raw_value = -0.8f,
+                .properties = {.range = 1.0f,
+                               .threshold = 0.5f,
+                               .offset = 0.0f,
+                               .inverted = true,
+                               .inverted_button = true},
+            },
+    });
+    Common::Input::MotionStatus status{};
+    for (int i = 0; i < 6; ++i) {
+        status = Tick(scoped.input, last, count);
+    }
+    REQUIRE(status.accel.y.value == Catch::Approx(0.0f).margin(kTolerance));
+
+    // Trigger pressed drives down tilt.
+    down_factory->last_created->Emit({
+        .type = Common::Input::InputType::Trigger,
+        .trigger_status = {.pressed = {.value = true}},
+    });
+    REQUIRE(Tick(scoped.input, last, count).accel.y.value < 0.0f);
+    down_factory->last_created->Emit({
+        .type = Common::Input::InputType::Trigger,
+        .trigger_status = {.pressed = {.value = false}},
+    });
+
+    // Motion callback with |gyro.x.raw_value| > 1.0f drives right tilt.
+    right_factory->last_created->Emit({
+        .type = Common::Input::InputType::Motion,
+        .motion_status = {.gyro = {.x = {.raw_value = 1.5f}}},
+    });
+    REQUIRE(Tick(scoped.input, last, count).accel.x.value > 0.0f);
+    right_factory->last_created->Emit({
+        .type = Common::Input::InputType::Motion,
+        .motion_status = {.gyro = {.x = {.raw_value = 0.5f}}},
+    });
+}
+
+TEST_CASE("MotionFromButton combined pitch and roll emit exact body-frame gyro rates for AHRS",
+          "[input_common][motion_from_button]") {
+    ScopedInput scoped;
+    constexpr float angle_deg = 45.0f;
+    constexpr float speed_deg_s = 720.0f;
+    constexpr float max_rad = angle_deg * kDegToRad;
+    constexpr float speed_rad = speed_deg_s * kDegToRad;
+    auto device = Common::Input::CreateInputDevice(MakeMotionParam(angle_deg, speed_deg_s));
+
+    Core::HID::MotionInput motion_input;
+    Common::Input::MotionStatus last{};
+    int count = 0;
+    device->SetCallback({
+        .on_change =
+            [&](const Common::Input::CallbackStatus& cb) {
+                last = cb.motion_status;
+                motion_input.SetAcceleration(
+                    {last.accel.x.value, last.accel.y.value, last.accel.z.value});
+                motion_input.SetGyroscope({last.gyro.x.value, last.gyro.y.value, last.gyro.z.value});
+                motion_input.UpdateOrientation(last.delta_timestamp);
+                ++count;
+            },
+    });
+
+    auto* kb = scoped.input.GetKeyboard();
+    // Hold up until settled at +45 deg pitch.
+    kb->PressKey(kKeyUp);
+    for (int i = 0; i < 8; ++i) {
+        const auto s = Tick(scoped.input, last, count);
+        REQUIRE(AccelLength(s) == Catch::Approx(1.0f).margin(kTolerance));
+    }
+    REQUIRE(last.accel.y.value == Catch::Approx(std::sin(max_rad)).margin(kTolerance));
+    REQUIRE(last.gyro.z.value == Catch::Approx(0.0f).margin(kTolerance));
+
+    // Now press right while holding up: rolling while pitched +45 deg must emit
+    // gyro_y = (d_roll * cos(45)) / 2pi and gyro_z = +(d_roll * sin(45)) / 2pi.
+    kb->PressKey(kKeyRight);
+    bool saw_body_gyro_z = false;
+    for (int i = 0; i < 8; ++i) {
+        const auto s = Tick(scoped.input, last, count);
+        REQUIRE(AccelLength(s) == Catch::Approx(1.0f).margin(kTolerance));
+        // Only check exact plateau angular velocity on ticks where roll didn't clamp to max_rad.
+        if (s.gyro.y.value > 0.05f && std::abs(s.accel.x.value) < std::sin(max_rad) - 1.0e-3f) {
+            saw_body_gyro_z = true;
+            const float expected_gy = (speed_rad * std::cos(max_rad)) / kTwoPi;
+            const float expected_gz = (speed_rad * std::sin(max_rad)) / kTwoPi;
+            REQUIRE(s.gyro.y.value == Catch::Approx(expected_gy).margin(kTolerance));
+            REQUIRE(s.gyro.z.value == Catch::Approx(expected_gz).margin(kTolerance));
+            REQUIRE(s.gyro.z.value > 0.0f);
+        }
+    }
+    kb->ReleaseKey(kKeyUp);
+    kb->ReleaseKey(kKeyRight);
+    REQUIRE(saw_body_gyro_z);
+    REQUIRE(motion_input.IsCalibrated(0.05f));
 }
