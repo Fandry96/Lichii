@@ -8,6 +8,7 @@
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/settings.h"
 #include "core/core.h"
@@ -50,12 +51,37 @@ bool ShouldWrapSaveData(FileSys::SaveDataType type) {
     }
 }
 
+std::filesystem::path StripExtendedPathPrefix(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto& wide = path.native();
+    const auto is_sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    const auto is_drive = [](wchar_t c) {
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+    };
+    if (wide.size() >= 6 && is_sep(wide[0]) && is_sep(wide[1]) && wide[2] == L'?' &&
+        is_sep(wide[3])) {
+        if (wide.size() >= 8 && (wide[4] == L'U' || wide[4] == L'u') &&
+            (wide[5] == L'N' || wide[5] == L'n') && (wide[6] == L'C' || wide[6] == L'c') &&
+            is_sep(wide[7])) {
+            return std::filesystem::path{LR"(\\)" + wide.substr(8)};
+        }
+        if (is_drive(wide[4]) && wide[5] == L':') {
+            return std::filesystem::path{wide.substr(4)};
+        }
+    }
+#endif
+    return path;
+}
+
 std::filesystem::path GetNoJournalMarkerPath(const FileSys::RealVfsDirectory& real_dir) {
     std::error_code ec;
-    const auto raw_dir = std::filesystem::path{Common::FS::ToU8String(real_dir.GetFullPath())};
-    auto normalized = std::filesystem::weakly_canonical(raw_dir, ec);
+    const auto raw_dir = StripExtendedPathPrefix(
+        std::filesystem::path{Common::FS::ToU8String(real_dir.GetFullPath())});
+    auto normalized = std::filesystem::weakly_canonical(Common::FS::NativePath(raw_dir), ec);
     if (ec || normalized.empty()) {
         normalized = raw_dir.lexically_normal();
+    } else {
+        normalized = StripExtendedPathPrefix(normalized);
     }
     normalized = Common::FS::RemoveTrailingSeparators(normalized);
     const auto leaf = Common::FS::PathToUTF8String(normalized.filename());
@@ -93,7 +119,7 @@ Result WrapSaveDirectoryIfReal(Core::System& system, FileSys::VirtualDir* out_sa
     const auto live_dir = std::filesystem::path{Common::FS::ToU8String(real_dir->GetFullPath())};
     std::error_code ec;
     const bool has_no_journal_marker =
-        std::filesystem::exists(GetNoJournalMarkerPath(*real_dir), ec);
+        std::filesystem::exists(Common::FS::NativePath(GetNoJournalMarkerPath(*real_dir)), ec);
     if (ec) {
         return ResultUnknown;
     }
@@ -159,16 +185,18 @@ Result SaveDataController::CreateSaveData(FileSys::VirtualDir* out_save_data,
                 return ResultUnknown;
             }
         } else if (journal_mode == JournalMode::Enabled) {
-            if (std::filesystem::exists(marker_path, ec)) {
-                if (!std::filesystem::remove(marker_path, ec) || ec) {
+            const auto native_marker = Common::FS::NativePath(marker_path);
+            if (std::filesystem::exists(native_marker, ec)) {
+                if (!std::filesystem::remove(native_marker, ec) || ec) {
                     return ResultUnknown;
                 }
             } else if (ec) {
                 return ResultUnknown;
             }
-            if (std::filesystem::exists(marker_path.parent_path(), ec) &&
-                std::filesystem::is_empty(marker_path.parent_path(), ec)) {
-                std::filesystem::remove(marker_path.parent_path(), ec);
+            const auto native_journal_dir = Common::FS::NativePath(marker_path.parent_path());
+            if (std::filesystem::exists(native_journal_dir, ec) && !ec &&
+                std::filesystem::is_empty(native_journal_dir, ec) && !ec) {
+                std::filesystem::remove(native_journal_dir, ec);
             }
         }
     }

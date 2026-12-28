@@ -1786,3 +1786,115 @@ TEST_CASE("TransactionalSaveDirectory non-throwing recursive directory deletion 
     CHECK_FALSE(std::filesystem::exists(live_dir / "clean_me" / "a"));
     CHECK_FALSE(std::filesystem::exists(live_dir / "clean_me" / "staged_clean.bin"));
 }
+
+TEST_CASE("TransactionalSaveDirectory commits and recovers save slots exceeding 260 characters",
+          "[core][vfs][long-path]") {
+    const Tests::TempDir temp{"lichii-tx-long-path"};
+    SCOPE_EXIT {
+        void(FS::RemoveDirRecursively(temp.Path()));
+    };
+
+    const auto deep_parent = temp.Path() / std::string(120, 'p') / std::string(120, 's');
+    const auto slot_a = deep_parent / "0100000000010000";
+    const auto slot_b = deep_parent / "0100000000020000";
+    REQUIRE(slot_a.native().size() > 260);
+    REQUIRE(slot_b.native().size() > 260);
+
+    WriteHostFile(slot_a / "slot.sav", "v1-main");
+    WriteHostFile(slot_a / "obsolete.sav", "v1-obsolete");
+    WriteHostFile(slot_a / "tree" / "lvl1" / "deep.bin", "v1-deep");
+    WriteHostFile(slot_b / "companion.sav", "b-v1");
+
+    FileSys::RealVfsFilesystem real_vfs;
+    // Keep open handles on backing RealVfsFilesystem across >260-char publish/delete to verify
+    // CloseFilesUnderPath matches and closes long-path handles without leaking \\?\ prefixes.
+    const auto held_slot_handle =
+        real_vfs.OpenFile(FS::PathToUTF8String(slot_a / "slot.sav"), FileSys::OpenMode::ReadWrite);
+    const auto held_obsolete_handle = real_vfs.OpenFile(
+        FS::PathToUTF8String(slot_a / "obsolete.sav"), FileSys::OpenMode::ReadWrite);
+    REQUIRE(held_slot_handle != nullptr);
+    REQUIRE(held_obsolete_handle != nullptr);
+    CHECK(ReadVfsFile(held_slot_handle) == "v1-main");
+
+    // 1. COW edit, nested creation, directory rename, recursive delete, and durable commit >260 chars.
+    {
+        auto tx = FileSys::TransactionalSaveDirectory::Create(slot_a, &real_vfs);
+        REQUIRE_FALSE(tx->HasRecoveryFailed());
+        CHECK(tx->GetFullPath().find("\\\\?\\") == std::string::npos);
+        CHECK(tx->GetFullPath().find("//?/") == std::string::npos);
+        const auto live_path_utf8 = FS::PathToUTF8String(tx->GetLivePath());
+        CHECK(live_path_utf8.find("\\\\?\\") == std::string::npos);
+        CHECK(live_path_utf8.find("//?/") == std::string::npos);
+
+        WriteVfsFile(tx->GetFile("slot.sav"), "v2-committed");
+        WriteVfsFile(tx->CreateFileRelative("chapter_01/checkpoint.sav"), "cp-v2");
+        REQUIRE(tx->RenameSubdirectory("chapter_01", "chapter_02"));
+        REQUIRE(tx->DeleteSubdirectoryRecursive("tree"));
+        REQUIRE(tx->DeleteFile("obsolete.sav"));
+
+        const auto entries = tx->GetEntries();
+        CHECK(entries.contains("slot.sav"));
+        CHECK(entries.contains("chapter_02"));
+        CHECK_FALSE(entries.contains("chapter_01"));
+        CHECK_FALSE(entries.contains("tree"));
+        CHECK_FALSE(entries.contains("obsolete.sav"));
+
+        REQUIRE(tx->CommitDirectory() == ResultSuccess);
+        CHECK_FALSE(tx->IsDirty());
+    }
+
+    CHECK(ReadHostFile(slot_a / "slot.sav") == "v2-committed");
+    CHECK(ReadHostFile(slot_a / "chapter_02" / "checkpoint.sav") == "cp-v2");
+    CHECK_FALSE(FS::Exists(slot_a / "obsolete.sav"));
+    CHECK_FALSE(FS::Exists(slot_a / "tree"));
+
+    // 2. Interrupted single-slot PrepareCommit >260 chars rolls back cleanly on recovery.
+    {
+        auto tx = FileSys::TransactionalSaveDirectory::Create(slot_a, &real_vfs);
+        WriteVfsFile(tx->GetFile("slot.sav"), "v3-unfinalized");
+        WriteVfsFile(tx->CreateFileRelative("partial/temp.bin"), "orphan");
+        REQUIRE(tx->DeleteFile("chapter_02/checkpoint.sav"));
+        REQUIRE(tx->PrepareCommit(0x4211) == ResultSuccess);
+        CHECK(ReadHostFile(slot_a / "slot.sav") == "v3-unfinalized");
+        CHECK(FS::Exists(slot_a / "partial" / "temp.bin"));
+    }
+
+    REQUIRE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(slot_a, &real_vfs));
+    {
+        auto reopened = FileSys::TransactionalSaveDirectory::Create(slot_a, &real_vfs);
+        CHECK_FALSE(reopened->HasRecoveryFailed());
+        CHECK(ReadVfsFile(reopened->GetFile("slot.sav")) == "v2-committed");
+        CHECK(ReadVfsFile(reopened->GetFileRelative("chapter_02/checkpoint.sav")) == "cp-v2");
+        CHECK(reopened->GetFileRelative("partial/temp.bin") == nullptr);
+    }
+    CHECK(ReadHostFile(slot_a / "slot.sav") == "v2-committed");
+    CHECK(ReadHostFile(slot_a / "chapter_02" / "checkpoint.sav") == "cp-v2");
+    CHECK_FALSE(FS::Exists(slot_a / "partial" / "temp.bin"));
+
+    // 3. Interrupted multi-commit after recorded decision >260 chars finalizes forward on recovery.
+    constexpr u64 multi_tx_id = 0x42110002ULL;
+    std::filesystem::path decision_file;
+    {
+        auto tx_a = FileSys::TransactionalSaveDirectory::Create(slot_a, &real_vfs);
+        auto tx_b = FileSys::TransactionalSaveDirectory::Create(slot_b, &real_vfs);
+        WriteVfsFile(tx_a->GetFile("slot.sav"), "v4-multi-committed");
+        WriteVfsFile(tx_b->GetFile("companion.sav"), "b-v4-multi-committed");
+
+        const auto decision_utf8 = tx_a->GetCommitDecisionPath(multi_tx_id);
+        decision_file = std::filesystem::path{FS::ToU8String(decision_utf8)};
+        REQUIRE(tx_a->PrepareCommit(multi_tx_id, decision_utf8) == ResultSuccess);
+        REQUIRE(tx_b->PrepareCommit(multi_tx_id, decision_utf8) == ResultSuccess);
+        REQUIRE(tx_a->RecordCommitDecision(
+                    multi_tx_id, {tx_a->GetCommitMarkerPath(), tx_b->GetCommitMarkerPath()}) ==
+                ResultSuccess);
+        REQUIRE(tx_a->FinalizeCommit(multi_tx_id) == ResultSuccess);
+        // Simulate crash before tx_b->FinalizeCommit(multi_tx_id) runs.
+    }
+
+    CHECK(FS::Exists(decision_file));
+    REQUIRE(FileSys::TransactionalSaveDirectory::RecoverPendingJournal(slot_b, &real_vfs));
+    CHECK(ReadHostFile(slot_a / "slot.sav") == "v4-multi-committed");
+    CHECK(ReadHostFile(slot_b / "companion.sav") == "b-v4-multi-committed");
+    CHECK_FALSE(FS::Exists(decision_file));
+    CHECK(FS::RemoveDirRecursively(temp.Path()));
+}

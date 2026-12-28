@@ -32,6 +32,7 @@
 
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "core/file_sys/errors.h"
@@ -92,6 +93,28 @@ enum class CommitDecisionStatus {
     Error,
 };
 
+std::filesystem::path StripExtendedPathPrefix(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto& wide = path.native();
+    const auto is_sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    const auto is_drive = [](wchar_t c) {
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+    };
+    if (wide.size() >= 6 && is_sep(wide[0]) && is_sep(wide[1]) && wide[2] == L'?' &&
+        is_sep(wide[3])) {
+        if (wide.size() >= 8 && (wide[4] == L'U' || wide[4] == L'u') &&
+            (wide[5] == L'N' || wide[5] == L'n') && (wide[6] == L'C' || wide[6] == L'c') &&
+            is_sep(wide[7])) {
+            return std::filesystem::path{LR"(\\)" + wide.substr(8)};
+        }
+        if (is_drive(wide[4]) && wide[5] == L':') {
+            return std::filesystem::path{wide.substr(4)};
+        }
+    }
+#endif
+    return path;
+}
+
 std::string PathToForwardUTF8(const std::filesystem::path& path) {
     auto out = FS::PathToUTF8String(path);
     std::replace(out.begin(), out.end(), '\\', '/');
@@ -100,8 +123,9 @@ std::string PathToForwardUTF8(const std::filesystem::path& path) {
 
 bool SyncFilePath(const std::filesystem::path& path) {
 #ifdef _WIN32
+    const auto native_path = FS::NativePath(path);
     const HANDLE handle = CreateFileW(
-        path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        native_path.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         return false;
@@ -150,7 +174,8 @@ bool SyncFilePath(const std::filesystem::path& path) {
 }
 
 bool SyncDirectoryPath(const std::filesystem::path& dir) {
-    const auto dir_utf8 = PathToForwardUTF8(dir);
+    const auto logical_dir = StripExtendedPathPrefix(dir);
+    const auto dir_utf8 = PathToForwardUTF8(logical_dir);
     if (ShouldInjectFault(SaveJournalFaultPoint::SyncDirectory, dir_utf8)) {
         return false;
     }
@@ -158,8 +183,9 @@ bool SyncDirectoryPath(const std::filesystem::path& dir) {
         return IsIgnorableDirectorySyncError(*injected_err);
     }
 #ifdef _WIN32
+    const auto native_dir = FS::NativePath(logical_dir);
     const HANDLE handle = CreateFileW(
-        dir.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        native_dir.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
         nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
     if (handle == INVALID_HANDLE_VALUE) {
         return IsIgnorableDirectorySyncError(static_cast<int>(GetLastError()));
@@ -254,7 +280,7 @@ CommitDecisionStatus InspectMultiCommitDecision(const std::filesystem::path& dec
         return CommitDecisionStatus::Error;
     }
     std::error_code ec;
-    const bool exists = std::filesystem::exists(decision_path, ec);
+    const bool exists = std::filesystem::exists(FS::NativePath(decision_path), ec);
     if (ec) {
         return CommitDecisionStatus::Error;
     }
@@ -301,19 +327,20 @@ void CleanupDecisionFileIfAllRecovered(const std::filesystem::path& decision_pat
     std::set<std::filesystem::path> marker_dirs_to_sync;
     for (const auto& marker_utf8 : markers) {
         const auto marker_path = std::filesystem::path{FS::ToU8String(marker_utf8)};
-        if (std::filesystem::exists(marker_path, ec) || ec) {
+        if (std::filesystem::exists(FS::NativePath(marker_path), ec) || ec) {
             return;
         }
         const auto marker_dir = marker_path.parent_path();
         if (!marker_dir.empty()) {
-            const bool marker_dir_exists = std::filesystem::exists(marker_dir, ec);
+            const bool marker_dir_exists =
+                std::filesystem::exists(FS::NativePath(marker_dir), ec);
             if (ec) {
                 return;
             }
             if (marker_dir_exists) {
                 marker_dirs_to_sync.insert(marker_dir);
             } else if (const auto parent = marker_dir.parent_path(); !parent.empty()) {
-                const bool parent_exists = std::filesystem::exists(parent, ec);
+                const bool parent_exists = std::filesystem::exists(FS::NativePath(parent), ec);
                 if (ec) {
                     return;
                 }
@@ -326,7 +353,7 @@ void CleanupDecisionFileIfAllRecovered(const std::filesystem::path& decision_pat
     if (!SyncDirectorySet(marker_dirs_to_sync)) {
         return;
     }
-    std::filesystem::remove(decision_path, ec);
+    std::filesystem::remove(FS::NativePath(decision_path), ec);
 }
 
 PostCommitCallback GetSavePostCommitCallback() {
@@ -351,9 +378,12 @@ void InvokePostCommitCallback(const std::filesystem::path& committed_dir,
 
 std::filesystem::path NormalizeLiveDirPath(const std::filesystem::path& path) {
     std::error_code ec;
-    auto normalized = std::filesystem::weakly_canonical(path, ec);
+    const auto logical = StripExtendedPathPrefix(path);
+    auto normalized = std::filesystem::weakly_canonical(FS::NativePath(logical), ec);
     if (ec || normalized.empty()) {
-        normalized = path.lexically_normal();
+        normalized = logical.lexically_normal();
+    } else {
+        normalized = StripExtendedPathPrefix(normalized);
     }
     return FS::RemoveTrailingSeparators(normalized);
 }
@@ -457,8 +487,10 @@ std::vector<std::string> SortPathsDeepestFirst(std::vector<std::string> paths) {
 
 void CleanupEmptyJournalDir(const std::filesystem::path& journal_dir) {
     std::error_code ec;
-    if (std::filesystem::exists(journal_dir, ec) && std::filesystem::is_empty(journal_dir, ec)) {
-        std::filesystem::remove(journal_dir, ec);
+    const auto native_dir = FS::NativePath(journal_dir);
+    if (std::filesystem::exists(native_dir, ec) && !ec &&
+        std::filesystem::is_empty(native_dir, ec) && !ec) {
+        std::filesystem::remove(native_dir, ec);
     }
 }
 
@@ -549,13 +581,13 @@ struct TransactionalSaveDirectory::TransactionState {
                                      const std::vector<std::string>& prev_files,
                                      bool remove_marker_and_prev) {
         std::error_code ec;
-        std::filesystem::remove(stage_tmp_file, ec);
+        std::filesystem::remove(FS::NativePath(stage_tmp_file), ec);
         if (ec) {
             return false;
         }
 
         std::set<std::filesystem::path> live_dirs_to_sync;
-        if (std::filesystem::is_directory(live_dir, ec) && !ec) {
+        if (std::filesystem::is_directory(FS::NativePath(live_dir), ec) && !ec) {
             live_dirs_to_sync.insert(live_dir);
         } else if (ec) {
             return false;
@@ -565,7 +597,7 @@ struct TransactionalSaveDirectory::TransactionState {
                 return true;
             }
             std::error_code dir_ec;
-            const auto dir_st = std::filesystem::symlink_status(dir, dir_ec);
+            const auto dir_st = std::filesystem::symlink_status(FS::NativePath(dir), dir_ec);
             if (dir_ec) {
                 if (dir_ec == std::errc::no_such_file_or_directory ||
                     dir_ec == std::errc::not_a_directory) {
@@ -582,7 +614,8 @@ struct TransactionalSaveDirectory::TransactionState {
         // 1. Remove newly created files only when a non-directory file was actually published.
         for (const auto& rel : created_files) {
             const auto target = LiveTargetPath(rel);
-            const auto st = std::filesystem::symlink_status(target, ec);
+            const auto native_target = FS::NativePath(target);
+            const auto st = std::filesystem::symlink_status(native_target, ec);
             if (ec) {
                 if (ec == std::errc::no_such_file_or_directory ||
                     ec == std::errc::not_a_directory) {
@@ -603,7 +636,7 @@ struct TransactionalSaveDirectory::TransactionState {
             if (st.type() == std::filesystem::file_type::directory) {
                 continue;
             }
-            if (!std::filesystem::remove(target, ec) || ec) {
+            if (!std::filesystem::remove(native_target, ec) || ec) {
                 return false;
             }
             live_dirs_to_sync.insert(target.parent_path());
@@ -612,7 +645,8 @@ struct TransactionalSaveDirectory::TransactionState {
         // 2. Remove replacement created directories deepest-first BEFORE restoring backed-up files.
         for (const auto& rel : SortPathsDeepestFirst(created_dirs_list)) {
             const auto dir_path = LiveTargetPath(rel);
-            const auto st = std::filesystem::symlink_status(dir_path, ec);
+            const auto native_dir_path = FS::NativePath(dir_path);
+            const auto st = std::filesystem::symlink_status(native_dir_path, ec);
             if (ec) {
                 if (ec == std::errc::no_such_file_or_directory ||
                     ec == std::errc::not_a_directory) {
@@ -631,7 +665,7 @@ struct TransactionalSaveDirectory::TransactionState {
                 continue;
             }
             if (st.type() == std::filesystem::file_type::directory) {
-                if (!std::filesystem::remove(dir_path, ec) || ec) {
+                if (!std::filesystem::remove(native_dir_path, ec) || ec) {
                     return false;
                 }
                 live_dirs_to_sync.erase(dir_path);
@@ -650,30 +684,32 @@ struct TransactionalSaveDirectory::TransactionState {
         }
 
         // 4. Restore backed-up files atomically from prev_dir without consuming prev_dir until done.
+        const auto native_stage_tmp = FS::NativePath(stage_tmp_file);
         for (const auto& rel : prev_files) {
             const auto backup = prev_dir / FS::ToU8String(rel);
+            const auto native_backup = FS::NativePath(backup);
             const auto target = LiveTargetPath(rel);
-            const bool backup_exists = std::filesystem::exists(backup, ec);
+            const bool backup_exists = std::filesystem::exists(native_backup, ec);
             if (ec || !backup_exists || !FS::CreateParentDirs(target)) {
                 return false;
             }
-            std::filesystem::copy_file(backup, stage_tmp_file,
+            std::filesystem::copy_file(native_backup, native_stage_tmp,
                                        std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {
-                std::filesystem::remove(stage_tmp_file, ec);
+                std::filesystem::remove(native_stage_tmp, ec);
                 return false;
             }
             if (!SyncFilePath(stage_tmp_file)) {
-                std::filesystem::remove(stage_tmp_file, ec);
+                std::filesystem::remove(native_stage_tmp, ec);
                 return false;
             }
             if (ShouldInjectFault(SaveJournalFaultPoint::RestoreReplace, rel)) {
-                std::filesystem::remove(stage_tmp_file, ec);
+                std::filesystem::remove(native_stage_tmp, ec);
                 return false;
             }
             ec = live_vfs.ReplaceFileContents(stage_tmp_file, target);
             if (ec) {
-                std::filesystem::remove(stage_tmp_file, ec);
+                std::filesystem::remove(native_stage_tmp, ec);
                 return false;
             }
             if (!SyncFilePath(target)) {
@@ -698,19 +734,20 @@ struct TransactionalSaveDirectory::TransactionState {
         if (ShouldInjectFault(SaveJournalFaultPoint::RemoveCommitMarker, {})) {
             return false;
         }
-        const bool marker_exists = std::filesystem::exists(committing_marker, ec);
+        const auto native_marker = FS::NativePath(committing_marker);
+        const bool marker_exists = std::filesystem::exists(native_marker, ec);
         if (ec) {
             return false;
         }
         bool need_journal_sync = marker_sync_pending;
         if (marker_exists) {
-            if (!std::filesystem::remove(committing_marker, ec) || ec) {
+            if (!std::filesystem::remove(native_marker, ec) || ec) {
                 return false;
             }
             marker_sync_pending = true;
             need_journal_sync = true;
         }
-        const bool prev_exists = std::filesystem::exists(prev_dir, ec);
+        const bool prev_exists = std::filesystem::exists(FS::NativePath(prev_dir), ec);
         if (ec) {
             return false;
         }
@@ -729,32 +766,41 @@ struct TransactionalSaveDirectory::TransactionState {
 
     bool RecoverOnOpenLocked(bool discard_work) {
         std::error_code ec;
-        std::filesystem::remove(stage_tmp_file, ec);
+        std::filesystem::remove(FS::NativePath(stage_tmp_file), ec);
         std::filesystem::remove(
-            journal_dir / FS::ToU8String(FS::PathToUTF8String(committing_marker.filename()) + ".tmp"),
+            FS::NativePath(journal_dir / FS::ToU8String(
+                                             FS::PathToUTF8String(committing_marker.filename()) +
+                                             ".tmp")),
             ec);
 
-        const bool has_committing = std::filesystem::exists(committing_marker, ec);
+        const auto native_committing = FS::NativePath(committing_marker);
+        const auto native_live = FS::NativePath(live_dir);
+        const auto native_prev = FS::NativePath(prev_dir);
+        const auto native_work = FS::NativePath(work_dir);
+        const auto native_prev_sync_pending = FS::NativePath(prev_sync_pending_marker);
+        const auto native_journal = FS::NativePath(journal_dir);
+
+        const bool has_committing = std::filesystem::exists(native_committing, ec);
         if (ec) {
             recovery_failed = true;
             return false;
         }
-        const bool has_live = std::filesystem::exists(live_dir, ec);
+        const bool has_live = std::filesystem::exists(native_live, ec);
         if (ec) {
             recovery_failed = true;
             return false;
         }
-        const bool has_prev = std::filesystem::exists(prev_dir, ec);
+        const bool has_prev = std::filesystem::exists(native_prev, ec);
         if (ec) {
             recovery_failed = true;
             return false;
         }
-        const bool has_work = std::filesystem::exists(work_dir, ec);
+        const bool has_work = std::filesystem::exists(native_work, ec);
         if (ec) {
             recovery_failed = true;
             return false;
         }
-        const bool has_prev_sync_pending = std::filesystem::exists(prev_sync_pending_marker, ec);
+        const bool has_prev_sync_pending = std::filesystem::exists(native_prev_sync_pending, ec);
         if (ec) {
             recovery_failed = true;
             return false;
@@ -834,7 +880,7 @@ struct TransactionalSaveDirectory::TransactionState {
                         recovery_failed = true;
                         return false;
                     }
-                    if (!std::filesystem::remove(committing_marker, ec) || ec) {
+                    if (!std::filesystem::remove(native_committing, ec) || ec) {
                         recovery_failed = true;
                         return false;
                     }
@@ -855,7 +901,7 @@ struct TransactionalSaveDirectory::TransactionState {
                         prepared_created_dirs.clear();
                         prepared_removed_dirs.clear();
                     }
-                    const bool prev_exists = std::filesystem::exists(prev_dir, ec);
+                    const bool prev_exists = std::filesystem::exists(native_prev, ec);
                     if (ec || (prev_exists && !FS::RemoveDirRecursively(prev_dir))) {
                         recovery_failed = true;
                         return false;
@@ -930,20 +976,20 @@ struct TransactionalSaveDirectory::TransactionState {
                 // Legacy v1 mid-swap marker (empty committing_marker).
                 if (!has_live) {
                     if (has_prev) {
-                        std::filesystem::rename(prev_dir, live_dir, ec);
+                        std::filesystem::rename(native_prev, native_live, ec);
                         if (ec) {
                             recovery_failed = true;
                             return false;
                         }
                     } else if (has_work) {
-                        std::filesystem::rename(work_dir, live_dir, ec);
+                        std::filesystem::rename(native_work, native_live, ec);
                         if (ec) {
                             recovery_failed = true;
                             return false;
                         }
                     }
                 }
-                if (!std::filesystem::exists(live_dir, ec) || ec) {
+                if (!std::filesystem::exists(native_live, ec) || ec) {
                     recovery_failed = true;
                     return false;
                 }
@@ -951,7 +997,7 @@ struct TransactionalSaveDirectory::TransactionState {
                     recovery_failed = true;
                     return false;
                 }
-                if (!std::filesystem::remove(committing_marker, ec) || ec) {
+                if (!std::filesystem::remove(native_committing, ec) || ec) {
                     recovery_failed = true;
                     return false;
                 }
@@ -961,7 +1007,7 @@ struct TransactionalSaveDirectory::TransactionState {
                     return false;
                 }
                 marker_sync_pending = false;
-                const bool prev_exists = std::filesystem::exists(prev_dir, ec);
+                const bool prev_exists = std::filesystem::exists(native_prev, ec);
                 if (ec || (prev_exists && !FS::RemoveDirRecursively(prev_dir))) {
                     recovery_failed = true;
                     return false;
@@ -974,7 +1020,7 @@ struct TransactionalSaveDirectory::TransactionState {
             }
         } else {
             if (marker_sync_pending) {
-                const bool journal_exists = std::filesystem::exists(journal_dir, ec);
+                const bool journal_exists = std::filesystem::exists(native_journal, ec);
                 if (ec || (journal_exists && !SyncDirectoryPath(journal_dir))) {
                     recovery_failed = true;
                     return false;
@@ -1001,7 +1047,7 @@ struct TransactionalSaveDirectory::TransactionState {
                         recovery_failed = true;
                         return false;
                     }
-                    std::filesystem::rename(prev_dir, live_dir, ec);
+                    std::filesystem::rename(native_prev, native_live, ec);
                     if (ec) {
                         recovery_failed = true;
                         return false;
@@ -1015,7 +1061,7 @@ struct TransactionalSaveDirectory::TransactionState {
                 }
             }
             if (need_restored_live_barriers) {
-                const bool journal_exists = std::filesystem::exists(journal_dir, ec);
+                const bool journal_exists = std::filesystem::exists(native_journal, ec);
                 if (ec) {
                     recovery_failed = true;
                     return false;
@@ -1026,7 +1072,7 @@ struct TransactionalSaveDirectory::TransactionState {
                     recovery_failed = true;
                     return false;
                 }
-                std::filesystem::remove(prev_sync_pending_marker, ec);
+                std::filesystem::remove(native_prev_sync_pending, ec);
                 if (ec) {
                     recovery_failed = true;
                     return false;
@@ -1146,8 +1192,8 @@ struct TransactionalSaveDirectory::TransactionState {
             const auto src = LiveTargetPath(target_rel_path);
             const auto dst = WorkTargetPath(target_rel_path);
             std::error_code ec;
-            std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing,
-                                       ec);
+            std::filesystem::copy_file(FS::NativePath(src), FS::NativePath(dst),
+                                       std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {
                 LOG_ERROR(Service_FS, "Failed to materialize save file {} to {}: {}",
                           PathToForwardUTF8(src), PathToForwardUTF8(dst), ec.message());
@@ -1181,21 +1227,21 @@ struct TransactionalSaveDirectory::TransactionState {
         FS::RemoveDirRecursively(WorkTargetPath(rel_dir));
 
         const auto live_target = LiveTargetPath(rel_dir);
+        const auto native_live_target = FS::NativePath(live_target, FS::PathUsage::Tree);
         std::error_code status_ec;
-        if (std::filesystem::exists(live_target, status_ec) && !status_ec &&
-            std::filesystem::is_directory(live_target, status_ec) && !status_ec) {
+        if (std::filesystem::exists(native_live_target, status_ec) && !status_ec &&
+            std::filesystem::is_directory(native_live_target, status_ec) && !status_ec) {
             tombstones.insert(rel_dir);
             std::error_code iter_ec;
             for (std::filesystem::recursive_directory_iterator
-                     it(live_target, std::filesystem::directory_options::skip_permission_denied,
-                        iter_ec),
+                     it(native_live_target,
+                        std::filesystem::directory_options::skip_permission_denied, iter_ec),
                  end;
                  !iter_ec && it != end; it.increment(iter_ec)) {
-                std::error_code rel_ec;
-                const auto rel_entry =
-                    PathToForwardUTF8(std::filesystem::relative(it->path(), live_dir, rel_ec));
-                if (!rel_ec && !rel_entry.empty() && rel_entry != ".") {
-                    tombstones.insert(rel_entry);
+                const auto sub_rel =
+                    PathToForwardUTF8(it->path().lexically_relative(native_live_target));
+                if (!sub_rel.empty() && sub_rel != ".") {
+                    tombstones.insert(JoinRelPath(rel_dir, sub_rel));
                 }
             }
         }
@@ -1269,7 +1315,8 @@ struct TransactionalSaveDirectory::TransactionState {
                 return false;
             }
             std::error_code ec;
-            std::filesystem::copy_file(LiveTargetPath(old_rel), WorkTargetPath(new_rel),
+            std::filesystem::copy_file(FS::NativePath(LiveTargetPath(old_rel)),
+                                       FS::NativePath(WorkTargetPath(new_rel)),
                                        std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {
                 return false;
@@ -1362,10 +1409,10 @@ struct TransactionalSaveDirectory::TransactionState {
         auto cleanup_private_dest = [&]() {
             std::error_code cleanup_ec;
             for (const auto& path : copied_disk_files) {
-                std::filesystem::remove(path, cleanup_ec);
+                std::filesystem::remove(FS::NativePath(path), cleanup_ec);
             }
             for (const auto& d : SortPathsDeepestFirst(created_disk_dirs)) {
-                std::filesystem::remove(WorkTargetPath(d), cleanup_ec);
+                std::filesystem::remove(FS::NativePath(WorkTargetPath(d)), cleanup_ec);
             }
         };
 
@@ -1373,7 +1420,7 @@ struct TransactionalSaveDirectory::TransactionState {
         for (const auto& d : dest_dir_set) {
             const auto disk_dir = WorkTargetPath(d);
             std::error_code dir_ec;
-            const bool existed = std::filesystem::exists(disk_dir, dir_ec);
+            const bool existed = std::filesystem::exists(FS::NativePath(disk_dir), dir_ec);
             if (dir_ec || (!existed && !FS::CreateDirs(disk_dir))) {
                 cleanup_private_dest();
                 return false;
@@ -1390,7 +1437,7 @@ struct TransactionalSaveDirectory::TransactionState {
             const auto src_path = staged_files.contains(f) ? WorkTargetPath(f) : LiveTargetPath(f);
             const auto dst_path = WorkTargetPath(new_f);
             std::error_code ec;
-            std::filesystem::copy_file(src_path, dst_path,
+            std::filesystem::copy_file(FS::NativePath(src_path), FS::NativePath(dst_path),
                                        std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {
                 cleanup_private_dest();
@@ -1467,12 +1514,12 @@ struct TransactionalSaveDirectory::TransactionState {
             for (const auto& anc : CollectAncestors(ExtractParentRel(f))) {
                 dirs_to_create_set.insert(anc);
             }
-            const auto live_target = LiveTargetPath(f);
-            if (std::filesystem::is_regular_file(live_target, ec)) {
+            const auto native_live_target = FS::NativePath(LiveTargetPath(f));
+            if (std::filesystem::is_regular_file(native_live_target, ec)) {
                 files_to_backup.push_back(f);
             } else {
                 files_to_create.push_back(f);
-                if (std::filesystem::is_directory(live_target, ec)) {
+                if (std::filesystem::is_directory(native_live_target, ec)) {
                     dirs_to_remove.push_back(f);
                 }
             }
@@ -1482,18 +1529,18 @@ struct TransactionalSaveDirectory::TransactionState {
             if (staged_files.contains(t) || created_dirs.contains(t)) {
                 continue;
             }
-            const auto live_target = LiveTargetPath(t);
-            if (std::filesystem::is_regular_file(live_target, ec)) {
+            const auto native_live_target = FS::NativePath(LiveTargetPath(t));
+            if (std::filesystem::is_regular_file(native_live_target, ec)) {
                 files_to_backup.push_back(t);
                 files_to_remove.push_back(t);
-            } else if (std::filesystem::is_directory(live_target, ec)) {
+            } else if (std::filesystem::is_directory(native_live_target, ec)) {
                 dirs_to_remove.push_back(t);
             }
         }
 
         for (const auto& d : created_dirs) {
-            const auto live_target = LiveTargetPath(d);
-            if (std::filesystem::is_regular_file(live_target, ec)) {
+            const auto native_live_target = FS::NativePath(LiveTargetPath(d));
+            if (std::filesystem::is_regular_file(native_live_target, ec)) {
                 files_to_backup.push_back(d);
                 files_to_remove.push_back(d);
             }
@@ -1516,8 +1563,8 @@ struct TransactionalSaveDirectory::TransactionState {
                 FS::RemoveDirRecursively(prev_dir);
                 return ResultUnknown;
             }
-            std::filesystem::copy_file(src, dst, std::filesystem::copy_options::overwrite_existing,
-                                       ec);
+            std::filesystem::copy_file(FS::NativePath(src), FS::NativePath(dst),
+                                       std::filesystem::copy_options::overwrite_existing, ec);
             if (ec || !SyncFilePath(dst)) {
                 FS::RemoveDirRecursively(prev_dir);
                 return ResultUnknown;
@@ -1534,7 +1581,7 @@ struct TransactionalSaveDirectory::TransactionState {
 
         std::vector<std::string> dirs_to_create;
         for (const auto& d : dirs_to_create_set) {
-            if (!std::filesystem::is_directory(LiveTargetPath(d), ec)) {
+            if (!std::filesystem::is_directory(FS::NativePath(LiveTargetPath(d)), ec)) {
                 dirs_to_create.push_back(d);
             }
         }
@@ -1554,13 +1601,15 @@ struct TransactionalSaveDirectory::TransactionState {
 
             const auto tmp_marker = journal_dir / FS::ToU8String(
                 FS::PathToUTF8String(committing_marker.filename()) + ".tmp");
+            const auto native_tmp_marker = FS::NativePath(tmp_marker);
+            const auto native_committing_marker = FS::NativePath(committing_marker);
             {
                 FS::IOFile marker{tmp_marker, FS::FileAccessMode::Write};
                 const auto dumped =
                     manifest.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
                 if (!marker.IsOpen() || marker.WriteString(dumped) != dumped.size() ||
                     !marker.Commit() || !marker.Close()) {
-                    std::filesystem::remove(tmp_marker, ec);
+                    std::filesystem::remove(native_tmp_marker, ec);
                     FS::RemoveDirRecursively(prev_dir);
                     return ResultUnknown;
                 }
@@ -1571,14 +1620,16 @@ struct TransactionalSaveDirectory::TransactionState {
             if (ec || !SyncFilePath(committing_marker) || !SyncDirectoryPath(journal_dir) ||
                 !parent_synced) {
                 std::error_code cleanup_ec;
-                std::filesystem::remove(tmp_marker, cleanup_ec);
+                std::filesystem::remove(native_tmp_marker, cleanup_ec);
                 const bool marker_present =
-                    !ec || std::filesystem::exists(committing_marker, cleanup_ec);
+                    !ec || std::filesystem::exists(native_committing_marker, cleanup_ec);
                 bool cleanup_ok = !cleanup_ec;
                 if (marker_present && cleanup_ok) {
-                    const bool removed = std::filesystem::remove(committing_marker, cleanup_ec);
+                    const bool removed =
+                        std::filesystem::remove(native_committing_marker, cleanup_ec);
                     cleanup_ok =
-                        (removed || !std::filesystem::exists(committing_marker, cleanup_ec)) &&
+                        (removed ||
+                         !std::filesystem::exists(native_committing_marker, cleanup_ec)) &&
                         !cleanup_ec && SyncDirectoryPath(journal_dir);
                 }
                 if (cleanup_ok) {
@@ -1628,8 +1679,9 @@ struct TransactionalSaveDirectory::TransactionState {
         // 2. Remove dirs replaced by staged files (if any).
         for (const auto& d : SortPathsDeepestFirst(dirs_to_remove)) {
             const auto target = LiveTargetPath(d);
-            if (std::filesystem::is_directory(target, ec) && !ec) {
-                if (!std::filesystem::remove(target, ec) || ec) {
+            const auto native_target = FS::NativePath(target);
+            if (std::filesystem::is_directory(native_target, ec) && !ec) {
+                if (!std::filesystem::remove(native_target, ec) || ec) {
                     rollback_partial();
                     return ResultUnknown;
                 }
@@ -1654,6 +1706,7 @@ struct TransactionalSaveDirectory::TransactionState {
         // 4. Atomically publish each staged file via stage_tmp in journal_dir (same parent volume).
         const auto backup_set =
             std::set<std::string>(files_to_backup.begin(), files_to_backup.end());
+        const auto native_stage_tmp = FS::NativePath(stage_tmp_file);
         for (const auto& rel : staged_files) {
             const auto src = WorkTargetPath(rel);
             const auto dst = LiveTargetPath(rel);
@@ -1665,19 +1718,19 @@ struct TransactionalSaveDirectory::TransactionState {
                 rollback_partial();
                 return ResultUnknown;
             }
-            std::filesystem::copy_file(src, stage_tmp_file,
+            std::filesystem::copy_file(FS::NativePath(src), native_stage_tmp,
                                        std::filesystem::copy_options::overwrite_existing, ec);
             if (ec) {
                 rollback_partial();
                 return ResultUnknown;
             }
             if (!SyncFilePath(stage_tmp_file)) {
-                std::filesystem::remove(stage_tmp_file, ec);
+                std::filesystem::remove(native_stage_tmp, ec);
                 rollback_partial();
                 return ResultUnknown;
             }
             if (ShouldInjectFault(SaveJournalFaultPoint::PublishReplace, rel)) {
-                std::filesystem::remove(stage_tmp_file, ec);
+                std::filesystem::remove(native_stage_tmp, ec);
                 rollback_partial();
                 return ResultUnknown;
             }
@@ -1729,7 +1782,7 @@ struct TransactionalSaveDirectory::TransactionState {
             return ResultTargetLocked;
         }
         std::error_code ec;
-        std::filesystem::remove(stage_tmp_file, ec);
+        std::filesystem::remove(FS::NativePath(stage_tmp_file), ec);
         if (ec) {
             return ResultUnknown;
         }
@@ -1737,12 +1790,13 @@ struct TransactionalSaveDirectory::TransactionState {
             if (ShouldInjectFault(SaveJournalFaultPoint::RemoveCommitMarker, {})) {
                 return ResultUnknown;
             }
-            const bool marker_exists = std::filesystem::exists(committing_marker, ec);
+            const auto native_committing = FS::NativePath(committing_marker);
+            const bool marker_exists = std::filesystem::exists(native_committing, ec);
             if (ec) {
                 return ResultUnknown;
             }
             if (marker_exists) {
-                if (!std::filesystem::remove(committing_marker, ec) || ec) {
+                if (!std::filesystem::remove(native_committing, ec) || ec) {
                     LOG_ERROR(Service_FS, "Failed to remove save commit marker {}: {}",
                               PathToForwardUTF8(committing_marker), ec.message());
                     return ResultUnknown;
@@ -1761,7 +1815,7 @@ struct TransactionalSaveDirectory::TransactionState {
             prepared_created_dirs.clear();
             prepared_removed_dirs.clear();
         }
-        const bool prev_exists = std::filesystem::exists(prev_dir, ec);
+        const bool prev_exists = std::filesystem::exists(FS::NativePath(prev_dir), ec);
         if (ec) {
             return ResultUnknown;
         }
@@ -2144,7 +2198,7 @@ bool TransactionalSaveDirectory::RecoverPendingJournal(const std::filesystem::pa
     bool has_pending = false;
     for (const auto& probe : probes) {
         std::error_code ec;
-        const bool exists = std::filesystem::exists(probe, ec);
+        const bool exists = std::filesystem::exists(FS::NativePath(probe), ec);
         if (ec) {
             LOG_ERROR(Service_FS, "Failed to probe save journal {}: {}",
                       PathToForwardUTF8(probe), ec.message());
@@ -2647,11 +2701,13 @@ Result TransactionalSaveDirectory::RecordCommitDecision(
     const auto dumped = j.dump(2, ' ', false, nlohmann::json::error_handler_t::replace);
 
     std::error_code ec;
+    const auto native_tmp_path = FS::NativePath(tmp_path);
+    const auto native_decision_path = FS::NativePath(decision_path);
     {
         FS::IOFile file{tmp_path, FS::FileAccessMode::Write};
         if (!file.IsOpen() || file.WriteString(dumped) != dumped.size() || !file.Commit() ||
             !file.Close()) {
-            std::filesystem::remove(tmp_path, ec);
+            std::filesystem::remove(native_tmp_path, ec);
             return ResultUnknown;
         }
     }
@@ -2661,8 +2717,8 @@ Result TransactionalSaveDirectory::RecordCommitDecision(
     if (ec || !SyncFilePath(decision_path) || !SyncDirectoryPath(state->journal_dir) ||
         !parent_synced) {
         std::error_code cleanup_ec;
-        std::filesystem::remove(tmp_path, cleanup_ec);
-        std::filesystem::remove(decision_path, cleanup_ec);
+        std::filesystem::remove(native_tmp_path, cleanup_ec);
+        std::filesystem::remove(native_decision_path, cleanup_ec);
         return ResultUnknown;
     }
     return ResultSuccess;
@@ -2673,7 +2729,7 @@ void TransactionalSaveDirectory::ClearCommitDecision(u64 owner_id) {
     const auto decision_path =
         state->journal_dir / FS::ToU8String(fmt::format("multi_{:016x}.committed", owner_id));
     std::error_code ec;
-    std::filesystem::remove(decision_path, ec);
+    std::filesystem::remove(FS::NativePath(decision_path), ec);
     CleanupEmptyJournalDir(state->journal_dir);
 }
 

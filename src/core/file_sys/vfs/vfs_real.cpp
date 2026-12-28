@@ -15,6 +15,7 @@
 #include "common/assert.h"
 #include "common/fs/file.h"
 #include "common/fs/fs.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "core/file_sys/errors.h"
@@ -76,9 +77,42 @@ bool IsWithinRoot(std::string_view root, std::string_view full_path) {
            full_path[root.size()] == '/' || full_path[root.size()] == '\\';
 }
 
+std::filesystem::path StripExtendedPathPrefix(const std::filesystem::path& path) {
+#ifdef _WIN32
+    const auto& wide = path.native();
+    const auto is_sep = [](wchar_t c) { return c == L'\\' || c == L'/'; };
+    const auto is_drive = [](wchar_t c) {
+        return (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z');
+    };
+    if (wide.size() >= 6 && is_sep(wide[0]) && is_sep(wide[1]) && wide[2] == L'?' &&
+        is_sep(wide[3])) {
+        if (wide.size() >= 8 && (wide[4] == L'U' || wide[4] == L'u') &&
+            (wide[5] == L'N' || wide[5] == L'n') && (wide[6] == L'C' || wide[6] == L'c') &&
+            is_sep(wide[7])) {
+            return std::filesystem::path{LR"(\\)" + wide.substr(8)};
+        }
+        if (is_drive(wide[4]) && wide[5] == L':') {
+            return std::filesystem::path{wide.substr(4)};
+        }
+    }
+#endif
+    return path;
+}
+
+std::filesystem::path WeaklyCanonicalLogical(const std::filesystem::path& path,
+                                             std::error_code& ec) {
+    ec.clear();
+    const auto logical = StripExtendedPathPrefix(path);
+    auto canonical = std::filesystem::weakly_canonical(FS::NativePath(logical), ec);
+    if (ec || canonical.empty()) {
+        return logical.lexically_normal();
+    }
+    return StripExtendedPathPrefix(canonical);
+}
+
 std::string FormatPathForComparison(const std::filesystem::path& path) {
 #ifdef _WIN32
-    auto wide = path.native();
+    auto wide = StripExtendedPathPrefix(path).native();
     if (!wide.empty()) {
         CharLowerBuffW(wide.data(), static_cast<DWORD>(wide.size()));
     }
@@ -96,9 +130,7 @@ std::string NormalizePathForComparison(std::string_view path) {
     }
     std::error_code ec;
     const auto fs_path = std::filesystem::path{FS::ToU8String(sanitized)};
-    auto canonical = std::filesystem::weakly_canonical(fs_path, ec);
-    const auto& chosen = (ec || canonical.empty()) ? fs_path.lexically_normal() : canonical;
-    return FormatPathForComparison(chosen);
+    return FormatPathForComparison(WeaklyCanonicalLogical(fs_path, ec));
 }
 
 std::string NormalizeEntryPathForComparison(std::string_view path) {
@@ -108,20 +140,20 @@ std::string NormalizeEntryPathForComparison(std::string_view path) {
     }
     std::error_code ec;
     const auto fs_path = FS::RemoveTrailingSeparators(
-        std::filesystem::path{FS::ToU8String(sanitized)}.lexically_normal());
+        StripExtendedPathPrefix(std::filesystem::path{FS::ToU8String(sanitized)})
+            .lexically_normal());
     const auto leaf = fs_path.filename();
     std::filesystem::path chosen;
     if (leaf.empty() || leaf == "." || leaf == "..") {
-        auto canonical = std::filesystem::weakly_canonical(fs_path, ec);
-        chosen = (ec || canonical.empty()) ? fs_path : canonical;
+        chosen = WeaklyCanonicalLogical(fs_path, ec);
     } else {
         const auto parent = fs_path.parent_path();
         if (parent.empty()) {
-            auto canonical_cwd = std::filesystem::weakly_canonical(std::filesystem::path{"."}, ec);
+            auto canonical_cwd = WeaklyCanonicalLogical(std::filesystem::path{"."}, ec);
             chosen = (ec || canonical_cwd.empty()) ? leaf : (canonical_cwd / leaf);
         } else {
-            auto canonical_parent = std::filesystem::weakly_canonical(parent, ec);
-            chosen = ((ec || canonical_parent.empty()) ? parent : canonical_parent) / leaf;
+            auto canonical_parent = WeaklyCanonicalLogical(parent, ec);
+            chosen = canonical_parent / leaf;
         }
     }
     return FormatPathForComparison(chosen);
@@ -136,7 +168,8 @@ std::string RemapRenamedPath(const std::string& existing_path, const std::string
         }
         if (!entry_old_root.empty()) {
             std::filesystem::path cur = FS::RemoveTrailingSeparators(
-                std::filesystem::path{FS::ToU8String(existing_path)}.lexically_normal());
+                StripExtendedPathPrefix(std::filesystem::path{FS::ToU8String(existing_path)})
+                    .lexically_normal());
             std::filesystem::path suffix;
             while (true) {
                 const auto leaf = cur.filename();
@@ -299,7 +332,8 @@ VirtualFile RealVfsFilesystem::MoveFile(std::string_view old_path_, std::string_
 
 std::error_code RealVfsFilesystem::ReplaceFileContents(const std::filesystem::path& staging,
                                                        const std::filesystem::path& destination) {
-    const auto path = FS::SanitizePath(FS::PathToUTF8String(destination),
+    const auto logical_destination = StripExtendedPathPrefix(destination);
+    const auto path = FS::SanitizePath(FS::PathToUTF8String(logical_destination),
                                        FS::DirectorySeparator::PlatformDefault);
     std::unique_lock lk{state->list_lock};
     CloseFilesUnderPathLocked(*state, lk, path);
