@@ -124,8 +124,8 @@ TEST_CASE("ContentProvider: concurrent ManualContentProvider, ExternalContentPro
     CHECK(reader_ops.load(std::memory_order_relaxed) > 0);
 }
 
-TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactories clears union "
-          "slots on overwrite",
+TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactories replaces "
+          "union slots without nullptr gaps",
           "[core][file_sys]") {
     ScopedSystemTestContext env;
     const auto prev_load = Common::FS::GetEdenPath(Common::FS::EdenPath::LoadDir);
@@ -187,10 +187,13 @@ TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactor
         CHECK(patched->GetFile("subsdk2") != nullptr);
     }
 
-    // Concurrent ContentProviderUnion queries while CreateFactories(..., overwrite=true) resets
-    // BIS/SDMC/External factories must never dereference a destroyed RegisteredCache.
+    // Concurrent ContentProviderUnion and FileSystemController queries while
+    // CreateFactories(..., overwrite=true) replaces BIS/SDMC/External factories must never
+    // dereference a destroyed RegisteredCache or observe a transient nullptr slot/factory gap.
     std::atomic<bool> stop{false};
     std::atomic<bool> reader_started{false};
+    std::atomic<bool> observed_null_slot{false};
+    std::atomic<bool> observed_null_mod_root{false};
     std::atomic<u64> union_reader_ops{0};
     std::thread union_reader{[&] {
         bool signaled = false;
@@ -201,13 +204,27 @@ TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactor
                                                        FileSys::ContentRecordType::Program);
             if (const auto* as_union = system.GetContentProvider().AsUnion()) {
                 (void)as_union->GetSlotForEntry(kTitleId, FileSys::ContentRecordType::Program);
-                if (const auto sdmc =
-                        as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SDMC)) {
+                const auto sysnand =
+                    as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SysNAND);
+                const auto usrnand =
+                    as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::UserNAND);
+                const auto sdmc =
+                    as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::SDMC);
+                const auto ext_slot =
+                    as_union->GetSlotProvider(FileSys::ContentProviderUnionSlot::External);
+                const auto ext = as_union->GetExternalProvider();
+                if (!sysnand || !usrnand || !sdmc || !ext_slot || !ext) {
+                    observed_null_slot.store(true, std::memory_order_relaxed);
+                } else {
                     (void)sdmc->ListEntriesFilter(std::nullopt, std::nullopt, std::nullopt);
-                }
-                if (const auto ext = as_union->GetExternalProvider()) {
                     (void)ext->ListUpdateVersions(FileSys::GetUpdateTitleID(kTitleId));
                 }
+            } else {
+                observed_null_slot.store(true, std::memory_order_relaxed);
+            }
+            if (fs_controller.GetModificationLoadRoot(kTitleId) == nullptr ||
+                fs_controller.GetSDMCModificationLoadRoot(kTitleId) == nullptr) {
+                observed_null_mod_root.store(true, std::memory_order_relaxed);
             }
             union_reader_ops.fetch_add(1, std::memory_order_relaxed);
             if (!signaled) {
@@ -219,13 +236,15 @@ TEST_CASE("PatchManager::PatchExeFS honors SDMC disabled add-on and CreateFactor
     while (!reader_started.load(std::memory_order_acquire)) {
         std::this_thread::yield();
     }
-    for (int i = 0; i < 30; ++i) {
+    for (int i = 0; i < 40; ++i) {
         fs_controller.CreateFactories(*vfs, true);
     }
     stop.store(true, std::memory_order_release);
     union_reader.join();
 
     CHECK(union_reader_ops.load(std::memory_order_relaxed) > 0);
+    CHECK_FALSE(observed_null_slot.load(std::memory_order_relaxed));
+    CHECK_FALSE(observed_null_mod_root.load(std::memory_order_relaxed));
 }
 
 TEST_CASE("ContentProviderUnion::GetSlotProvider and GetExternalProvider extend provider lifetime "

@@ -13,7 +13,9 @@
 #include <mutex>
 #include <optional>
 #include <shared_mutex>
+#include <span>
 #include <string>
+#include <utility>
 #include <vector>
 #include "common/container/unordered_map.h"
 #include <boost/container/flat_map.hpp>
@@ -259,9 +261,12 @@ public:
         return this;
     }
 
+    using SlotProvider = std::pair<ContentProviderUnionSlot, std::shared_ptr<ContentProvider>>;
+
     void SetSlot(ContentProviderUnionSlot slot, std::shared_ptr<ContentProvider> provider);
     void SetSlot(ContentProviderUnionSlot slot, ContentProvider* provider);
     void SetSlot(ContentProviderUnionSlot slot, std::nullptr_t);
+    void SetSlots(std::span<const SlotProvider> slots);
     void Refresh() override;
     bool HasEntry(u64 title_id, ContentRecordType type) const override;
     std::optional<u32> GetEntryVersion(u64 title_id) const override;

@@ -1707,6 +1707,22 @@ void ContentProviderUnion::SetSlot(ContentProviderUnionSlot slot, std::nullptr_t
     SetSlot(slot, std::shared_ptr<ContentProvider>{});
 }
 
+void ContentProviderUnion::SetSlots(std::span<const SlotProvider> slots) {
+    std::array<std::shared_ptr<ContentProvider>, size_t(ContentProviderUnionSlot::Count)>
+        displaced{};
+    {
+        std::unique_lock lock(mutex);
+        for (const auto& [slot, provider] : slots) {
+            ASSERT(provider.get() != this);
+            const auto index = size_t(slot);
+            if (!displaced[index]) {
+                displaced[index] = std::move(providers[index]);
+            }
+            providers[index] = provider;
+        }
+    }
+}
+
 void ContentProviderUnion::Refresh() {
     std::shared_lock lock(mutex);
     for (const auto& e : providers)

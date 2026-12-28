@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <array>
+#include <span>
 #include <utility>
 
 #include "common/assert.h"
@@ -392,14 +394,25 @@ std::shared_ptr<FileSys::SaveDataFactory> FileSystemController::CreateSaveDataFa
                                                       std::move(save_directory));
 }
 
+std::shared_ptr<FileSys::BISFactory> FileSystemController::SnapshotBISFactory() const {
+    std::shared_lock lk{factories_lock};
+    return bis_factory;
+}
+
+std::shared_ptr<FileSys::SDMCFactory> FileSystemController::SnapshotSDMCFactory() const {
+    std::shared_lock lk{factories_lock};
+    return sdmc_factory;
+}
+
 Result FileSystemController::OpenSDMC(FileSys::VirtualDir* out_sdmc) const {
     LOG_TRACE(Service_FS, "Opening SDMC");
 
-    if (sdmc_factory == nullptr) {
+    const auto sdmc_fac = SnapshotSDMCFactory();
+    if (sdmc_fac == nullptr) {
         return FileSys::ResultPortSdCardNoDevice;
     }
 
-    auto sdmc = sdmc_factory->Open();
+    auto sdmc = sdmc_fac->Open();
     if (sdmc == nullptr) {
         return FileSys::ResultPortSdCardNoDevice;
     }
@@ -412,11 +425,12 @@ Result FileSystemController::OpenBISPartition(FileSys::VirtualDir* out_bis_parti
                                               FileSys::BisPartitionId id) const {
     LOG_TRACE(Service_FS, "Opening BIS Partition with id={:08X}", id);
 
-    if (bis_factory == nullptr) {
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr) {
         return FileSys::ResultTargetNotFound;
     }
 
-    auto part = bis_factory->OpenPartition(id);
+    auto part = bis_fac->OpenPartition(id);
     if (part == nullptr) {
         return FileSys::ResultInvalidArgument;
     }
@@ -429,11 +443,12 @@ Result FileSystemController::OpenBISPartitionStorage(
     FileSys::VirtualFile* out_bis_partition_storage, FileSys::BisPartitionId id) const {
     LOG_TRACE(Service_FS, "Opening BIS Partition Storage with id={:08X}", id);
 
-    if (bis_factory == nullptr) {
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr) {
         return FileSys::ResultTargetNotFound;
     }
 
-    auto part = bis_factory->OpenPartitionStorage(id, system.GetFilesystem());
+    auto part = bis_fac->OpenPartitionStorage(id, system.GetFilesystem());
     if (part == nullptr) {
         return FileSys::ResultInvalidArgument;
     }
@@ -447,22 +462,30 @@ u64 FileSystemController::GetFreeSpaceSize(FileSys::StorageId id) const {
     case FileSys::StorageId::None:
     case FileSys::StorageId::GameCard:
         return 0;
-    case FileSys::StorageId::SdCard:
-        if (sdmc_factory == nullptr)
+    case FileSys::StorageId::SdCard: {
+        const auto sdmc_fac = SnapshotSDMCFactory();
+        if (sdmc_fac == nullptr)
             return 0;
-        return sdmc_factory->GetSDMCFreeSpace();
-    case FileSys::StorageId::Host:
-        if (bis_factory == nullptr)
+        return sdmc_fac->GetSDMCFreeSpace();
+    }
+    case FileSys::StorageId::Host: {
+        const auto bis_fac = SnapshotBISFactory();
+        if (bis_fac == nullptr)
             return 0;
-        return bis_factory->GetSystemNANDFreeSpace() + bis_factory->GetUserNANDFreeSpace();
-    case FileSys::StorageId::NandSystem:
-        if (bis_factory == nullptr)
+        return bis_fac->GetSystemNANDFreeSpace() + bis_fac->GetUserNANDFreeSpace();
+    }
+    case FileSys::StorageId::NandSystem: {
+        const auto bis_fac = SnapshotBISFactory();
+        if (bis_fac == nullptr)
             return 0;
-        return bis_factory->GetSystemNANDFreeSpace();
-    case FileSys::StorageId::NandUser:
-        if (bis_factory == nullptr)
+        return bis_fac->GetSystemNANDFreeSpace();
+    }
+    case FileSys::StorageId::NandUser: {
+        const auto bis_fac = SnapshotBISFactory();
+        if (bis_fac == nullptr)
             return 0;
-        return bis_factory->GetUserNANDFreeSpace();
+        return bis_fac->GetUserNANDFreeSpace();
+    }
     }
 
     return 0;
@@ -473,22 +496,30 @@ u64 FileSystemController::GetTotalSpaceSize(FileSys::StorageId id) const {
     case FileSys::StorageId::None:
     case FileSys::StorageId::GameCard:
         return 0;
-    case FileSys::StorageId::SdCard:
-        if (sdmc_factory == nullptr)
+    case FileSys::StorageId::SdCard: {
+        const auto sdmc_fac = SnapshotSDMCFactory();
+        if (sdmc_fac == nullptr)
             return 0;
-        return sdmc_factory->GetSDMCTotalSpace();
-    case FileSys::StorageId::Host:
-        if (bis_factory == nullptr)
+        return sdmc_fac->GetSDMCTotalSpace();
+    }
+    case FileSys::StorageId::Host: {
+        const auto bis_fac = SnapshotBISFactory();
+        if (bis_fac == nullptr)
             return 0;
-        return bis_factory->GetFullNANDTotalSpace();
-    case FileSys::StorageId::NandSystem:
-        if (bis_factory == nullptr)
+        return bis_fac->GetFullNANDTotalSpace();
+    }
+    case FileSys::StorageId::NandSystem: {
+        const auto bis_fac = SnapshotBISFactory();
+        if (bis_fac == nullptr)
             return 0;
-        return bis_factory->GetSystemNANDTotalSpace();
-    case FileSys::StorageId::NandUser:
-        if (bis_factory == nullptr)
+        return bis_fac->GetSystemNANDTotalSpace();
+    }
+    case FileSys::StorageId::NandUser: {
+        const auto bis_fac = SnapshotBISFactory();
+        if (bis_fac == nullptr)
             return 0;
-        return bis_factory->GetUserNANDTotalSpace();
+        return bis_fac->GetUserNANDTotalSpace();
+    }
     }
 
     return 0;
@@ -516,59 +547,66 @@ FileSys::PlaceholderCache* FileSystemController::GetGameCardPlaceholder() const 
 FileSys::RegisteredCache* FileSystemController::GetSystemNANDContents() const {
     LOG_TRACE(Service_FS, "Opening System NAND Contents");
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetSystemNANDContents();
+    return bis_fac->GetSystemNANDContents();
 }
 
 FileSys::RegisteredCache* FileSystemController::GetUserNANDContents() const {
     LOG_TRACE(Service_FS, "Opening User NAND Contents");
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetUserNANDContents();
+    return bis_fac->GetUserNANDContents();
 }
 
 FileSys::RegisteredCache* FileSystemController::GetSDMCContents() const {
     LOG_TRACE(Service_FS, "Opening SDMC Contents");
 
-    if (sdmc_factory == nullptr)
+    const auto sdmc_fac = SnapshotSDMCFactory();
+    if (sdmc_fac == nullptr)
         return nullptr;
 
-    return sdmc_factory->GetSDMCContents();
+    return sdmc_fac->GetSDMCContents();
 }
 
 FileSys::ExternalContentProvider* FileSystemController::GetExternalContentProvider() const {
+    std::shared_lock lk{factories_lock};
     return external_provider.get();
 }
 
 FileSys::PlaceholderCache* FileSystemController::GetSystemNANDPlaceholder() const {
     LOG_TRACE(Service_FS, "Opening System NAND Placeholder");
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetSystemNANDPlaceholder();
+    return bis_fac->GetSystemNANDPlaceholder();
 }
 
 FileSys::PlaceholderCache* FileSystemController::GetUserNANDPlaceholder() const {
     LOG_TRACE(Service_FS, "Opening User NAND Placeholder");
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetUserNANDPlaceholder();
+    return bis_fac->GetUserNANDPlaceholder();
 }
 
 FileSys::PlaceholderCache* FileSystemController::GetSDMCPlaceholder() const {
     LOG_TRACE(Service_FS, "Opening SDMC Placeholder");
 
-    if (sdmc_factory == nullptr)
+    const auto sdmc_fac = SnapshotSDMCFactory();
+    if (sdmc_fac == nullptr)
         return nullptr;
 
-    return sdmc_factory->GetSDMCPlaceholder();
+    return sdmc_fac->GetSDMCPlaceholder();
 }
 
 FileSys::RegisteredCache* FileSystemController::GetRegisteredCacheForStorage(
@@ -614,46 +652,51 @@ FileSys::PlaceholderCache* FileSystemController::GetPlaceholderCacheForStorage(
 FileSys::VirtualDir FileSystemController::GetSystemNANDContentDirectory() const {
     LOG_TRACE(Service_FS, "Opening system NAND content directory");
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetSystemNANDContentDirectory();
+    return bis_fac->GetSystemNANDContentDirectory();
 }
 
 FileSys::VirtualDir FileSystemController::GetUserNANDContentDirectory() const {
     LOG_TRACE(Service_FS, "Opening user NAND content directory");
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetUserNANDContentDirectory();
+    return bis_fac->GetUserNANDContentDirectory();
 }
 
 FileSys::VirtualDir FileSystemController::GetSDMCContentDirectory() const {
     LOG_TRACE(Service_FS, "Opening SDMC content directory");
 
-    if (sdmc_factory == nullptr)
+    const auto sdmc_fac = SnapshotSDMCFactory();
+    if (sdmc_fac == nullptr)
         return nullptr;
 
-    return sdmc_factory->GetSDMCContentDirectory();
+    return sdmc_fac->GetSDMCContentDirectory();
 }
 
 FileSys::VirtualDir FileSystemController::GetNANDImageDirectory() const {
     LOG_TRACE(Service_FS, "Opening NAND image directory");
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetImageDirectory();
+    return bis_fac->GetImageDirectory();
 }
 
 FileSys::VirtualDir FileSystemController::GetSDMCImageDirectory() const {
     LOG_TRACE(Service_FS, "Opening SDMC image directory");
 
-    if (sdmc_factory == nullptr)
+    const auto sdmc_fac = SnapshotSDMCFactory();
+    if (sdmc_fac == nullptr)
         return nullptr;
 
-    return sdmc_factory->GetImageDirectory();
+    return sdmc_fac->GetImageDirectory();
 }
 
 FileSys::VirtualDir FileSystemController::GetContentDirectory(ContentStorageId id) const {
@@ -683,51 +726,53 @@ FileSys::VirtualDir FileSystemController::GetImageDirectory(ImageDirectoryId id)
 FileSys::VirtualDir FileSystemController::GetModificationLoadRoot(u64 title_id) const {
     LOG_TRACE(Service_FS, "Opening mod load root for tid={:016X}", title_id);
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetModificationLoadRoot(title_id);
+    return bis_fac->GetModificationLoadRoot(title_id);
 }
 
 FileSys::VirtualDir FileSystemController::GetSDMCModificationLoadRoot(u64 title_id) const {
     LOG_TRACE(Service_FS, "Opening SDMC mod load root for tid={:016X}", title_id);
 
-    if (sdmc_factory == nullptr) {
+    const auto sdmc_fac = SnapshotSDMCFactory();
+    if (sdmc_fac == nullptr) {
         return nullptr;
     }
 
-    return sdmc_factory->GetSDMCModificationLoadRoot(title_id);
+    return sdmc_fac->GetSDMCModificationLoadRoot(title_id);
 }
 
 FileSys::VirtualDir FileSystemController::GetModificationDumpRoot(u64 title_id) const {
     LOG_TRACE(Service_FS, "Opening mod dump root for tid={:016X}", title_id);
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetModificationDumpRoot(title_id);
+    return bis_fac->GetModificationDumpRoot(title_id);
 }
 
 FileSys::VirtualDir FileSystemController::GetBCATDirectory(u64 title_id) const {
     LOG_TRACE(Service_FS, "Opening BCAT root for tid={:016X}", title_id);
 
-    if (bis_factory == nullptr)
+    const auto bis_fac = SnapshotBISFactory();
+    if (bis_fac == nullptr)
         return nullptr;
 
-    return bis_factory->GetBCATDirectory(title_id);
+    return bis_fac->GetBCATDirectory(title_id);
 }
 
 void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool overwrite) {
-    if (overwrite) {
-        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::SysNAND, nullptr);
-        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::UserNAND, nullptr);
-        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::SDMC, nullptr);
-        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::External, nullptr);
-        bis_factory = nullptr;
-        sdmc_factory = nullptr;
-        external_provider = nullptr;
-        std::scoped_lock lk{missing_system_data_lock};
-        missing_system_data.clear();
+    bool need_bis = overwrite;
+    bool need_sdmc = overwrite;
+    bool need_external = overwrite;
+    if (!overwrite) {
+        std::shared_lock lk{factories_lock};
+        need_bis = bis_factory == nullptr;
+        need_sdmc = sdmc_factory == nullptr;
+        need_external = external_provider == nullptr;
     }
 
     using EdenPath = Common::FS::EdenPath;
@@ -745,23 +790,20 @@ void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool ove
     auto dump_directory =
         vfs.OpenDirectory(Common::FS::GetEdenPathString(EdenPath::DumpDir), rw_mode);
 
-    if (bis_factory == nullptr) {
-        bis_factory = std::make_unique<FileSys::BISFactory>(
+    std::shared_ptr<FileSys::BISFactory> new_bis_factory;
+    if (need_bis) {
+        new_bis_factory = std::make_shared<FileSys::BISFactory>(
             nand_directory, std::move(load_directory), std::move(dump_directory));
-        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::SysNAND,
-                                       bis_factory->GetSystemNANDContentsShared());
-        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::UserNAND,
-                                       bis_factory->GetUserNANDContentsShared());
     }
 
-    if (sdmc_factory == nullptr) {
-        sdmc_factory = std::make_unique<FileSys::SDMCFactory>(std::move(sd_directory),
-                                                              std::move(sd_load_directory));
-        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::SDMC,
-                                       sdmc_factory->GetSDMCContentsShared());
+    std::shared_ptr<FileSys::SDMCFactory> new_sdmc_factory;
+    if (need_sdmc) {
+        new_sdmc_factory = std::make_shared<FileSys::SDMCFactory>(std::move(sd_directory),
+                                                                  std::move(sd_load_directory));
     }
 
-    if (external_provider == nullptr) {
+    std::shared_ptr<FileSys::ExternalContentProvider> new_external_provider;
+    if (need_external) {
         std::vector<FileSys::VirtualDir> external_dirs;
 
         LOG_DEBUG(Service_FS, "Initializing ExternalContentProvider with {} configured directories",
@@ -783,12 +825,51 @@ void FileSystemController::CreateFactories(FileSys::VfsFilesystem& vfs, bool ove
         LOG_DEBUG(Service_FS, "Creating ExternalContentProvider with {} opened directories",
                   external_dirs.size());
 
-        external_provider = std::make_shared<FileSys::ExternalContentProvider>(
-            std::move(external_dirs));
-        system.RegisterContentProvider(FileSys::ContentProviderUnionSlot::External,
-                                       external_provider);
+        new_external_provider =
+            std::make_shared<FileSys::ExternalContentProvider>(std::move(external_dirs));
+    }
 
-        LOG_DEBUG(Service_FS, "ExternalContentProvider registered to content provider union");
+    std::shared_ptr<FileSys::BISFactory> old_bis_factory;
+    std::shared_ptr<FileSys::SDMCFactory> old_sdmc_factory;
+    std::shared_ptr<FileSys::ExternalContentProvider> old_external_provider;
+    std::array<FileSys::ContentProviderUnion::SlotProvider, 4> slot_updates;
+    std::size_t slot_update_count = 0;
+
+    {
+        std::unique_lock lk{factories_lock};
+        if (new_bis_factory != nullptr && (overwrite || bis_factory == nullptr)) {
+            old_bis_factory = std::move(bis_factory);
+            bis_factory = std::move(new_bis_factory);
+            slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::SysNAND,
+                                                 bis_factory->GetSystemNANDContentsShared()};
+            slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::UserNAND,
+                                                 bis_factory->GetUserNANDContentsShared()};
+        }
+        if (new_sdmc_factory != nullptr && (overwrite || sdmc_factory == nullptr)) {
+            old_sdmc_factory = std::move(sdmc_factory);
+            sdmc_factory = std::move(new_sdmc_factory);
+            slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::SDMC,
+                                                 sdmc_factory->GetSDMCContentsShared()};
+        }
+        if (new_external_provider != nullptr && (overwrite || external_provider == nullptr)) {
+            old_external_provider = std::move(external_provider);
+            external_provider = std::move(new_external_provider);
+            slot_updates[slot_update_count++] = {FileSys::ContentProviderUnionSlot::External,
+                                                 external_provider};
+        }
+    }
+
+    if (slot_update_count > 0) {
+        system.GetContentProviderUnion().SetSlots(
+            std::span{slot_updates.data(), slot_update_count});
+        if (need_external) {
+            LOG_DEBUG(Service_FS, "ExternalContentProvider registered to content provider union");
+        }
+    }
+
+    if (overwrite) {
+        std::scoped_lock lk{missing_system_data_lock};
+        missing_system_data.clear();
     }
 }
 
