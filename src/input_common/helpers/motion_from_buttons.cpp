@@ -116,26 +116,26 @@ public:
           updater{std::move(updater_)} {
         up->SetCallback({
             .on_change =
-                [this](const Common::Input::CallbackStatus& callback) {
-                    UpdateDirection(callback, up_status);
+                [this](const Common::Input::CallbackStatus& input_status) {
+                    UpdateDirection(input_status, up_status);
                 },
         });
         down->SetCallback({
             .on_change =
-                [this](const Common::Input::CallbackStatus& callback) {
-                    UpdateDirection(callback, down_status);
+                [this](const Common::Input::CallbackStatus& input_status) {
+                    UpdateDirection(input_status, down_status);
                 },
         });
         left->SetCallback({
             .on_change =
-                [this](const Common::Input::CallbackStatus& callback) {
-                    UpdateDirection(callback, left_status);
+                [this](const Common::Input::CallbackStatus& input_status) {
+                    UpdateDirection(input_status, left_status);
                 },
         });
         right->SetCallback({
             .on_change =
-                [this](const Common::Input::CallbackStatus& callback) {
-                    UpdateDirection(callback, right_status);
+                [this](const Common::Input::CallbackStatus& input_status) {
+                    UpdateDirection(input_status, right_status);
                 },
         });
         // Sync InputFromButton::last_button_value with UpdateEngine's current cycle before
@@ -159,9 +159,9 @@ public:
     }
 
 private:
-    void UpdateDirection(const Common::Input::CallbackStatus& callback,
+    void UpdateDirection(const Common::Input::CallbackStatus& input_status,
                          Common::Input::ButtonStatus& state) {
-        const ExtractedButton extracted = ExtractButtonState(callback);
+        const ExtractedButton extracted = ExtractButtonState(input_status);
         if (!extracted.valid) {
             return;
         }

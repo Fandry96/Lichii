@@ -112,7 +112,10 @@ ConfigureMotionFromButtons::ConfigureMotionFromButtons(
                     menu.addAction(
                         Spotlight::Icon(QStringLiteral("x"), Spotlight::Color::MenuInk(), 16),
                         tr("Clear"), [this, i] {
-                            direction_params[i] = {};
+                            if (direction_params[i].Has("engine")) {
+                                direction_params[i] = {};
+                                bindings_modified = true;
+                            }
                             UpdateLabels();
                         });
                     menu.exec(button->mapToGlobal(pos));
@@ -127,6 +130,7 @@ ConfigureMotionFromButtons::ConfigureMotionFromButtons(
     tilt_angle_spin->setRange(static_cast<int>(InputCommon::MotionFromButton::MinTiltAngleDegrees),
                               static_cast<int>(InputCommon::MotionFromButton::MaxTiltAngleDegrees));
     tilt_angle_spin->setValue(static_cast<int>(std::lround(initial_angle)));
+    initial_angle_value = tilt_angle_spin->value();
     tilt_angle_spin->setSuffix(tr("\u00B0"));
     grid->addWidget(angle_label, static_cast<int>(Count), 0);
     grid->addWidget(tilt_angle_spin, static_cast<int>(Count), 1);
@@ -137,6 +141,7 @@ ConfigureMotionFromButtons::ConfigureMotionFromButtons(
         static_cast<int>(InputCommon::MotionFromButton::MinTiltSpeedDegreesPerSec),
         static_cast<int>(InputCommon::MotionFromButton::MaxTiltSpeedDegreesPerSec));
     tilt_speed_spin->setValue(static_cast<int>(std::lround(initial_speed)));
+    initial_speed_value = tilt_speed_spin->value();
     tilt_speed_spin->setSuffix(tr("\u00B0/s"));
     grid->addWidget(speed_label, static_cast<int>(Count) + 1, 0);
     grid->addWidget(tilt_speed_spin, static_cast<int>(Count) + 1, 1);
@@ -212,6 +217,24 @@ Common::ParamPackage ConfigureMotionFromButtons::GetMotionParam() const {
         }
     }
     return param;
+}
+
+bool ConfigureMotionFromButtons::HasChanges() const {
+    bool any_bound = false;
+    for (const auto& dir_param : direction_params) {
+        if (dir_param.Has("engine")) {
+            any_bound = true;
+            break;
+        }
+    }
+    if (!any_bound) {
+        return original_param.Get("engine", "") == "motion_from_button";
+    }
+    if (bindings_modified || original_param.Get("engine", "") != "motion_from_button") {
+        return true;
+    }
+    return tilt_angle_spin->value() != initial_angle_value ||
+           tilt_speed_spin->value() != initial_speed_value;
 }
 
 bool ConfigureMotionFromButtons::eventFilter(QObject* watched, QEvent* event) {
@@ -365,6 +388,7 @@ void ConfigureMotionFromButtons::FinishCapture(const Common::ParamPackage& param
 
     if (!abort && params.Has("engine")) {
         direction_params[direction_index] = params;
+        bindings_modified = true;
     }
     UpdateLabels();
 }
@@ -385,7 +409,10 @@ void ConfigureMotionFromButtons::UpdateLabels() {
 void ConfigureMotionFromButtons::ClearAll() {
     FinishCapture({}, true);
     for (auto& dir_param : direction_params) {
-        dir_param = {};
+        if (dir_param.Has("engine")) {
+            dir_param = {};
+            bindings_modified = true;
+        }
     }
     UpdateLabels();
 }

@@ -35,6 +35,7 @@ public:
     ~ConfigureMotionFromButtons() override;
 
     [[nodiscard]] Common::ParamPackage GetMotionParam() const;
+    [[nodiscard]] bool HasChanges() const;
 
 protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
@@ -66,6 +67,9 @@ private:
     std::array<InputBindingButton*, Count> direction_buttons{};
     QSpinBox* tilt_angle_spin{};
     QSpinBox* tilt_speed_spin{};
+    int initial_angle_value{};
+    int initial_speed_value{};
+    bool bindings_modified{};
     std::unique_ptr<QTimer> timeout_timer;
     std::unique_ptr<QTimer> poll_timer;
     std::size_t active_direction{Count};

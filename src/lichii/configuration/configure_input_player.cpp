@@ -941,7 +941,7 @@ ConfigureInputPlayer::ConfigureInputPlayer(QWidget* parent, std::size_t player_i
                             ConfigureMotionFromButtons dialog(
                                 this, input_subsystem, param,
                                 [this](const Common::ParamPackage& p) { return ButtonToText(p); });
-                            if (dialog.exec() == QDialog::Accepted) {
+                            if (dialog.exec() == QDialog::Accepted && dialog.HasChanges()) {
                                 emulated_controller->SetMotionParam(motion_id,
                                                                     dialog.GetMotionParam());
                                 UpdateUI();
