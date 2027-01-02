@@ -84,7 +84,9 @@ public:
     explicit ScriptedBackend(Script& script_) : script{script_} {}
 
     void SetRoomInformation(const std::string&, const std::string&, const u16, const u32, const u32,
-                            const bool, const AnnounceMultiplayerRoom::GameInfo&) override {}
+                            const bool, const AnnounceMultiplayerRoom::GameInfo&,
+                            const std::vector<std::string>& = {}, bool = false,
+                            bool = false) override {}
     void AddPlayer(const AnnounceMultiplayerRoom::Member&) override {}
     WebResult Update() override {
         std::scoped_lock lock{script.mutex};
@@ -552,8 +554,9 @@ TEST_CASE("An unlisted room is not announced when it follows a public one", "[we
         explicit HeldBackend(Service& service_) : service{service_} {}
 
         void SetRoomInformation(const std::string& name, const std::string&, const u16, const u32,
-                                const u32, const bool,
-                                const AnnounceMultiplayerRoom::GameInfo&) override {
+                                const u32, const bool, const AnnounceMultiplayerRoom::GameInfo&,
+                                const std::vector<std::string>& = {}, bool = false,
+                                bool = false) override {
             if (name != "room") {
                 service.listed_other = true;
             }
