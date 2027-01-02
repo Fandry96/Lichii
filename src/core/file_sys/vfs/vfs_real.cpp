@@ -383,13 +383,14 @@ bool RealVfsFilesystem::CloseFilesUnderPaths(const std::vector<std::string>& dir
 }
 
 bool RealVfsFilesystem::FlushFilesUnderPath(std::string_view dir_path) {
-    const auto root = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
-    if (root.empty()) {
+    const auto sanitized_root =
+        FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
+    if (sanitized_root.empty()) {
         return true;
     }
-    const auto canonical_root = NormalizePathForComparison(root);
+    const auto canonical_root = NormalizePathForComparison(sanitized_root);
     const auto matches_root = [&](const FileReference& ref) {
-        if (IsWithinRoot(root, ref.path)) {
+        if (IsWithinRoot(sanitized_root, ref.path)) {
             return true;
         }
         if (canonical_root.empty()) {
@@ -528,16 +529,16 @@ bool RealVfsFilesystem::CloseFilesUnderPathsLocked(RealVfsSharedState& state,
                                                    std::unique_lock<std::mutex>& lk,
                                                    const std::vector<std::string_view>& dir_paths) {
     struct RootEntry {
-        std::string root;
+        std::string sanitized_root;
         std::string canonical;
     };
     std::vector<RootEntry> roots;
     roots.reserve(dir_paths.size());
     for (const auto dir_path : dir_paths) {
-        auto root = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
-        if (!root.empty()) {
-            auto canonical = NormalizePathForComparison(root);
-            roots.push_back({std::move(root), std::move(canonical)});
+        auto sanitized_root = FS::SanitizePath(dir_path, FS::DirectorySeparator::PlatformDefault);
+        if (!sanitized_root.empty()) {
+            auto canonical = NormalizePathForComparison(sanitized_root);
+            roots.push_back({std::move(sanitized_root), std::move(canonical)});
         }
     }
     if (roots.empty()) {
@@ -557,7 +558,7 @@ bool RealVfsFilesystem::CloseFilesUnderPathsLocked(RealVfsSharedState& state,
         }
         bool matched = false;
         for (const auto& r : roots) {
-            if (IsWithinRoot(r.root, ref.path)) {
+            if (IsWithinRoot(r.sanitized_root, ref.path)) {
                 matched = true;
                 break;
             }
